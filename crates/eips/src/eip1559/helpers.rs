@@ -116,13 +116,14 @@ pub fn calc_next_block_base_fee(
     match gas_used.cmp(&gas_target) {
         core::cmp::Ordering::Equal => base_fee,
         core::cmp::Ordering::Greater => {
-            base_fee
-                + (core::cmp::max(
-                    // Ensure a minimum increase of 1.
-                    1,
-                    base_fee as u128 * (gas_used - gas_target) as u128
-                        / (gas_target as u128 * base_fee_params.max_change_denominator),
-                ) as u64)
+            let increase = core::cmp::max(
+                // Ensure a minimum increase of 1.
+                1,
+                base_fee as u128 * (gas_used - gas_target) as u128
+                    / (gas_target as u128 * base_fee_params.max_change_denominator),
+            ) as u64;
+            // Match the decrease path: never panic/wrap when the parent fee is already near u64::MAX.
+            base_fee.saturating_add(increase)
         }
         core::cmp::Ordering::Less => base_fee.saturating_sub(
             (base_fee as u128 * (gas_target - gas_used) as u128
@@ -268,5 +269,11 @@ mod tests {
         let p = BaseFeeParams::ethereum();
         // gas_target = 1 / 2 = 0; gas_used > 0 used to hit a divide-by-zero in the increase path.
         assert_eq!(calc_next_block_base_fee(1, 1, 1_000_000_000, p), 1_000_000_000);
+    }
+
+    #[test]
+    fn next_base_fee_saturates_at_u64_max() {
+        let p = BaseFeeParams::ethereum();
+        assert_eq!(calc_next_block_base_fee(15_000_001, 30_000_000, u64::MAX, p), u64::MAX);
     }
 }
