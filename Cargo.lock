@@ -312,6 +312,7 @@ dependencies = [
  "auto_impl",
  "borsh",
  "c-kzg",
+ "criterion",
  "derive_more",
  "either",
  "ethereum_ssz",
