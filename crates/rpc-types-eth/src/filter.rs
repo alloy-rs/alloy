@@ -15,6 +15,12 @@ use itertools::{
     Itertools,
 };
 
+#[cfg(feature = "std")]
+use std::sync::{Arc, OnceLock};
+
+#[cfg(feature = "std")]
+mod bloom;
+
 /// A set of values used to filter logs.
 ///
 /// Values in the set are ORed. An empty set is a wildcard and matches every value. When used in a
@@ -28,14 +34,19 @@ use itertools::{
 pub struct FilterSet<T: Eq + Hash> {
     set: HashSet<T>,
 
+    // Only callers requesting the individual 256-byte masks need this cache.
     #[cfg(feature = "std")]
     #[cfg_attr(feature = "serde", serde(skip, default))]
-    bloom_filter: std::sync::OnceLock<BloomFilter>,
+    bloom_filter: OnceLock<Arc<BloomFilter>>,
+
+    #[cfg(feature = "std")]
+    #[cfg_attr(feature = "serde", serde(skip, default))]
+    bloom_matcher: OnceLock<Arc<bloom::BloomMatcher>>,
 }
 
 impl<T: Eq + Hash> PartialEq for FilterSet<T> {
     fn eq(&self, other: &Self) -> bool {
-        // Ignore the lazily initialized `bloom_filter` cache
+        // Ignore the lazily initialized bloom caches.
         self.set == other.set
     }
 }
@@ -56,6 +67,8 @@ impl<T: Eq + Hash> Default for FilterSet<T> {
             set: Default::default(),
             #[cfg(feature = "std")]
             bloom_filter: Default::default(),
+            #[cfg(feature = "std")]
+            bloom_matcher: Default::default(),
         }
     }
 }
@@ -150,11 +163,14 @@ impl<T: Eq + Hash> FilterSet<T> {
         self.set.contains(value)
     }
 
-    /// Drop the bloom filter if it exists. This should be invoked by any
+    /// Drop the bloom caches if initialized. This should be invoked by any
     /// method taking `&mut self`.
     fn unseal(&mut self) {
         #[cfg(feature = "std")]
-        self.bloom_filter.take();
+        {
+            self.bloom_filter.take();
+            self.bloom_matcher.take();
+        }
     }
 
     /// Insert a value into the filter
@@ -178,7 +194,7 @@ impl<T: AsRef<[u8]> + Eq + Hash> FilterSet<T> {
     /// Get a reference to the BloomFilter.
     #[cfg(feature = "std")]
     pub fn bloom_filter_ref(&self) -> &BloomFilter {
-        self.bloom_filter.get_or_init(|| self.make_bloom_filter())
+        self.bloom_filter.get_or_init(|| Arc::new(self.make_bloom_filter()))
     }
 
     /// Returns a list of Bloom (BloomFilter) corresponding to the filter's values
@@ -197,6 +213,23 @@ impl<T: AsRef<[u8]> + Eq + Hash> FilterSet<T> {
     /// Returns a list of Bloom (BloomFilter) corresponding to the filter's values
     fn make_bloom_filter(&self) -> BloomFilter {
         self.set.iter().map(|a| BloomInput::Raw(a.as_ref()).into()).collect::<Vec<Bloom>>().into()
+    }
+
+    /// Tests a nonzero header bloom. An empty set is a wildcard.
+    fn matches_bloom(&self, header: &Bloom) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        #[cfg(feature = "std")]
+        {
+            self.bloom_matcher
+                .get_or_init(|| Arc::new(bloom::BloomMatcher::new(self.iter())))
+                .matches(header)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            self.iter().any(|value| header.contains_input(BloomInput::Raw(value.as_ref())))
+        }
     }
 }
 
@@ -675,9 +708,13 @@ impl Filter {
 
     /// Check whether the provided bloom contains all topics and the address we
     /// wish to filter on.
+    #[inline]
     pub fn matches_bloom(&self, bloom: Bloom) -> bool {
-        self.address_bloom_filter().matches(bloom)
-            && self.topics_bloom_filter().iter().all(|topic_bloom| topic_bloom.matches(bloom))
+        if bloom == Bloom::ZERO {
+            return self.address.is_empty() && !self.has_topics();
+        }
+        self.address.matches_bloom(&bloom)
+            && self.topics.iter().all(|topic| topic.matches_bloom(&bloom))
     }
 
     /// Returns `true` if the filter matches the given topics.
@@ -2087,9 +2124,73 @@ mod tests {
         let clone = filter.clone();
 
         // Initializes the address bloom cache of `filter` only
-        let _ = filter.matches_bloom(Bloom::ZERO);
+        let _ = filter.matches_bloom(Bloom::from(BloomInput::Raw(Address::ZERO.as_slice())));
 
         assert_eq!(filter, clone);
+    }
+
+    #[test]
+    fn header_bloom_matches_full_masks() {
+        let address = Address::with_last_byte(42);
+        let address_bloom = Bloom::from(BloomInput::Raw(address.as_slice()));
+        let topics =
+            (0u32..1024).map(|i| B256::left_padding_from(&i.to_be_bytes())).collect::<Vec<_>>();
+        for count in [0, 1, 16, 255, 256, topics.len()] {
+            let filter = Filter::new().address(address).topic3(topics[..count].to_vec());
+            let addresses = filter.address_bloom_filter();
+            let masks = filter.topics_bloom_filter();
+            let reference =
+                |header| addresses.matches(header) && masks.iter().all(|m| m.matches(header));
+
+            for &topic in topics.iter().step_by(31).chain(topics.last()) {
+                let topic_bloom = Bloom::from(BloomInput::Raw(topic.as_slice()));
+                for header in [topic_bloom, topic_bloom | address_bloom] {
+                    assert_eq!(filter.matches_bloom(header), reference(header));
+                }
+            }
+            for header in
+                [Bloom::ZERO, address_bloom, Bloom::repeat_byte(0xff), Bloom::repeat_byte(0x55)]
+            {
+                assert_eq!(filter.matches_bloom(header), reference(header));
+            }
+        }
+        assert!(Filter::new().matches_bloom(Bloom::ZERO));
+        assert!(!Filter::new().topic3(topics[0]).matches_bloom(Bloom::ZERO));
+        assert!(BloomFilter::from(vec![Bloom::ZERO]).matches(Bloom::ZERO));
+    }
+
+    #[test]
+    fn cloned_filters_invalidate_their_own_bloom_caches() {
+        let first = B256::with_last_byte(1);
+        let second = B256::with_last_byte(2);
+        let first_bloom = Bloom::from(BloomInput::Raw(first.as_slice()));
+        let second_bloom = Bloom::from(BloomInput::Raw(second.as_slice()));
+        let original = Filter::new().topic1(first);
+        assert!(original.matches_bloom(first_bloom));
+        assert!(original.topics[1].bloom_filter().matches(first_bloom));
+        let mut changed = original.clone();
+        changed.topics[1].insert(second);
+        assert!(changed.matches_bloom(second_bloom));
+        assert!(changed.topics[1].bloom_filter().matches(second_bloom));
+        changed.topics[1].remove(&first);
+        assert!(!changed.matches_bloom(first_bloom));
+        assert!(!changed.topics[1].bloom_filter().matches(first_bloom));
+        let extended = original.clone().topic1(original.topics[1].clone().extend(second));
+        assert!(extended.matches_bloom(second_bloom));
+        assert!(original.matches_bloom(first_bloom));
+        assert!(!original.matches_bloom(second_bloom));
+    }
+
+    #[test]
+    #[cfg(feature = "std")]
+    fn rejected_headers_leave_unused_sets_uncompiled() {
+        let filter = Filter::new().event_signature(B256::ZERO).topic1(B256::with_last_byte(1));
+        assert!(!filter.matches_bloom(Bloom::ZERO));
+        assert!(filter.topics[0].bloom_matcher.get().is_none());
+        assert!(!filter.matches_bloom(Bloom::from(BloomInput::Raw(Address::ZERO.as_slice()))));
+        assert!(filter.topics[0].bloom_matcher.get().is_some());
+        assert!(filter.topics[1].bloom_matcher.get().is_none());
+        assert!(filter.topics[0].bloom_filter.get().is_none());
     }
 
     #[test]

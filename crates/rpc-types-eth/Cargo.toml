@@ -60,6 +60,12 @@ rand.workspace = true
 similar-asserts.workspace = true
 assert_matches.workspace = true
 bincode = { workspace = true, features = ["serde"] }
+criterion.workspace = true
+
+[[bench]]
+name = "filter_bloom"
+harness = false
+required-features = ["std"]
 
 [features]
 account-ext = ["dep:alloy-trie", "alloy-trie/account-ext", "alloy-trie/serde"]
