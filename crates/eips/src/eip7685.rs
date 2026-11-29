@@ -130,7 +130,6 @@ impl Requests {
     #[cfg(feature = "sha2")]
     pub fn requests_hash(&self) -> B256 {
         use sha2::{Digest, Sha256};
-        let mut hash = Sha256::new();
 
         let mut requests: Vec<_> = self
             .0
@@ -142,12 +141,17 @@ impl Requests {
             })
             .collect();
 
+        if requests.is_empty() {
+            return EMPTY_REQUESTS_HASH;
+        }
+
         // requests should only contain unique types: `id [r1,r2,..]`
         requests.sort_unstable_by_key(|req| {
             // SAFETY: only includes non-empty requests
             req[0]
         });
 
+        let mut hash = Sha256::new();
         for req in requests {
             let mut req_hash = Sha256::new();
             req_hash.update(req);
@@ -246,6 +250,18 @@ mod tests {
             ])
             .requests_hash(),
             b256!("be3a57667b9bb9e0275019c0faf0f415fdc8385a408fd03e13a5c50615e3530c"),
+        );
+    }
+
+    #[test]
+    fn requests_hash_ignores_empty_entries() {
+        let mut requests = Requests::from_requests([vec![], vec![0x01]]);
+        assert_eq!(requests.requests_hash(), EMPTY_REQUESTS_HASH);
+
+        requests.push_request(Bytes::from_static(&[0x02, 0xab]));
+        assert_eq!(
+            requests.requests_hash(),
+            Requests::from_requests([[0x02, 0xab]]).requests_hash()
         );
     }
 }
