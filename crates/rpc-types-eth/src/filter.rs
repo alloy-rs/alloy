@@ -767,6 +767,12 @@ impl Filter {
         self.matches_topics(log.topics())
     }
 
+    /// Prepares the address and topic constraints for matching many logs against this filter.
+    /// The matcher borrows the filter and allocates no memory.
+    pub fn matcher(&self) -> LogFilterMatcher<'_> {
+        self.into()
+    }
+
     /// Check if a [`crate::Log`] matches the filter. This will check topics,
     /// address, and block option.
     ///
@@ -850,13 +856,15 @@ impl Filter {
             return;
         }
 
+        let matcher = self.matcher();
+
         // Tracks the index of a log in the entire block
         let mut log_index: u64 = 0;
 
         // Iterate over receipts and append matching logs
         for (receipt_idx, (tx_hash, receipt)) in tx_hashes_and_receipts.into_iter().enumerate() {
             for log in receipt.logs() {
-                if self.matches(log) {
+                if matcher.matches(log) {
                     let log = crate::Log {
                         inner: log.clone(),
                         block_hash: Some(block_num_hash.hash),
@@ -932,7 +940,7 @@ impl Filter {
         R: alloy_consensus::TxReceipt<Log = alloy_primitives::Log>,
     {
         FilterReceiptsIter {
-            filter: self,
+            matcher: self.matcher(),
             blocks_iter: receipts.into_iter(),
             current_block: None,
             current_logs: None,
@@ -1508,6 +1516,81 @@ impl FilteredParams {
     }
 }
 
+/// Borrowed address and topic constraints for repeated exact log matching.
+///
+/// Construct this once per receipt scan with [`Filter::matcher`]. Block constraints and bloom
+/// checks can be applied separately using the original [`Filter`].
+#[derive(Clone, Copy, Debug)]
+pub struct LogFilterMatcher<'a> {
+    filter: &'a Filter,
+    address: SetMatcher<'a, Address>,
+    topics: [SetMatcher<'a, B256>; 4],
+    required_topics: usize,
+}
+
+impl<'a> From<&'a Filter> for LogFilterMatcher<'a> {
+    fn from(filter: &'a Filter) -> Self {
+        Self {
+            filter,
+            address: SetMatcher::new(&filter.address),
+            topics: filter.topics.each_ref().map(SetMatcher::new),
+            required_topics: filter
+                .topics
+                .iter()
+                .rposition(|set| !set.is_empty())
+                .map_or(0, |i| i + 1),
+        }
+    }
+}
+
+impl<'a> LogFilterMatcher<'a> {
+    /// Returns the original filter, including its block constraints.
+    pub const fn filter(&self) -> &'a Filter {
+        self.filter
+    }
+
+    /// Returns the same result as [`Filter::matches`] for the log's address and topics.
+    #[inline]
+    pub fn matches(&self, log: &Log) -> bool {
+        let topics = log.topics();
+        self.address.matches(&log.address)
+            && topics.len() >= self.required_topics
+            && topics.len() <= self.topics.len()
+            && self.topics[..self.required_topics]
+                .iter()
+                .zip(topics)
+                .all(|(set, topic)| set.matches(topic))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SetMatcher<'a, T: Eq + Hash> {
+    Any,
+    One(&'a T),
+    Many(&'a FilterSet<T>),
+}
+
+impl<'a, T: Eq + Hash> SetMatcher<'a, T> {
+    fn new(set: &'a FilterSet<T>) -> Self {
+        if set.len() > 1 {
+            Self::Many(set)
+        } else if let Some(value) = set.iter().next() {
+            Self::One(value)
+        } else {
+            Self::Any
+        }
+    }
+
+    #[inline]
+    fn matches(&self, value: &T) -> bool {
+        match self {
+            Self::Any => true,
+            Self::One(single) => *single == value,
+            Self::Many(set) => set.contains(value),
+        }
+    }
+}
+
 /// Iterator that yields logs from receipts that match a filter.
 ///
 /// This iterator processes blocks of receipts, yielding all logs that match
@@ -1518,7 +1601,7 @@ where
     I::Item: IntoIterator<Item = R>,
     R: alloy_consensus::TxReceipt<Log = alloy_primitives::Log>,
 {
-    filter: &'a Filter,
+    matcher: LogFilterMatcher<'a>,
     blocks_iter: I,
     current_block: Option<<I::Item as IntoIterator>::IntoIter>,
     current_logs: Option<alloc::vec::IntoIter<alloy_primitives::Log>>,
@@ -1532,7 +1615,7 @@ where
 {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("FilterReceiptsIter")
-            .field("filter", &self.filter)
+            .field("filter", self.matcher.filter())
             .field("has_current_block", &self.current_block.is_some())
             .field("has_current_logs", &self.current_logs.is_some())
             .finish()
@@ -1552,7 +1635,7 @@ where
             // First, try to return a log from current logs iterator
             if let Some(ref mut logs) = self.current_logs {
                 if let Some(log) = logs.next() {
-                    if self.filter.matches(&log) {
+                    if self.matcher.matches(&log) {
                         return Some(log);
                     }
                     continue;
@@ -1585,6 +1668,34 @@ mod tests {
     #[cfg(feature = "serde")]
     use serde_json::json;
     use similar_asserts::assert_eq;
+
+    #[test]
+    fn prepared_matcher_agrees_with_filter() {
+        let a = B256::with_last_byte(1);
+        let b = B256::with_last_byte(2);
+        let other = B256::ZERO;
+        let addr = Address::with_last_byte(1);
+        let second = Address::with_last_byte(2);
+        for filter in [
+            Filter::new(),
+            Filter::new().address(addr).event_signature(a),
+            Filter::new().address(vec![addr, second]).event_signature(vec![a, b]),
+            Filter::new().topic2(vec![a, b]),
+            Filter::new().topic1(a).topic3(b),
+        ] {
+            let matcher = filter.matcher();
+            for address in [addr, second, Address::ZERO] {
+                for len in 0..=5 {
+                    for bits in 0..3usize.pow(len) {
+                        let topics =
+                            (0..len).map(|pos| [a, b, other][bits / 3usize.pow(pos) % 3]).collect();
+                        let log = Log::new_unchecked(address, topics, Bytes::new());
+                        assert_eq!(matcher.matches(&log), filter.matches(&log));
+                    }
+                }
+            }
+        }
+    }
 
     #[cfg(feature = "serde")]
     fn serialize<T: serde::Serialize>(t: &T) -> serde_json::Value {
