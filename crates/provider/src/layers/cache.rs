@@ -48,6 +48,10 @@ use std::{
 /// Clones of a [`CacheLayer`] and its [`SharedCache`] share the same storage, so use one cache
 /// per chain: layering the same cache onto providers for different chains, or loading a cache
 /// file saved on another chain, serves responses from the wrong chain.
+///
+/// Cached entries are not updated after a reorg. Responses for explicit block numbers and
+/// transaction hashes are kept as first seen, so only cache blocks you consider final, or query
+/// by block hash.
 #[derive(Debug, Clone)]
 pub struct CacheLayer {
     /// In-memory LRU cache, mapping requests to responses.
@@ -799,7 +803,7 @@ impl<Params: RpcSend> RequestType<Params> {
         self.params.clone()
     }
 
-    /// Returns true if the request can be safely served from cache.
+    /// Returns true if the request is pinned to a block number or hash, and may be cached.
     const fn should_cache(&self) -> bool {
         if let Some(block_id) = self.block_id {
             return match block_id {
