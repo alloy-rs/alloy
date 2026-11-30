@@ -194,6 +194,10 @@ impl<T: AsRef<[u8]> + Eq + Hash> FilterSet<T> {
     /// Get a reference to the BloomFilter.
     #[cfg(feature = "std")]
     pub fn bloom_filter_ref(&self) -> &BloomFilter {
+        if self.is_empty() {
+            static EMPTY: BloomFilter = BloomFilter(Vec::new());
+            return &EMPTY;
+        }
         self.bloom_filter.get_or_init(|| Arc::new(self.make_bloom_filter()))
     }
 
