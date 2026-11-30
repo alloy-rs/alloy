@@ -74,6 +74,10 @@ impl<N: Network> TxFiller<N> for ChainIdFiller {
         }
     }
 
+    fn fill_sync_after_prepare(&self, tx: &mut SendableTx<N>) {
+        self.fill_sync(tx);
+    }
+
     async fn prepare<P>(
         &self,
         provider: &P,

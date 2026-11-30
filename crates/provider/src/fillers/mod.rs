@@ -214,11 +214,11 @@ pub trait TxFiller<N: Network = Ethereum>: Clone + Send + Sync + std::fmt::Debug
     /// Performs any synchronous filling. This should be called before
     /// [`TxFiller::prepare`] and [`TxFiller::fill`] to fill in any properties
     /// that can be filled synchronously.
-    ///
-    /// [`TxFiller::prepare_and_fill`] calls it again between `prepare` and `fill`, so values
-    /// cached by `prepare` are applied before any filler signs the request. Implementations must
-    /// be idempotent.
     fn fill_sync(&self, tx: &mut SendableTx<N>);
+
+    /// Applies values cached by [`Self::prepare`] before any joined filler can sign the request.
+    /// Fillers that do all their work in [`Self::fill`] can use the default implementation.
+    fn fill_sync_after_prepare(&self, _tx: &mut SendableTx<N>) {}
 
     /// Prepares fillable properties, potentially by making an RPC request.
     fn prepare<P: Provider<N>>(
@@ -265,9 +265,7 @@ pub trait TxFiller<N: Network = Ethereum>: Clone + Send + Sync + std::fmt::Debug
             let fillable =
                 self.prepare(provider, tx.as_builder().expect("checked by is_envelope")).await?;
 
-            // Apply values cached by `prepare`, such as a fetched chain ID, before a signer
-            // consumes the request.
-            self.fill_sync(&mut tx);
+            self.fill_sync_after_prepare(&mut tx);
 
             self.fill(fillable, tx).await
         }
@@ -1065,7 +1063,10 @@ mod tests {
     };
 
     #[derive(Clone, Debug, Default)]
-    struct LoopingFiller(Arc<AtomicUsize>);
+    struct LoopingFiller {
+        sync_calls: Arc<AtomicUsize>,
+        fill_calls: Arc<AtomicUsize>,
+    }
 
     impl TxFiller for LoopingFiller {
         type Fillable = ();
@@ -1074,7 +1075,9 @@ mod tests {
             FillerControlFlow::Ready
         }
 
-        fn fill_sync(&self, _tx: &mut SendableTx<Ethereum>) {}
+        fn fill_sync(&self, _tx: &mut SendableTx<Ethereum>) {
+            self.sync_calls.fetch_add(1, Ordering::Relaxed);
+        }
 
         async fn prepare<P: Provider>(
             &self,
@@ -1089,7 +1092,7 @@ mod tests {
             (): (),
             tx: SendableTx<Ethereum>,
         ) -> TransportResult<SendableTx<Ethereum>> {
-            self.0.fetch_add(1, Ordering::Relaxed);
+            self.fill_calls.fetch_add(1, Ordering::Relaxed);
             Ok(tx)
         }
     }
@@ -1149,7 +1152,8 @@ mod tests {
     #[tokio::test]
     async fn looping_filler_returns_local_usage_error() {
         let filler = LoopingFiller::default();
-        let calls = filler.0.clone();
+        let calls = filler.fill_calls.clone();
+        let sync_calls = filler.sync_calls.clone();
         let inner = RootProvider::<Ethereum>::new(alloy_rpc_client::RpcClient::mocked(
             alloy_transport::mock::Asserter::new(),
         ));
@@ -1159,6 +1163,7 @@ mod tests {
         assert!(matches!(err, RpcError::LocalUsageError(_)));
         assert!(err.to_string().contains("Tx filler loop detected"));
         assert_eq!(calls.load(Ordering::Relaxed), 20);
+        assert_eq!(sync_calls.load(Ordering::Relaxed), 20);
     }
 
     #[tokio::test]
