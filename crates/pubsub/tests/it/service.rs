@@ -207,6 +207,36 @@ async fn duplicate_in_flight_id_is_rejected() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn service_ids_are_reserved_across_reconnects() {
+    let (frontend, _, [mut first, mut second, mut third]) = spawn_service().await;
+    let local_id = subscribe(&frontend, &mut first, 1, json!(["newHeads"]), "0xaaa").await;
+    let mut sub = frontend.get_subscription(local_id).await.unwrap();
+
+    for prefix in ["resubscribe-", "unsubscribe-"] {
+        let id = Id::String(format!("{prefix}{local_id}"));
+        let req = Request::new("eth_blockNumber", id, ()).serialize().unwrap();
+        let err = within(frontend.send(req)).await.unwrap_err();
+        assert_eq!(err.to_string(), "request id is reserved for pubsub");
+    }
+
+    first.close();
+    let resub = second.recv().await;
+    assert_eq!(resub["id"], format!("resubscribe-{local_id}"));
+    second.close(); // Disconnect before the resubscription is acknowledged.
+    assert_eq!(third.recv().await, resub);
+    third.respond(resub["id"].clone(), json!("0xbbb"));
+    third.notify("0xbbb", json!(42));
+    assert_eq!(within(sub.recv()).await.unwrap().get(), "42");
+
+    let req =
+        Request::new("eth_blockNumber", Id::String("client-id".into()), ()).serialize().unwrap();
+    let resp = tokio::spawn(frontend.send(req));
+    assert_eq!(third.recv().await["id"], "client-id");
+    third.respond("client-id", json!("0xff"));
+    assert_eq!(within(resp).await.unwrap().unwrap().id, Id::String("client-id".into()));
+}
+
+#[tokio::test(start_paused = true)]
 async fn resubscription_does_not_replace_pending_request_with_same_id() {
     let (frontend, _, [mut first, mut second]) = spawn_service().await;
     let local_id = subscribe(&frontend, &mut first, 0, json!(["newHeads"]), "0xaaa").await;

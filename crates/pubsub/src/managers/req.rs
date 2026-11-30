@@ -19,11 +19,9 @@ impl RequestManager {
         self.reqs.iter()
     }
 
-    /// Discard ordinary requests whose callers are no longer waiting.
-    pub(crate) fn remove_cancelled(&mut self) {
-        // Internal resubscriptions have no response receiver, but still need
-        // their acknowledgement to restore subscription delivery.
-        self.reqs.retain(|_, req| req.is_subscription() || !req.tx.is_closed());
+    /// Retain the requests selected for replay on a new connection.
+    pub(crate) fn retain(&mut self, keep: impl FnMut(&Id, &mut InFlight) -> bool) {
+        self.reqs.retain(keep);
     }
 
     /// Returns `true` if a request with this ID is in flight.
