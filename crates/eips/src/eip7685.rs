@@ -239,8 +239,10 @@ mod tests {
 
     #[test]
     fn test_consistent_requests_hash() {
+        use sha2::{Digest, Sha256};
+
         // We test that the empty requests hash is consistent with the EIP-7685 definition.
-        assert_eq!(Requests::default().requests_hash(), EMPTY_REQUESTS_HASH);
+        assert_eq!(Requests::default().requests_hash(), B256::new(Sha256::digest([]).into()));
 
         // Test to hash a non-empty vector of requests.
         assert_eq!(
