@@ -113,6 +113,7 @@ dependencies = [
  "bincode",
  "borsh",
  "c-kzg",
+ "criterion",
  "derive_more",
  "either",
  "k256 0.13.4",
