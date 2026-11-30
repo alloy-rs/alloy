@@ -3,7 +3,7 @@ use crate::{
         Blob, BlobAndProofV2, BlobTransactionSidecar, Bytes48, BYTES_PER_BLOB,
         BYTES_PER_COMMITMENT, BYTES_PER_PROOF,
     },
-    eip7594::{CELLS_PER_EXT_BLOB, EIP_7594_WRAPPER_VERSION},
+    eip7594::{Cell, BYTES_PER_CELL, CELLS_PER_EXT_BLOB, EIP_7594_WRAPPER_VERSION},
 };
 use alloc::vec::Vec;
 use alloy_primitives::{B128, B256};
@@ -637,7 +637,13 @@ impl BlobTransactionSidecarEip7594 {
             let ckzg_cells = crate::eip7594::Cell::slice_as_ckzg(blob_cells);
             let (recovered_cells, recovered_proofs) =
                 settings.recover_cells_and_kzg_proofs(&cell_indices, ckzg_cells)?;
-            let blob = reconstruct_blob(recovered_cells.as_ref());
+            let recovered = c_kzg::Cell::slice_as_alloy(recovered_cells.as_ref());
+            let blob = blob_from_data_cells(recovered).ok_or(
+                BlobCellRecoveryError::CellCountMismatch {
+                    provided: recovered.len(),
+                    expected: CELLS_PER_EXT_BLOB,
+                },
+            )?;
 
             let commitment = settings.blob_to_kzg_commitment(blob.as_ckzg())?;
             let commitment = Bytes48::from_ckzg(commitment.to_bytes());
@@ -1211,19 +1217,17 @@ impl From<c_kzg::Error> for BlobCellRecoveryError {
     }
 }
 
-#[cfg(feature = "kzg")]
-fn reconstruct_blob(recovered_cells: &[c_kzg::Cell; CELLS_PER_EXT_BLOB]) -> Blob {
-    // `RecoverCells` returns cells in the canonical EIP-7594 order. The first half is the
-    // original blob data; the remaining cells are the extension used for sampling and proofs.
-    // The KZG backend performs the recovery, while this wrapper only materializes the original
-    // blob cells.
-    let mut blob = [0u8; BYTES_PER_BLOB];
-    for (cell_index, cell) in recovered_cells.iter().take(CELLS_PER_EXT_BLOB / 2).enumerate() {
-        let start = cell_index * crate::eip7594::BYTES_PER_CELL;
-        let end = start + crate::eip7594::BYTES_PER_CELL;
-        blob[start..end].copy_from_slice(cell.as_alloy().as_slice());
+/// Joins the first [`CELLS_PER_EXT_BLOB`] / 2 cells of an extended blob, which hold the blob
+/// itself.
+///
+/// Returns `None` if there are fewer cells. No KZG work is done, so the cells aren't checked.
+pub fn blob_from_data_cells(cells: &[Cell]) -> Option<Blob> {
+    let cells = cells.first_chunk::<{ CELLS_PER_EXT_BLOB / 2 }>()?;
+    let mut blob = Blob::ZERO;
+    for (chunk, cell) in blob.as_chunks_mut::<BYTES_PER_CELL>().0.iter_mut().zip(cells) {
+        chunk.copy_from_slice(cell.as_slice());
     }
-    Blob::new(blob)
+    Some(blob)
 }
 
 impl Encodable for BlobTransactionSidecarEip7594 {
@@ -2120,5 +2124,19 @@ mod tests {
         assert!(BlobCellMask::ALL.first(half).is_recoverable());
         assert!(!BlobCellMask::ALL.first(half - 1).is_recoverable());
         assert!(!BlobCellMask::default().is_recoverable());
+    }
+
+    #[test]
+    fn blob_from_data_cells_joins_the_first_half() {
+        let blob = Blob::repeat_byte(0x11);
+        let mut cells =
+            blob.as_chunks::<BYTES_PER_CELL>().0.iter().map(Cell::from).collect::<Vec<_>>();
+        assert_eq!(blob_from_data_cells(&cells[..CELLS_PER_EXT_BLOB / 2 - 1]), None);
+
+        cells[1] = Cell::repeat_byte(0x22);
+        cells.resize(CELLS_PER_EXT_BLOB, Cell::repeat_byte(0x33));
+        let mut expected = blob;
+        expected[BYTES_PER_CELL..2 * BYTES_PER_CELL].fill(0x22);
+        assert_eq!(blob_from_data_cells(&cells), Some(expected));
     }
 }
