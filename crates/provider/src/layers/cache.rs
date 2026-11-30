@@ -807,7 +807,8 @@ impl<Params: RpcSend> RequestType<Params> {
         self.params.clone()
     }
 
-    /// Returns true for an explicit block number or a block hash without a canonicality requirement.
+    /// Returns true for an explicit block number or a block hash without a canonicality
+    /// requirement.
     const fn should_cache(&self) -> bool {
         if let Some(block_id) = self.block_id {
             return match block_id {
