@@ -109,7 +109,7 @@ where
     let body = body.as_ref();
 
     if tracing::enabled!(tracing::Level::TRACE) {
-        tracing::trace!(body = %String::from_utf8_lossy(body), "response body");
+        tracing::trace!(body = %lossy_text(body), "response body");
     } else {
         tracing::debug!(bytes = body.len(), "retrieved response body");
     }
@@ -121,9 +121,38 @@ where
     // Deserialize a Box<RawValue> from the body. If deserialization fails, return
     // the body as a string in the error. The conversion to String
     // is lossy and may not cover all the bytes in the body.
-    serde_json::from_slice(body).map_err(|err| {
-        alloy_transport::TransportError::deser_err(err, String::from_utf8_lossy(body))
-    })
+    serde_json::from_slice(body)
+        .map_err(|err| alloy_transport::TransportError::deser_err(err, lossy_text(body)))
+}
+
+/// The maximum number of bytes of a response body that is not valid UTF-8 kept as text.
+#[cfg(any(
+    all(feature = "reqwest", not(all(target_os = "wasi", target_env = "p1"))),
+    all(not(target_family = "wasm"), feature = "hyper")
+))]
+const MAX_LOSSY_BODY_SIZE: usize = 4 * 1024;
+
+/// Converts a response body to the text of an error or a log.
+///
+/// Valid UTF-8 is kept whole, as retry policies parse error payloads from the text. A longer body
+/// that is not valid UTF-8 is truncated to [`MAX_LOSSY_BODY_SIZE`] bytes, as the lossy conversion
+/// expands every invalid byte to a 3-byte U+FFFD.
+#[cfg(any(
+    all(feature = "reqwest", not(all(target_os = "wasi", target_env = "p1"))),
+    all(not(target_family = "wasm"), feature = "hyper")
+))]
+fn lossy_text(body: &[u8]) -> std::borrow::Cow<'_, str> {
+    if body.len() <= MAX_LOSSY_BODY_SIZE {
+        return String::from_utf8_lossy(body);
+    }
+    match core::str::from_utf8(body) {
+        Ok(text) => text.into(),
+        Err(_) => {
+            let (head, rest) = body.split_at(MAX_LOSSY_BODY_SIZE);
+            format!("{}... <{} more bytes truncated>", String::from_utf8_lossy(head), rest.len())
+                .into()
+        }
+    }
 }
 
 /// Connection details for an HTTP transport.
@@ -416,7 +445,7 @@ mod tests {
     )
 ))]
 mod response_tests {
-    use super::{body, handle_response, parse_retry_after};
+    use super::{body, handle_response, parse_retry_after, MAX_LOSSY_BODY_SIZE};
     use alloy_transport::{TransportError, TransportErrorKind};
     use std::{io, time::Duration};
 
@@ -444,6 +473,23 @@ mod response_tests {
         let err = handle_response(200, None, Ok::<_, body::BodyError<io::Error>>(&b"not json"[..]))
             .unwrap_err();
         assert!(err.is_deser_error());
+
+        // Only a long body that is not valid UTF-8 is truncated.
+        let deser_text = |body: &[u8]| {
+            let err = handle_response(200, None, Ok::<_, body::BodyError<io::Error>>(body));
+            let TransportError::DeserError { text, .. } = err.unwrap_err() else {
+                panic!("expected deser error")
+            };
+            text
+        };
+        assert_eq!(deser_text(b"\xffnot json"), "\u{fffd}not json");
+        let long = "a".repeat(MAX_LOSSY_BODY_SIZE + 10);
+        assert_eq!(deser_text(long.as_bytes()), long);
+        let head = "\u{fffd}".repeat(MAX_LOSSY_BODY_SIZE);
+        assert_eq!(
+            deser_text(&[0xff; MAX_LOSSY_BODY_SIZE + 10]),
+            format!("{head}... <10 more bytes truncated>")
+        );
 
         let rpc_err =
             handle_response(500, None, Ok::<_, body::BodyError<io::Error>>(JSON_RPC_ERROR))
