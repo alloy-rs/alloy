@@ -71,6 +71,13 @@ impl PubSubFrontend {
     /// Send a request.
     ///
     /// Pending requests receive the terminal connection error if the service cannot reconnect.
+    ///
+    /// Responses are matched to requests by ID, so the ID must not be in use by another request
+    /// on this service whose response has not arrived yet. A request whose caller stopped
+    /// waiting keeps its ID until the response arrives or the service reconnects. This includes
+    /// requests sent through clones of this frontend. A request that reuses such an ID fails
+    /// with an error. String IDs starting with
+    /// `resubscribe-` or `unsubscribe-` are reserved for the service.
     pub fn send(
         &self,
         req: SerializedRequest,

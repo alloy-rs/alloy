@@ -97,8 +97,18 @@ impl<T: PubSubConnect> PubSubService<T> {
         self.subs.drop_server_ids();
 
         // Dispatch all subscription requests.
-        for (_, sub) in self.subs.iter() {
-            let req = sub.request().to_owned();
+        for (local_id, sub) in self.subs.iter() {
+            // A string ID keeps the re-subscription from replacing a pending request that reuses
+            // the original subscribe request's ID. The params are passed through verbatim so the
+            // params hash, and with it the local ID, stays the same.
+            let orig = sub.request();
+            let id = Id::String(format!("resubscribe-{local_id}"));
+            let mut req = match orig.params() {
+                Some(params) => Request::new(orig.method_clone(), id, params).serialize(),
+                None => Request::new(orig.method_clone(), id, ()).serialize(),
+            }
+            .expect("no ser error");
+            req.set_subscription_status(true);
             let (in_flight, _) = InFlight::new(req.clone(), sub.tx.receiver_count());
             self.in_flights.insert(in_flight);
 
@@ -118,6 +128,15 @@ impl<T: PubSubConnect> PubSubService<T> {
     fn service_request(&mut self, in_flight: InFlight) -> TransportResult<()> {
         // A caller may have stopped waiting while reconnect blocked this queue.
         if !in_flight.is_subscription() && in_flight.tx.is_closed() {
+            return Ok(());
+        }
+        // Responses are routed by ID, so a second request with an ID that is still registered
+        // would take the earlier request's response. The server answers the earlier request
+        // even if its caller stopped waiting.
+        if self.in_flights.contains(in_flight.request.id()) {
+            let _ = in_flight
+                .tx
+                .send(Err(TransportErrorKind::custom_str("request id is already in flight")));
             return Ok(());
         }
         let brv = in_flight.request().serialized().to_owned();
@@ -838,8 +857,8 @@ mod tests {
         // Re-subscribing after a reconnect does not add a holder.
         service.reconnect().await.unwrap();
         replacement_interface.from_frontend.try_recv().unwrap();
-        let resp = r#"{"jsonrpc":"2.0","id":1,"result":"0x3"}"#;
-        service.handle_item(serde_json::from_str(resp).unwrap()).unwrap();
+        let resp = format!(r#"{{"jsonrpc":"2.0","id":"resubscribe-{local_id}","result":"0x3"}}"#);
+        service.handle_item(serde_json::from_str(&resp).unwrap()).unwrap();
 
         // The first release leaves the subscription open for the other holder.
         service.service_unsubscribe(local_id).unwrap();

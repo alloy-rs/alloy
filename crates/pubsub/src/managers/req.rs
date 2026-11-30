@@ -26,6 +26,11 @@ impl RequestManager {
         self.reqs.retain(|_, req| req.is_subscription() || !req.tx.is_closed());
     }
 
+    /// Returns `true` if a request with this ID is in flight.
+    pub(crate) fn contains(&self, id: &Id) -> bool {
+        self.reqs.contains_key(id)
+    }
+
     /// Insert a new in-flight request.
     pub(crate) fn insert(&mut self, in_flight: InFlight) {
         self.reqs.insert(in_flight.request.id().clone(), in_flight);

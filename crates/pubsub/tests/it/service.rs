@@ -53,7 +53,8 @@ impl Backend {
         self.0.send_to_frontend(serde_json::from_str(&item.to_string()).unwrap()).unwrap();
     }
 
-    fn respond(&self, id: u64, result: Value) {
+    fn respond(&self, id: impl Into<Value>, result: Value) {
+        let id = id.into();
         self.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
     }
 
@@ -128,8 +129,10 @@ async fn reconnect_reissues_pending_request() {
 #[tokio::test(start_paused = true)]
 async fn reconnect_resubscribes_under_new_server_id() {
     let (frontend, _, [mut first, mut second]) = spawn_service().await;
-    let expected = to_json(&request("eth_subscribe", 1, json!(["newHeads"])));
     let local_id = subscribe(&frontend, &mut first, 1, json!(["newHeads"]), "0xaaa").await;
+    let resub_id = format!("resubscribe-{local_id}");
+    let mut expected = to_json(&request("eth_subscribe", 1, json!(["newHeads"])));
+    expected["id"] = json!(resub_id);
     let mut sub = frontend.get_subscription(local_id).await.unwrap();
     first.notify("0xaaa", json!(1));
     assert_eq!(within(sub.recv()).await.unwrap().get(), "1");
@@ -137,7 +140,7 @@ async fn reconnect_resubscribes_under_new_server_id() {
     first.close();
     assert_eq!(second.recv().await, expected);
     second.notify("0xaaa", json!(2));
-    second.respond(1, json!("0xbbb"));
+    second.respond(resub_id, json!("0xbbb"));
     second.notify("0xaaa", json!(3));
     second.notify("0xbbb", json!(4));
 
@@ -154,10 +157,11 @@ async fn unsubscribe_during_resubscribe_keeps_service_alive() {
     drop(frontend.get_subscription(local_id).await.unwrap());
 
     first.close();
-    assert_eq!(second.recv().await["method"], "eth_subscribe");
+    let resub = second.recv().await;
+    assert_eq!(resub["method"], "eth_subscribe");
     frontend.unsubscribe(local_id).unwrap();
     assert!(frontend.get_subscription(local_id).await.is_err());
-    second.respond(1, json!("0xbbb"));
+    second.respond(resub["id"].clone(), json!("0xbbb"));
 
     let resp = tokio::spawn(frontend.send(request("eth_blockNumber", 2, json!([]))));
     assert_eq!(second.recv().await["method"], "eth_blockNumber");
@@ -167,6 +171,63 @@ async fn unsubscribe_during_resubscribe_keeps_service_alive() {
         r#""0x10""#
     );
     assert!(frontend.get_subscription(local_id).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn duplicate_in_flight_id_is_rejected() {
+    let (frontend, _, [mut backend]) = spawn_service().await;
+    let first = tokio::spawn(frontend.send(request("eth_getBalance", 0, json!(["0xaa"]))));
+    assert_eq!(backend.recv().await["params"], json!(["0xaa"]));
+
+    let err = within(frontend.send(request("eth_getBalance", 0, json!(["0xbb"])))).await;
+    assert_eq!(err.unwrap_err().to_string(), "request id is already in flight");
+
+    // The rejected request never reached the backend.
+    let _next = tokio::spawn(frontend.send(request("eth_getBalance", 1, json!(["0xcc"]))));
+    assert_eq!(backend.recv().await["params"], json!(["0xcc"]));
+
+    backend.respond(0, json!("0x64"));
+    let resp = within(first).await.unwrap().unwrap();
+    assert_eq!(resp.payload.as_success().unwrap().get(), r#""0x64""#);
+
+    // The ID stays reserved after its caller stops waiting, until the server answers it.
+    let cancelled = tokio::spawn(frontend.send(request("eth_getBalance", 2, json!(["0xdd"]))));
+    assert_eq!(backend.recv().await["params"], json!(["0xdd"]));
+    cancelled.abort();
+    assert!(within(cancelled).await.unwrap_err().is_cancelled());
+    let err = within(frontend.send(request("eth_getBalance", 2, json!(["0xee"])))).await;
+    assert_eq!(err.unwrap_err().to_string(), "request id is already in flight");
+
+    backend.respond(2, json!("0x1"));
+    let reused = tokio::spawn(frontend.send(request("eth_getBalance", 2, json!(["0xee"]))));
+    assert_eq!(backend.recv().await["params"], json!(["0xee"]));
+    backend.respond(2, json!("0x2"));
+    let resp = within(reused).await.unwrap().unwrap();
+    assert_eq!(resp.payload.as_success().unwrap().get(), r#""0x2""#);
+}
+
+#[tokio::test(start_paused = true)]
+async fn resubscription_does_not_replace_pending_request_with_same_id() {
+    let (frontend, _, [mut first, mut second]) = spawn_service().await;
+    let local_id = subscribe(&frontend, &mut first, 0, json!(["newHeads"]), "0xaaa").await;
+    let mut sub = frontend.get_subscription(local_id).await.unwrap();
+    // Another client on the same frontend reuses id 0 after the subscribe completed.
+    let resp = tokio::spawn(frontend.send(request("eth_getBalance", 0, json!(["0xbb"]))));
+    assert_eq!(first.recv().await["method"], "eth_getBalance");
+
+    first.close();
+    assert_eq!(second.recv().await["method"], "eth_getBalance");
+    let resub = second.recv().await;
+    assert_eq!(resub["method"], "eth_subscribe");
+    second.respond(0, json!("0x64"));
+    second.respond(resub["id"].clone(), json!("0xbbb"));
+
+    let resp = within(resp).await.unwrap().unwrap();
+    assert_eq!(resp.payload.as_success().unwrap().get(), r#""0x64""#);
+    second.notify("0x64", json!(1));
+    second.notify("0xbbb", json!(2));
+    assert_eq!(within(sub.recv()).await.unwrap().get(), "2");
+    assert!(sub.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
