@@ -21,6 +21,8 @@ use wasmtimer::tokio::sleep;
 use tokio::time::sleep;
 
 const MAX_RECONNECT_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+const RESUBSCRIBE_PREFIX: &str = "resubscribe-";
+const UNSUBSCRIBE_PREFIX: &str = "unsubscribe-";
 
 /// The service contains the backend handle, a subscription manager, and the
 /// configuration details required to reconnect.
@@ -83,7 +85,12 @@ impl<T: PubSubConnect> PubSubService<T> {
         old_handle.shutdown();
 
         // Re-issue pending requests.
-        self.in_flights.remove_cancelled();
+        self.in_flights.retain(|id, req| {
+            // Active subscriptions get a fresh request below, even if the previous
+            // connection closed before its resubscription was acknowledged.
+            !matches!(id, Id::String(s) if s.starts_with(RESUBSCRIBE_PREFIX))
+                && (req.is_subscription() || !req.tx.is_closed())
+        });
         debug!(count = self.in_flights.len(), "Reissuing pending requests");
         for (_, in_flight) in self.in_flights.iter() {
             let msg = in_flight.request.serialized().to_owned();
@@ -97,8 +104,18 @@ impl<T: PubSubConnect> PubSubService<T> {
         self.subs.drop_server_ids();
 
         // Dispatch all subscription requests.
-        for (_, sub) in self.subs.iter() {
-            let req = sub.request().to_owned();
+        for (local_id, sub) in self.subs.iter() {
+            // A string ID keeps the re-subscription from replacing a pending request that reuses
+            // the original subscribe request's ID. The params are passed through verbatim so the
+            // params hash, and with it the local ID, stays the same.
+            let orig = sub.request();
+            let id = Id::String(format!("{RESUBSCRIBE_PREFIX}{local_id}"));
+            let mut req = match orig.params() {
+                Some(params) => Request::new(orig.method_clone(), id, params).serialize(),
+                None => Request::new(orig.method_clone(), id, ()).serialize(),
+            }
+            .expect("no ser error");
+            req.set_subscription_status(true);
             let (in_flight, _) = InFlight::new(req.clone(), sub.tx.receiver_count());
             self.in_flights.insert(in_flight);
 
@@ -118,6 +135,23 @@ impl<T: PubSubConnect> PubSubService<T> {
     fn service_request(&mut self, in_flight: InFlight) -> TransportResult<()> {
         // A caller may have stopped waiting while reconnect blocked this queue.
         if !in_flight.is_subscription() && in_flight.tx.is_closed() {
+            return Ok(());
+        }
+        let id = in_flight.request.id();
+        if matches!(id, Id::String(s) if s.starts_with(RESUBSCRIBE_PREFIX) || s.starts_with(UNSUBSCRIBE_PREFIX))
+        {
+            let _ = in_flight
+                .tx
+                .send(Err(TransportErrorKind::custom_str("request id is reserved for pubsub")));
+            return Ok(());
+        }
+        // Responses are routed by ID, so a second request with an ID that is still registered
+        // would take the earlier request's response. The server answers the earlier request
+        // even if its caller stopped waiting.
+        if self.in_flights.contains(id) {
+            let _ = in_flight
+                .tx
+                .send(Err(TransportErrorKind::custom_str("request id is already in flight")));
             return Ok(());
         }
         let brv = in_flight.request().serialized().to_owned();
@@ -147,7 +181,7 @@ impl<T: PubSubConnect> PubSubService<T> {
             // A string id keeps the reply from matching a request issued by `RpcClient`,
             // which allocates numeric ids. It is not tracked in `in_flights`, so the reply is
             // dropped on arrival.
-            let id = Id::String(format!("unsubscribe-{local_id}"));
+            let id = Id::String(format!("{UNSUBSCRIBE_PREFIX}{local_id}"));
             let req = Request::new("eth_unsubscribe", id, [server_id]);
             let brv = req.serialize().expect("no ser error").take_request();
 
@@ -573,8 +607,7 @@ mod tests {
         let request =
             Request::new("eth_subscribe", Id::Number(3), ["newHeads"]).serialize().unwrap();
         let expected = request.serialized().get().to_owned();
-        // Internal resubscription requests have no oneshot receiver: delivery
-        // uses the subscription's broadcast channel instead.
+        // A pending caller subscription keeps its wire ID until it is acknowledged.
         let (pending, response) = InFlight::new(request, 16);
         drop(response);
         service.in_flights.insert(pending);
@@ -838,8 +871,8 @@ mod tests {
         // Re-subscribing after a reconnect does not add a holder.
         service.reconnect().await.unwrap();
         replacement_interface.from_frontend.try_recv().unwrap();
-        let resp = r#"{"jsonrpc":"2.0","id":1,"result":"0x3"}"#;
-        service.handle_item(serde_json::from_str(resp).unwrap()).unwrap();
+        let resp = format!(r#"{{"jsonrpc":"2.0","id":"resubscribe-{local_id}","result":"0x3"}}"#);
+        service.handle_item(serde_json::from_str(&resp).unwrap()).unwrap();
 
         // The first release leaves the subscription open for the other holder.
         service.service_unsubscribe(local_id).unwrap();
