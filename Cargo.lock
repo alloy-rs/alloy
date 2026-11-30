@@ -793,6 +793,7 @@ dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-eth",
  "alloy-serde",
+ "alloy-trie",
  "serde",
  "serde_json",
  "similar-asserts",
