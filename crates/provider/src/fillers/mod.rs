@@ -216,6 +216,10 @@ pub trait TxFiller<N: Network = Ethereum>: Clone + Send + Sync + std::fmt::Debug
     /// that can be filled synchronously.
     fn fill_sync(&self, tx: &mut SendableTx<N>);
 
+    /// Applies values cached by [`Self::prepare`] before any joined filler can sign the request.
+    /// Fillers that do all their work in [`Self::fill`] can use the default implementation.
+    fn fill_sync_after_prepare(&self, _tx: &mut SendableTx<N>) {}
+
     /// Prepares fillable properties, potentially by making an RPC request.
     fn prepare<P: Provider<N>>(
         &self,
@@ -248,7 +252,7 @@ pub trait TxFiller<N: Network = Ethereum>: Clone + Send + Sync + std::fmt::Debug
     fn prepare_and_fill<P>(
         &self,
         provider: &P,
-        tx: SendableTx<N>,
+        mut tx: SendableTx<N>,
     ) -> impl_future!(<Output = TransportResult<SendableTx<N>>>)
     where
         P: Provider<N>,
@@ -260,6 +264,8 @@ pub trait TxFiller<N: Network = Ethereum>: Clone + Send + Sync + std::fmt::Debug
 
             let fillable =
                 self.prepare(provider, tx.as_builder().expect("checked by is_envelope")).await?;
+
+            self.fill_sync_after_prepare(&mut tx);
 
             self.fill(fillable, tx).await
         }
@@ -1057,7 +1063,10 @@ mod tests {
     };
 
     #[derive(Clone, Debug, Default)]
-    struct LoopingFiller(Arc<AtomicUsize>);
+    struct LoopingFiller {
+        sync_calls: Arc<AtomicUsize>,
+        fill_calls: Arc<AtomicUsize>,
+    }
 
     impl TxFiller for LoopingFiller {
         type Fillable = ();
@@ -1066,7 +1075,9 @@ mod tests {
             FillerControlFlow::Ready
         }
 
-        fn fill_sync(&self, _tx: &mut SendableTx<Ethereum>) {}
+        fn fill_sync(&self, _tx: &mut SendableTx<Ethereum>) {
+            self.sync_calls.fetch_add(1, Ordering::Relaxed);
+        }
 
         async fn prepare<P: Provider>(
             &self,
@@ -1081,7 +1092,7 @@ mod tests {
             (): (),
             tx: SendableTx<Ethereum>,
         ) -> TransportResult<SendableTx<Ethereum>> {
-            self.0.fetch_add(1, Ordering::Relaxed);
+            self.fill_calls.fetch_add(1, Ordering::Relaxed);
             Ok(tx)
         }
     }
@@ -1141,7 +1152,8 @@ mod tests {
     #[tokio::test]
     async fn looping_filler_returns_local_usage_error() {
         let filler = LoopingFiller::default();
-        let calls = filler.0.clone();
+        let calls = filler.fill_calls.clone();
+        let sync_calls = filler.sync_calls.clone();
         let inner = RootProvider::<Ethereum>::new(alloy_rpc_client::RpcClient::mocked(
             alloy_transport::mock::Asserter::new(),
         ));
@@ -1151,6 +1163,7 @@ mod tests {
         assert!(matches!(err, RpcError::LocalUsageError(_)));
         assert!(err.to_string().contains("Tx filler loop detected"));
         assert_eq!(calls.load(Ordering::Relaxed), 20);
+        assert_eq!(sync_calls.load(Ordering::Relaxed), 20);
     }
 
     #[tokio::test]
@@ -1182,6 +1195,37 @@ mod tests {
             alloy_consensus::transaction::SignerRecoverable::recover_signer(&envelope).unwrap(),
             from
         );
+    }
+
+    #[tokio::test]
+    async fn fetched_chain_id_is_applied_before_wallet_signs() {
+        let legacy = TransactionRequest {
+            to: Some(Address::ZERO.into()),
+            nonce: Some(0),
+            gas: Some(21_000),
+            gas_price: Some(1),
+            ..Default::default()
+        };
+        let eip1559 = TransactionRequest {
+            gas_price: None,
+            max_fee_per_gas: Some(2),
+            max_priority_fee_per_gas: Some(1),
+            ..legacy.clone()
+        };
+
+        for tx in [legacy, eip1559] {
+            let asserter = alloy_transport::mock::Asserter::new();
+            asserter.push_success(&U64::from(1337));
+            // The wallet is joined before a chain ID filler whose cache is still empty.
+            let provider = crate::ProviderBuilder::new()
+                .disable_recommended_fillers()
+                .wallet(alloy_signer_local::PrivateKeySigner::random())
+                .fetch_chain_id()
+                .connect_mocked_client(asserter);
+
+            let envelope = provider.fill_and_sign_transaction(tx).await.unwrap();
+            assert_eq!(alloy_consensus::Transaction::chain_id(&envelope), Some(1337));
+        }
     }
 
     #[tokio::test]
