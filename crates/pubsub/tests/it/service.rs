@@ -162,6 +162,10 @@ async fn unsubscribe_during_resubscribe_keeps_service_alive() {
     frontend.unsubscribe(local_id).unwrap();
     assert!(frontend.get_subscription(local_id).await.is_err());
     second.respond(resub["id"].clone(), json!("0xbbb"));
+    // The server subscription that the resubscription created is cancelled.
+    let unsubscribe = second.recv().await;
+    assert_eq!(unsubscribe["method"], "eth_unsubscribe");
+    assert_eq!(unsubscribe["params"], json!(["0xbbb"]));
 
     let resp = tokio::spawn(frontend.send(request("eth_blockNumber", 2, json!([]))));
     assert_eq!(second.recv().await["method"], "eth_blockNumber");
@@ -301,8 +305,15 @@ async fn identical_subscriptions_share_local_id() {
     let first = subscribe(&frontend, &mut backend, 1, json!(["newHeads"]), "0xaaa").await;
     let mut sub = frontend.get_subscription(first).await.unwrap();
     let second = subscribe(&frontend, &mut backend, 2, json!(["newHeads"]), "0xbbb").await;
+    // The server subscription that the second one replaces is cancelled.
+    let unsubscribe = backend.recv().await;
+    assert_eq!(unsubscribe["method"], "eth_unsubscribe");
+    assert_eq!(unsubscribe["params"], json!(["0xaaa"]));
+    // A response with the routed server ID replaces nothing, so the next request that the
+    // backend receives is a subscribe.
+    subscribe(&frontend, &mut backend, 3, json!(["newHeads"]), "0xbbb").await;
     let other =
-        subscribe(&frontend, &mut backend, 3, json!(["newPendingTransactions"]), "0xccc").await;
+        subscribe(&frontend, &mut backend, 4, json!(["newPendingTransactions"]), "0xccc").await;
     assert_eq!(first, second);
     assert_ne!(first, other);
 
