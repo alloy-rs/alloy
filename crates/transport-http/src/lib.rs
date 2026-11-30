@@ -121,8 +121,15 @@ where
     // Deserialize a Box<RawValue> from the body. If deserialization fails, return
     // the body as a string in the error. The conversion to String
     // is lossy and may not cover all the bytes in the body.
-    serde_json::from_slice(body)
-        .map_err(|err| alloy_transport::TransportError::deser_err(err, lossy_text(body)))
+    serde_json::from_slice(body).map_err(|err| {
+        // Truncated text does not parse as an error payload, so read one from the body first.
+        if body.len() > MAX_LOSSY_BODY_SIZE {
+            if let Ok(payload) = serde_json::from_slice(body) {
+                return alloy_transport::TransportError::err_resp(payload);
+            }
+        }
+        alloy_transport::TransportError::deser_err(err, lossy_text(body))
+    })
 }
 
 /// The maximum number of bytes of a response body that is not valid UTF-8 kept as text.
@@ -490,6 +497,12 @@ mod response_tests {
             deser_text(&[0xff; MAX_LOSSY_BODY_SIZE + 10]),
             format!("{head}... <10 more bytes truncated>")
         );
+        // An error payload is still recognized if an ignored field makes the body too long.
+        let mut payload = br#"{"code":-32601,"message":"method not found","metadata":""#.to_vec();
+        payload.resize(MAX_LOSSY_BODY_SIZE, b'a');
+        payload.extend(b"\xff\"}");
+        let err = handle_response(200, None, Ok::<_, body::BodyError<io::Error>>(&payload[..]));
+        assert_eq!(err.unwrap_err().error_code(), Some(-32601));
 
         let rpc_err =
             handle_response(500, None, Ok::<_, body::BodyError<io::Error>>(JSON_RPC_ERROR))
