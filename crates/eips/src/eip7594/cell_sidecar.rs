@@ -14,7 +14,7 @@ use alloy_primitives::B256;
 #[cfg(feature = "kzg")]
 use crate::{
     eip4844::{c_kzg, AsCkzg, BlobTransactionValidationError},
-    eip7594::BlobCellRecoveryError,
+    eip7594::{blob_from_data_cells, BlobCellRecoveryError},
 };
 
 /// An EIP-7594 sidecar that keeps the same subset of cells for every blob.
@@ -247,6 +247,29 @@ impl BlobTransactionCellSidecar {
         )
     }
 
+    /// Returns the full sidecar with the kept proofs, without checking the blobs against them.
+    ///
+    /// Joins the first [`CELLS_PER_EXT_BLOB`] / 2 columns when they are kept, as they hold the
+    /// blobs, and recovers the blobs with [`Self::recover`] otherwise. Joining does no KZG work, so
+    /// validate the result before trusting it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::recover`] when the blobs are recovered.
+    #[cfg(feature = "kzg")]
+    pub fn to_full_unchecked(
+        &self,
+        settings: &c_kzg::KzgSettings,
+    ) -> Result<BlobTransactionSidecarEip7594, BlobCellRecoveryError> {
+        let blobs = if BlobCellMask::ALL.first(CELLS_PER_EXT_BLOB / 2).is_subset_of(self.mask) {
+            // Every blob keeps at least the data columns, so joining them always succeeds.
+            self.cells.chunks_exact(self.mask.count()).filter_map(blob_from_data_cells).collect()
+        } else {
+            self.recover(settings)?.blobs
+        };
+        Ok(BlobTransactionSidecarEip7594::new(blobs, self.commitments.clone(), self.proofs.clone()))
+    }
+
     /// Returns the sidecar without blobs, as sent in eth/72 `PooledTransactions` responses.
     pub fn without_blobs(&self) -> BlobTransactionSidecarEip7594 {
         BlobTransactionSidecarEip7594::new(
@@ -390,6 +413,31 @@ mod tests {
         assert!(!too_few.is_recoverable());
         assert!(matches!(
             too_few.recover(settings()),
+            Err(BlobCellRecoveryError::InsufficientCells { provided: 63, required: 64 })
+        ));
+    }
+
+    #[test]
+    fn to_full_unchecked_joins_data_columns_or_recovers() {
+        let (full, all) = fixture();
+        let hashes: Vec<_> = full.versioned_hashes().collect();
+        let data = subset(&all, BlobCellMask::ALL.first(CELLS_PER_EXT_BLOB / 2));
+        assert_eq!(data.to_full_unchecked(settings()).unwrap(), full);
+
+        // The odd columns leave out data columns, so the blobs are recovered.
+        let odd = subset(&all, BlobCellMask::from_bits((u128::MAX / 3) << 1));
+        assert_eq!(odd.to_full_unchecked(settings()).unwrap(), full);
+
+        // Joined cells are not checked, so a corrupt one only fails validation.
+        let mut corrupt = data;
+        corrupt.cells[0][31] ^= 1;
+        let unchecked = corrupt.to_full_unchecked(settings()).unwrap();
+        assert_ne!(unchecked, full);
+        assert!(unchecked.validate(&hashes, settings()).is_err());
+
+        let too_few = subset(&all, BlobCellMask::ALL.first(CELLS_PER_EXT_BLOB / 2 - 1));
+        assert!(matches!(
+            too_few.to_full_unchecked(settings()),
             Err(BlobCellRecoveryError::InsufficientCells { provided: 63, required: 64 })
         ));
     }
