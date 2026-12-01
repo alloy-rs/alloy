@@ -8,10 +8,12 @@ use std::collections::BTreeMap;
 pub(crate) struct SubscriptionManager {
     /// The subscriptions.
     local_to_sub: BiBTreeMap<B256, ActiveSubscription>,
-    /// Tracks the CURRENT server id for a subscription. A local id without a subscription can
-    /// have one too: the server id of an unclaimed subscribe response, kept while an identical
-    /// subscribe is in flight.
+    /// Tracks the CURRENT server id for a subscription.
     local_to_server: BiBTreeMap<B256, SubId>,
+    /// Server ids of subscribe responses that were unclaimed, or that a later response replaced.
+    /// They are kept, even without a subscription, while an identical subscribe is in flight:
+    /// its response can repeat one of them.
+    kept_server_ids: BTreeMap<B256, Vec<SubId>>,
     /// Number of subscribe responses delivered per local id. Identical
     /// requests share one subscription, so it stays open until each of them
     /// has been released.
@@ -83,11 +85,36 @@ impl SubscriptionManager {
     /// Drop all server_ids.
     pub(crate) fn drop_server_ids(&mut self) {
         self.local_to_server.clear();
+        self.kept_server_ids.clear();
     }
 
-    /// Change the server_id of a local_id.
-    pub(crate) fn change_server_id(&mut self, local_id: B256, server_id: SubId) {
+    /// Change the server_id of a subscription. The server_id that it replaces is kept.
+    fn change_server_id(&mut self, local_id: B256, server_id: SubId) {
+        if let Some((_, replaced)) = self.local_to_server.remove_by_left(&local_id) {
+            self.keep_server_id(local_id, replaced);
+        }
         self.local_to_server.insert(local_id, server_id);
+    }
+
+    /// Keep a server_id that a subscribe response for this local_id carried.
+    pub(crate) fn keep_server_id(&mut self, local_id: B256, server_id: SubId) {
+        let kept = self.kept_server_ids.entry(local_id).or_default();
+        if !kept.contains(&server_id) {
+            kept.push(server_id);
+        }
+    }
+
+    /// Whether a server_id is kept for this local_id.
+    pub(crate) fn has_kept_server_ids(&self, local_id: &B256) -> bool {
+        self.kept_server_ids.contains_key(local_id)
+    }
+
+    /// Take the kept server_ids of a local_id that no subscription routes. A server that merges
+    /// subscriptions can repeat a server_id, so another local_id can route a kept one.
+    pub(crate) fn take_unrouted(&mut self, local_id: &B256) -> Vec<SubId> {
+        let mut kept = self.kept_server_ids.remove(local_id).unwrap_or_default();
+        kept.retain(|server_id| !self.local_to_server.contains_right(server_id));
+        kept
     }
 
     /// Record that a subscribe response for this local_id was delivered.

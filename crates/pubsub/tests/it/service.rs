@@ -326,32 +326,49 @@ async fn identical_subscriptions_share_local_id() {
 async fn abandoned_subscribe_keeps_server_id_for_identical_in_flight_subscribe() {
     let (frontend, _, [mut backend]) = spawn_service().await;
     // A backend that merges identical subscriptions acknowledges both with one server ID, then
-    // a backend that does not merge them acknowledges each with its own server ID.
-    for (id, first, second) in [(1, "0xaaa", "0xaaa"), (4, "0xbbb", "0xccc")] {
-        // The first caller stops waiting while an identical subscribe is in flight.
-        let abandoned =
-            tokio::spawn(frontend.send(request("eth_subscribe", id, json!(["newHeads"]))));
-        assert_eq!(backend.recv().await["id"], id);
-        abandoned.abort();
-        assert!(within(abandoned).await.unwrap_err().is_cancelled());
-        let resp =
-            tokio::spawn(frontend.send(request("eth_subscribe", id + 1, json!(["newHeads"]))));
-        assert_eq!(backend.recv().await["id"], id + 1);
+    // a backend that does not merge them acknowledges each with its own server ID. With three
+    // identical subscribes, the last response repeats the first server ID or brings a new one.
+    for (id, abandoned, routed) in [
+        (1, &["0xaaa"][..], "0xaaa"),
+        (4, &["0xbbb"], "0xccc"),
+        (7, &["0xddd", "0xeee"], "0xddd"),
+        (11, &["0xfff", "0x111"], "0x222"),
+    ] {
+        // The first callers stop waiting while an identical subscribe is in flight.
+        let live = id + abandoned.len() as u64;
+        for id in id..live {
+            let caller =
+                tokio::spawn(frontend.send(request("eth_subscribe", id, json!(["newHeads"]))));
+            assert_eq!(backend.recv().await["id"], id);
+            caller.abort();
+            assert!(within(caller).await.unwrap_err().is_cancelled());
+        }
+        let resp = tokio::spawn(frontend.send(request("eth_subscribe", live, json!(["newHeads"]))));
+        assert_eq!(backend.recv().await["id"], live);
 
-        backend.respond(id, json!(first));
-        backend.respond(id + 1, json!(second));
+        for (id, server_id) in (id..).zip(abandoned) {
+            backend.respond(id, json!(server_id));
+        }
+        // The service cancels no server ID while the last subscribe is in flight: the next
+        // request that the backend receives is this one.
+        let probe = tokio::spawn(frontend.send(request("eth_blockNumber", live + 1, json!([]))));
+        assert_eq!(backend.recv().await["method"], "eth_blockNumber");
+        backend.respond(live + 1, json!("0x10"));
+        within(probe).await.unwrap().unwrap();
+
+        backend.respond(live, json!(routed));
         let resp = within(resp).await.unwrap().unwrap();
         let local_id = serde_json::from_str(resp.payload.as_success().unwrap().get()).unwrap();
         let mut sub = frontend.get_subscription(local_id).await.unwrap();
 
-        // The second response decides: the service cancels the first server ID only if the
-        // second subscribe did not get the same one.
-        if first != second {
+        // The last response decides: the service cancels each kept server ID that the last
+        // subscribe did not get.
+        for server_id in abandoned.iter().filter(|server_id| **server_id != routed) {
             let unsubscribe = backend.recv().await;
             assert_eq!(unsubscribe["method"], "eth_unsubscribe");
-            assert_eq!(unsubscribe["params"], json!([first]));
+            assert_eq!(unsubscribe["params"], json!([server_id]));
         }
-        backend.notify(second, json!(id));
+        backend.notify(routed, json!(id));
         assert_eq!(within(sub.recv()).await.unwrap().get(), id.to_string());
 
         // The last holder cancels the routed server ID. The backend receives no other cancel:
@@ -359,20 +376,20 @@ async fn abandoned_subscribe_keeps_server_id_for_identical_in_flight_subscribe()
         frontend.unsubscribe(local_id).unwrap();
         let unsubscribe = backend.recv().await;
         assert_eq!(unsubscribe["method"], "eth_unsubscribe");
-        assert_eq!(unsubscribe["params"], json!([second]));
+        assert_eq!(unsubscribe["params"], json!([routed]));
     }
 
     // Both callers stop waiting, so the service cancels both server IDs.
-    for id in [7, 8] {
+    for id in [15, 16] {
         let abandoned =
             tokio::spawn(frontend.send(request("eth_subscribe", id, json!(["newHeads"]))));
         assert_eq!(backend.recv().await["id"], id);
         abandoned.abort();
         assert!(within(abandoned).await.unwrap_err().is_cancelled());
     }
-    backend.respond(7, json!("0xddd"));
-    backend.respond(8, json!("0xeee"));
-    for server_id in ["0xddd", "0xeee"] {
+    backend.respond(15, json!("0x333"));
+    backend.respond(16, json!("0x444"));
+    for server_id in ["0x333", "0x444"] {
         let unsubscribe = backend.recv().await;
         assert_eq!(unsubscribe["method"], "eth_unsubscribe");
         assert_eq!(unsubscribe["params"], json!([server_id]));
