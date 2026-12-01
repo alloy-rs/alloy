@@ -182,8 +182,9 @@ impl<T: PubSubConnect> PubSubService<T> {
     fn dispatch_unsubscribe(&self, local_id: B256, server_id: &SubId) -> TransportResult<()> {
         // A string id keeps the reply from matching a request issued by `RpcClient`,
         // which allocates numeric ids. It is not tracked in `in_flights`, so the reply is
-        // dropped on arrival.
-        let id = Id::String(format!("{UNSUBSCRIBE_PREFIX}{local_id}"));
+        // dropped on arrival. The server ID keeps the ids of two cancels for one local ID
+        // apart.
+        let id = Id::String(format!("{UNSUBSCRIBE_PREFIX}{local_id}-{server_id:?}"));
         let req = Request::new("eth_unsubscribe", id, [server_id]);
         let brv = req.serialize().expect("no ser error").take_request();
 
@@ -206,36 +207,14 @@ impl<T: PubSubConnect> PubSubService<T> {
     /// Handle an item from the backend.
     fn handle_item(&mut self, item: PubSubItem) -> TransportResult<()> {
         match item {
-            PubSubItem::Response(resp) => {
-                if let Some((server_id, in_flight)) = self.in_flights.handle_response(resp) {
-                    self.handle_sub_response(in_flight, server_id)?;
-                }
-                // Any response can be the last one of a subscribe, also a failed one.
-                self.cancel_unrouted();
-                Ok(())
-            }
+            PubSubItem::Response(resp) => match self.in_flights.handle_response(resp) {
+                Some((server_id, in_flight)) => self.handle_sub_response(in_flight, server_id),
+                None => Ok(()),
+            },
             PubSubItem::Notification(notification) => {
                 self.subs.notify(notification);
                 Ok(())
             }
-        }
-    }
-
-    /// Cancel the kept server IDs that no subscription routes, as the server otherwise keeps
-    /// sending their notifications.
-    ///
-    /// A server that merges subscriptions can acknowledge a subscribe with a server ID that it
-    /// gave before, also for params that are spelled differently. A cancel therefore waits until
-    /// no subscribe is in flight.
-    fn cancel_unrouted(&mut self) {
-        if !self.subs.has_kept_server_ids()
-            || self.in_flights.iter().any(|(_, in_flight)| in_flight.is_subscription())
-        {
-            return;
-        }
-        for (local_id, server_id) in self.subs.take_unrouted() {
-            // A failed dispatch means that the backend is gone, and the subscription with it.
-            let _ = self.dispatch_unsubscribe(local_id, &server_id);
         }
     }
 
@@ -250,21 +229,24 @@ impl<T: PubSubConnect> PubSubService<T> {
         let local_id = request.params_hash();
 
         // Nobody waits for the response and the subscription is gone, e.g. it was unsubscribed
-        // while being re-issued after a reconnect. Don't re-create it without a consumer.
-        let unclaimed = in_flight.tx.is_closed() && !self.subs.contains(&local_id);
-
-        // A response takes over the routing of its params, unless it is unclaimed. The
-        // subscription manager keeps the server ID that is then not routed: the one that the
-        // response replaces, or the unclaimed one.
-        if unclaimed {
-            self.subs.keep_server_id(local_id, server_id);
-        } else {
-            self.subs.upsert(request, server_id, in_flight.channel_size);
-        }
-
-        if unclaimed {
+        // while being re-issued after a reconnect. Don't re-create it without a consumer, and
+        // cancel it on the server, which otherwise keeps sending its notifications. A server
+        // that merges subscriptions can repeat a server ID that another subscription routes:
+        // that one is live, so it is not cancelled.
+        if in_flight.tx.is_closed() && !self.subs.contains(&local_id) {
+            if self.subs.local_id_for(&server_id).is_none() {
+                // A failed dispatch means that the backend is gone, and the subscription with it.
+                let _ = self.dispatch_unsubscribe(local_id, &server_id);
+            }
             return Ok(());
         }
+
+        // A request with the params of an active subscription takes over its routing. Cancel
+        // the server ID that it replaces, as its notifications are no longer routed.
+        if let Some(replaced) = self.subs.server_id_for(&local_id).filter(|id| **id != server_id) {
+            let _ = self.dispatch_unsubscribe(local_id, replaced);
+        }
+        self.subs.upsert(request, server_id, in_flight.channel_size);
 
         // Serialized B256 is always a valid serialized U256 too.
         let ser_alias = to_json_raw_value(&local_id)?;

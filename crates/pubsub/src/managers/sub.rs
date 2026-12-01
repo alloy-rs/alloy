@@ -10,10 +10,6 @@ pub(crate) struct SubscriptionManager {
     local_to_sub: BiBTreeMap<B256, ActiveSubscription>,
     /// Tracks the CURRENT server id for a subscription.
     local_to_server: BiBTreeMap<B256, SubId>,
-    /// Server ids of subscribe responses that were unclaimed, or that a later response replaced.
-    /// They are kept, even without a subscription, while a subscribe is in flight: a server
-    /// that merges subscriptions can repeat one of them in its response.
-    kept_server_ids: BTreeMap<B256, Vec<SubId>>,
     /// Number of subscribe responses delivered per local id. Identical
     /// requests share one subscription, so it stays open until each of them
     /// has been released.
@@ -85,38 +81,11 @@ impl SubscriptionManager {
     /// Drop all server_ids.
     pub(crate) fn drop_server_ids(&mut self) {
         self.local_to_server.clear();
-        self.kept_server_ids.clear();
     }
 
-    /// Change the server_id of a subscription. The server_id that it replaces is kept.
+    /// Change the server_id of a subscription.
     fn change_server_id(&mut self, local_id: B256, server_id: SubId) {
-        if let Some((_, replaced)) = self.local_to_server.remove_by_left(&local_id) {
-            self.keep_server_id(local_id, replaced);
-        }
         self.local_to_server.insert(local_id, server_id);
-    }
-
-    /// Keep a server_id that a subscribe response for this local_id carried.
-    pub(crate) fn keep_server_id(&mut self, local_id: B256, server_id: SubId) {
-        let kept = self.kept_server_ids.entry(local_id).or_default();
-        if !kept.contains(&server_id) {
-            kept.push(server_id);
-        }
-    }
-
-    /// Whether a server_id is kept.
-    pub(crate) fn has_kept_server_ids(&self) -> bool {
-        !self.kept_server_ids.is_empty()
-    }
-
-    /// Take the kept server_ids that no subscription routes, each with its local_id. A server
-    /// that merges subscriptions can repeat a server_id, so any local_id can route a kept one.
-    pub(crate) fn take_unrouted(&mut self) -> Vec<(B256, SubId)> {
-        let kept = std::mem::take(&mut self.kept_server_ids);
-        kept.into_iter()
-            .flat_map(|(local_id, server_ids)| server_ids.into_iter().map(move |id| (local_id, id)))
-            .filter(|(_, server_id)| !self.local_to_server.contains_right(server_id))
-            .collect()
     }
 
     /// Record that a subscribe response for this local_id was delivered.
