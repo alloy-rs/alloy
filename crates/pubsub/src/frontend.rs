@@ -49,7 +49,19 @@ impl PubSubFrontend {
         }
     }
 
-    /// Unsubscribe from a subscription.
+    /// Queue an unsubscribe instruction for a local subscription ID.
+    ///
+    /// A successful return means the instruction was sent to the pubsub
+    /// service. It does not wait for the server's `eth_unsubscribe` response.
+    /// Dropping a [`RawSubscription`] does not call this automatically. This is
+    /// best effort: during reconnection it can race with a replacement
+    /// subscription response, so success does not confirm server-side teardown.
+    ///
+    /// Identical subscribe requests share one local ID. Each call releases one
+    /// of them, and the subscription is only closed once every subscribe
+    /// response for that ID has been released.
+    ///
+    /// [`RawSubscription`]: crate::RawSubscription
     pub fn unsubscribe(&self, id: B256) -> TransportResult<()> {
         self.tx
             .send(PubSubInstruction::Unsubscribe(id))
@@ -57,6 +69,15 @@ impl PubSubFrontend {
     }
 
     /// Send a request.
+    ///
+    /// Pending requests receive the terminal connection error if the service cannot reconnect.
+    ///
+    /// Responses are matched to requests by ID, so the ID must not be in use by another request
+    /// on this service whose response has not arrived yet. A request whose caller stopped
+    /// waiting keeps its ID until the response arrives or the service reconnects. This includes
+    /// requests sent through clones of this frontend. A request that reuses such an ID fails
+    /// with an error. String IDs starting with
+    /// `resubscribe-` or `unsubscribe-` are reserved for the service.
     pub fn send(
         &self,
         req: SerializedRequest,

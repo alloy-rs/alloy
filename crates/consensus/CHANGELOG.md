@@ -5,19 +5,158 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.8.3](https://github.com/alloy-rs/alloy/releases/tag/v1.8.3) - 2026-03-27
+## [2.7.0](https://github.com/alloy-rs/alloy/releases/tag/v2.7.0) - 2026-12-01
+
+### Bug Fixes
+
+- [consensus] Keep the underlying error in ReceiptEnvelope RLP decoding ([#4594](https://github.com/alloy-rs/alloy/issues/4594))
+- Forward trie_hash for Extended and Either ([#4581](https://github.com/alloy-rs/alloy/issues/4581))
+
+### Performance
+
+- [consensus] Preallocate the header hash buffer ([#4620](https://github.com/alloy-rs/alloy/issues/4620))
+
+## [2.6.1](https://github.com/alloy-rs/alloy/releases/tag/v2.6.1) - 2026-11-16
+
+## [2.6.0](https://github.com/alloy-rs/alloy/releases/tag/v2.6.0) - 2026-11-16
+
+### Bug Fixes
+
+- [consensus] Enforce low-s in Signed::recover_signer ([#4541](https://github.com/alloy-rs/alloy/issues/4541))
+- [consensus] Align EIP-8141 types with Bogota devnet 2 ([#4443](https://github.com/alloy-rs/alloy/issues/4443))
+- [eips] Enforce RLP wrapper lengths ([#4493](https://github.com/alloy-rs/alloy/issues/4493))
+- [consensus] Keep backend recovery errors opaque ([#4425](https://github.com/alloy-rs/alloy/issues/4425))
+- [consensus] Delegate signed encoding of typed tx ([#4344](https://github.com/alloy-rs/alloy/issues/4344))
+- [consensus] Exclude sidecar from decoded 4844 hash ([#4396](https://github.com/alloy-rs/alloy/issues/4396))
+- [consensus] Remove unused MAX_NONCE_KEYS import ([#4286](https://github.com/alloy-rs/alloy/issues/4286))
+
+### Features
+
+- [eips] Add EIP-8141 transaction type helpers ([#4280](https://github.com/alloy-rs/alloy/issues/4280))
+- [consensus] Add FrameReceiptEnvelope ([#4283](https://github.com/alloy-rs/alloy/issues/4283))
+- [consensus] Add InMemorySize and bincode compat for TxEip8141 ([#4281](https://github.com/alloy-rs/alloy/issues/4281))
+- [consensus] Add EIP-8250 keyed frame nonces ([#4276](https://github.com/alloy-rs/alloy/issues/4276))
 
 ### Miscellaneous Tasks
 
+- Move function-local `use`s to module scope ([#4478](https://github.com/alloy-rs/alloy/issues/4478))
+- Remove redundant package homepages ([#4405](https://github.com/alloy-rs/alloy/issues/4405))
+- Remove dead code, no-op attributes and stale docs ([#4366](https://github.com/alloy-rs/alloy/issues/4366))
+
+### Other
+
+- "fix(consensus)!: enforce low-s in Signed::recover_signer" ([#4543](https://github.com/alloy-rs/alloy/issues/4543))
+
+### Performance
+
+- [tx-macros] Serialize envelopes and typed transactions without cloning ([#4452](https://github.com/alloy-rs/alloy/issues/4452))
+- [consensus] Deserialize ReceiptEnvelope in a single pass ([#4455](https://github.com/alloy-rs/alloy/issues/4455))
+
+### Refactor
+
+- Delegate Transaction impls via macro ([#4364](https://github.com/alloy-rs/alloy/issues/4364))
+
+### Testing
+
+- Build C crypto libraries optimized in dev and merge duplicate EIP-7594 conversion tests ([#4402](https://github.com/alloy-rs/alloy/issues/4402))
+- Remove trivial tests in eips, genesis and consensus ([#4369](https://github.com/alloy-rs/alloy/issues/4369))
+
+## [2.5.0](https://github.com/alloy-rs/alloy/releases/tag/v2.5.0) - 2026-09-23
+
+### Bug Fixes
+
+- [consensus] Stop dummy crypto-backend from poisoning signer recovery ([#4152](https://github.com/alloy-rs/alloy/issues/4152))
+- [trace] Decode regularGasUsed and explain gas ([#4195](https://github.com/alloy-rs/alloy/issues/4195))
+- [consensus] Reject 0x00-tagged legacy transactions and receipts ([#4197](https://github.com/alloy-rs/alloy/issues/4197))
+
+### Documentation
+
+- Document decoder compatibility constraints ([#4217](https://github.com/alloy-rs/alloy/issues/4217))
+- [consensus] Clarify generic EIP-4844 return doc ([#3997](https://github.com/alloy-rs/alloy/issues/3997))
+
+### Features
+
+- [genesis] Support feature-gated account extensions ([#4182](https://github.com/alloy-rs/alloy/issues/4182))
+- [consensus] Add standalone EIP-8141 transaction ([#4201](https://github.com/alloy-rs/alloy/issues/4201))
+
+## [2.4.2](https://github.com/alloy-rs/alloy/releases/tag/v2.4.2) - 2026-09-08
+
+### Bug Fixes
+
+- [consensus] Bound sealed block RLP decoding ([#4155](https://github.com/alloy-rs/alloy/issues/4155))
+- [consensus] Reject invalid EIP-658 status values ([#4157](https://github.com/alloy-rs/alloy/issues/4157))
+
+## [2.4.0](https://github.com/alloy-rs/alloy/releases/tag/v2.4.0) - 2026-08-12
+
+### Documentation
+
+- Clarify public API behavior ([#4123](https://github.com/alloy-rs/alloy/issues/4123))
+
+### Features
+
+- [consensus] Add EIP-8070 blob clearing helpers ([#4121](https://github.com/alloy-rs/alloy/issues/4121))
+
+### Miscellaneous Tasks
+
+- Release 2.4.0
+
+## [2.3.0](https://github.com/alloy-rs/alloy/releases/tag/v2.3.0) - 2026-08-03
+
+### Bug Fixes
+
+- [consensus] Default missing receipt type to legacy
+- Fail in `Signed<T>` `fallback_decode` ([#4090](https://github.com/alloy-rs/alloy/issues/4090))
+- [consensus] Reject string withdrawals in block RLP ([#4058](https://github.com/alloy-rs/alloy/issues/4058))
+- [tx-macros] Preserve fallback decode cursor ([#4059](https://github.com/alloy-rs/alloy/issues/4059))
+- [ci] Satisfy zepter secp256k1 propagation ([#3993](https://github.com/alloy-rs/alloy/issues/3993))
+- [consensus] Correct recovered transaction docs ([#3984](https://github.com/alloy-rs/alloy/issues/3984))
+
+### Features
+
+- [consensus] Add block gas limit validation ([#4072](https://github.com/alloy-rs/alloy/issues/4072))
+- [consensus] Add generic indexed value helper ([#4005](https://github.com/alloy-rs/alloy/issues/4005))
+
+### Miscellaneous Tasks
+
+- Release 2.3.0
+- Release 2.2.0
+- Release 2.1.1
+- Release 2.1.0
+- Release 2.0.5
+
+### Testing
+
+- [consensus] Add fallback decode regression coverage ([#4091](https://github.com/alloy-rs/alloy/issues/4091))
+
+## [2.0.4](https://github.com/alloy-rs/alloy/releases/tag/v2.0.4) - 2026-04-29
+
+### Miscellaneous Tasks
+
+- Release 2.0.4
+
+## [2.0.3](https://github.com/alloy-rs/alloy/releases/tag/v2.0.3) - 2026-04-29
+
+### Features
+
+- Update PooledTransaction to use EIP-7594 sidecar ([#3468](https://github.com/alloy-rs/alloy/issues/3468))
+- Add amsterdam fields ([#3871](https://github.com/alloy-rs/alloy/issues/3871))
+- [consensus] Change default tx env type
+- [rpc-types-eth] Add optional timestamp field to Transaction
+
+### Miscellaneous Tasks
+
+- Release 2.0.3
+- Release 2.0.2
+- Release 2.0.1
+- Release 2.0.0
+- Release 1.8.3 ([#3848](https://github.com/alloy-rs/alloy/issues/3848))
 - Release 1.8.2
 
+### Performance
+
+- [consensus] Avoid clones in ReceiptWithBloom::into_logs ([#3894](https://github.com/alloy-rs/alloy/issues/3894))
+
 ## [1.8.1](https://github.com/alloy-rs/alloy/releases/tag/v1.8.1) - 2026-03-25
-
-### Miscellaneous Tasks
-
-- Release 1.8.1
-
-## [1.8.0](https://github.com/alloy-rs/alloy/releases/tag/v1.8.0) - 2026-03-25
 
 ### Bug Fixes
 
@@ -26,6 +165,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Miscellaneous Tasks
 
+- Release 1.8.1
 - Release 1.8.0
 
 ## [1.7.4](https://github.com/alloy-rs/alloy/releases/tag/v1.7.4) - 2026-03-09
@@ -42,25 +182,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Miscellaneous Tasks
 
 - Release 1.7.4
-
-## [1.7.3](https://github.com/alloy-rs/alloy/releases/tag/v1.7.3) - 2026-02-18
-
-### Miscellaneous Tasks
-
 - Release 1.7.3
 - Release 1.7.2
 
 ## [1.7.1](https://github.com/alloy-rs/alloy/releases/tag/v1.7.1) - 2026-02-17
-
-### Features
-
-- [consensus] Add `EthereumReceipt::map_logs` ([#3710](https://github.com/alloy-rs/alloy/issues/3710))
-
-### Miscellaneous Tasks
-
-- Release 1.7.1
-
-## [1.7.0](https://github.com/alloy-rs/alloy/releases/tag/v1.7.0) - 2026-02-17
 
 ### Documentation
 
@@ -68,27 +193,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Features
 
+- [consensus] Add `EthereumReceipt::map_logs` ([#3710](https://github.com/alloy-rs/alloy/issues/3710))
 - [consensus] Add `EthereumReceipt` type ported from reth ([#3683](https://github.com/alloy-rs/alloy/issues/3683))
 - Add trait impls for Cow to support Recovered<Cow<'_, T>> ([#3689](https://github.com/alloy-rs/alloy/issues/3689))
-
-### Miscellaneous Tasks
-
-- Release 1.7.0
-
-## [1.6.3](https://github.com/alloy-rs/alloy/releases/tag/v1.6.3) - 2026-02-09
-
-### Miscellaneous Tasks
-
-- Release 1.6.3
-
-## [1.6.2](https://github.com/alloy-rs/alloy/releases/tag/v1.6.2) - 2026-02-09
-
-### Features
-
 - [consensus] Add `InMemorySize` trait ([#3656](https://github.com/alloy-rs/alloy/issues/3656))
 
 ### Miscellaneous Tasks
 
+- Release 1.7.1
+- Release 1.7.0
+- Release 1.6.3
 - Release 1.6.2
 
 ## [1.6.1](https://github.com/alloy-rs/alloy/releases/tag/v1.6.1) - 2026-02-03
@@ -147,28 +261,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Features
 
 - [consensus] Relax Block::decode_sealed to accept any H: Decodable ([#3523](https://github.com/alloy-rs/alloy/issues/3523))
-
-### Miscellaneous Tasks
-
-- Release 1.4.3
-
-## [1.4.2](https://github.com/alloy-rs/alloy/releases/tag/v1.4.2) - 2026-01-14
-
-### Features
-
 - [consensus] Add decode_sealed for efficient sealed block/header decoding ([#3519](https://github.com/alloy-rs/alloy/issues/3519))
 
 ### Miscellaneous Tasks
 
+- Release 1.4.3
 - Release 1.4.2
 
 ## [1.4.1](https://github.com/alloy-rs/alloy/releases/tag/v1.4.1) - 2026-01-13
-
-### Miscellaneous Tasks
-
-- Release 1.4.1
-
-## [1.4.0](https://github.com/alloy-rs/alloy/releases/tag/v1.4.0) - 2026-01-09
 
 ### Bug Fixes
 
@@ -176,6 +276,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Miscellaneous Tasks
 
+- Release 1.4.1
 - Release 1.4.0
 - Remove dead random buffer from custom envelope test ([#3456](https://github.com/alloy-rs/alloy/issues/3456))
 - Update alloy-trie ([#3454](https://github.com/alloy-rs/alloy/issues/3454))
@@ -300,17 +401,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Release 1.0.42
 - Fix clippy ([#3044](https://github.com/alloy-rs/alloy/issues/3044))
-
-## [1.0.41](https://github.com/alloy-rs/alloy/releases/tag/v1.0.41) - 2025-10-17
-
-### Miscellaneous Tasks
-
 - Release 1.0.41
-
-## [1.0.40](https://github.com/alloy-rs/alloy/releases/tag/v1.0.40) - 2025-10-17
-
-### Miscellaneous Tasks
-
 - Release 1.0.40
 
 ## [1.0.39](https://github.com/alloy-rs/alloy/releases/tag/v1.0.39) - 2025-10-16
@@ -455,30 +546,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Features
 
 - Fusaka changes ([#2821](https://github.com/alloy-rs/alloy/issues/2821))
-
-### Miscellaneous Tasks
-
-- Release 1.0.27 ([#2822](https://github.com/alloy-rs/alloy/issues/2822))
-
-## [1.0.26](https://github.com/alloy-rs/alloy/releases/tag/v1.0.26) - 2025-08-26
-
-### Features
-
 - Add TxHashRef trait and implementations ([#2751](https://github.com/alloy-rs/alloy/issues/2751))
 - Add helpers for encoding block from parts ([#2809](https://github.com/alloy-rs/alloy/issues/2809))
-
-### Miscellaneous Tasks
-
-- Release 1.0.26
-
-## [1.0.25](https://github.com/alloy-rs/alloy/releases/tag/v1.0.25) - 2025-08-19
-
-### Features
-
 - Expose alloy trie ([#2773](https://github.com/alloy-rs/alloy/issues/2773))
 
 ### Miscellaneous Tasks
 
+- Release 1.0.27 ([#2822](https://github.com/alloy-rs/alloy/issues/2822))
+- Release 1.0.26
 - Release 1.0.25
 - Fix warnings ([#2799](https://github.com/alloy-rs/alloy/issues/2799))
 - Add typos ([#2787](https://github.com/alloy-rs/alloy/issues/2787))
@@ -597,11 +672,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Miscellaneous Tasks
 
 - Release 1.0.12
-
-## [1.0.11](https://github.com/alloy-rs/alloy/releases/tag/v1.0.11) - 2025-06-17
-
-### Miscellaneous Tasks
-
 - Release 1.0.11
 
 ## [1.0.10](https://github.com/alloy-rs/alloy/releases/tag/v1.0.10) - 2025-06-17
@@ -1084,23 +1154,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.9.1](https://github.com/alloy-rs/alloy/releases/tag/v0.9.1) - 2024-12-30
 
-### Features
-
-- Add deref for block ([#1868](https://github.com/alloy-rs/alloy/issues/1868))
-
-### Miscellaneous Tasks
-
-- Release 0.9.1
-- Add arbitrary for blockbody ([#1867](https://github.com/alloy-rs/alloy/issues/1867))
-
-## [0.9.0](https://github.com/alloy-rs/alloy/releases/tag/v0.9.0) - 2024-12-30
-
 ### Bug Fixes
 
 - Use u64 for all gas values ([#1848](https://github.com/alloy-rs/alloy/issues/1848))
 
 ### Features
 
+- Add deref for block ([#1868](https://github.com/alloy-rs/alloy/issues/1868))
 - Add tryfrom payloadv1 for block ([#1851](https://github.com/alloy-rs/alloy/issues/1851))
 - Add match functions ([#1847](https://github.com/alloy-rs/alloy/issues/1847))
 - Add BlockConditional ([#1846](https://github.com/alloy-rs/alloy/issues/1846))
@@ -1113,6 +1173,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Miscellaneous Tasks
 
+- Release 0.9.1
+- Add arbitrary for blockbody ([#1867](https://github.com/alloy-rs/alloy/issues/1867))
 - Rm unused alloy-signer dep ([#1862](https://github.com/alloy-rs/alloy/issues/1862))
 - Rm non exhaustive from ReceiptEnvelope ([#1843](https://github.com/alloy-rs/alloy/issues/1843))
 - Rm non exhaustive for envelope ([#1842](https://github.com/alloy-rs/alloy/issues/1842))
@@ -1188,6 +1250,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Bug Fixes
 
 - Adjust EIP-7742 to latest spec ([#1713](https://github.com/alloy-rs/alloy/issues/1713))
+- Pass slice to RlpReceipt::rlp_decode_fields ([#1696](https://github.com/alloy-rs/alloy/issues/1696))
+- [`consensus`] Serde aliases to avoid breaking changes ([#1654](https://github.com/alloy-rs/alloy/issues/1654))
 
 ### Documentation
 
@@ -1203,26 +1267,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Receipt root fn ([#1708](https://github.com/alloy-rs/alloy/issues/1708))
 - Impl `Encodable2718` for `ReceiptWithBloom` ([#1719](https://github.com/alloy-rs/alloy/issues/1719))
 - Add blob_gas_used ([#1704](https://github.com/alloy-rs/alloy/issues/1704))
-
-### Miscellaneous Tasks
-
-- Release 0.7.3
-- Export storage root fns ([#1756](https://github.com/alloy-rs/alloy/issues/1756))
-- Re-export stateroot fns ([#1753](https://github.com/alloy-rs/alloy/issues/1753))
-- Rm redundant generic ([#1737](https://github.com/alloy-rs/alloy/issues/1737))
-- Relax ommers root fn ([#1736](https://github.com/alloy-rs/alloy/issues/1736))
-- Add missing from impl ([#1732](https://github.com/alloy-rs/alloy/issues/1732))
-- Release 0.7.2 ([#1729](https://github.com/alloy-rs/alloy/issues/1729))
-
-## [0.7.0](https://github.com/alloy-rs/alloy/releases/tag/v0.7.0) - 2024-11-28
-
-### Bug Fixes
-
-- Pass slice to RlpReceipt::rlp_decode_fields ([#1696](https://github.com/alloy-rs/alloy/issues/1696))
-- [`consensus`] Serde aliases to avoid breaking changes ([#1654](https://github.com/alloy-rs/alloy/issues/1654))
-
-### Features
-
 - EIP-7742 ([#1600](https://github.com/alloy-rs/alloy/issues/1600))
 - Add parent_num_hash to BlockHeader ([#1687](https://github.com/alloy-rs/alloy/issues/1687))
 - Modifiy ReceiptWithBloom and associated impls to use with Reth ([#1672](https://github.com/alloy-rs/alloy/issues/1672))
@@ -1236,6 +1280,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Miscellaneous Tasks
 
+- Release 0.7.3
+- Export storage root fns ([#1756](https://github.com/alloy-rs/alloy/issues/1756))
+- Re-export stateroot fns ([#1753](https://github.com/alloy-rs/alloy/issues/1753))
+- Rm redundant generic ([#1737](https://github.com/alloy-rs/alloy/issues/1737))
+- Relax ommers root fn ([#1736](https://github.com/alloy-rs/alloy/issues/1736))
+- Add missing from impl ([#1732](https://github.com/alloy-rs/alloy/issues/1732))
+- Release 0.7.2 ([#1729](https://github.com/alloy-rs/alloy/issues/1729))
 - Release 0.7.0
 - Relax from impl ([#1698](https://github.com/alloy-rs/alloy/issues/1698))
 - Make clippy happy ([#1677](https://github.com/alloy-rs/alloy/issues/1677))
@@ -1472,11 +1523,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Miscellaneous Tasks
 
 - Release 0.3.6
-
-## [0.3.5](https://github.com/alloy-rs/alloy/releases/tag/v0.3.5) - 2024-09-13
-
-### Miscellaneous Tasks
-
 - Release 0.3.5
 
 ## [0.3.4](https://github.com/alloy-rs/alloy/releases/tag/v0.3.4) - 2024-09-13
@@ -1575,50 +1621,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.1.4](https://github.com/alloy-rs/alloy/releases/tag/v0.1.4) - 2024-07-08
 
-### Features
-
-- Impl Transaction for TxEnvelope ([#1006](https://github.com/alloy-rs/alloy/issues/1006))
-
-### Miscellaneous Tasks
-
-- Release 0.1.4
-
-### Other
-
-- Remove signature.v parity before calculating tx hash ([#893](https://github.com/alloy-rs/alloy/issues/893))
-
-## [0.1.3](https://github.com/alloy-rs/alloy/releases/tag/v0.1.3) - 2024-06-25
-
 ### Documentation
 
 - Copy/paste error of eip-7251 link ([#961](https://github.com/alloy-rs/alloy/issues/961))
 
 ### Features
 
+- Impl Transaction for TxEnvelope ([#1006](https://github.com/alloy-rs/alloy/issues/1006))
 - Add eip-7702 helpers ([#950](https://github.com/alloy-rs/alloy/issues/950))
 
 ### Miscellaneous Tasks
 
+- Release 0.1.4
 - Release 0.1.3
 - [eips] Make `sha2` optional, add `kzg-sidecar` feature ([#949](https://github.com/alloy-rs/alloy/issues/949))
 
+### Other
+
+- Remove signature.v parity before calculating tx hash ([#893](https://github.com/alloy-rs/alloy/issues/893))
+
 ## [0.1.2](https://github.com/alloy-rs/alloy/releases/tag/v0.1.2) - 2024-06-19
-
-### Documentation
-
-- Add per-crate changelogs ([#914](https://github.com/alloy-rs/alloy/issues/914))
-
-### Features
-
-- Add eip-7251 consolidation request ([#919](https://github.com/alloy-rs/alloy/issues/919))
-
-### Miscellaneous Tasks
-
-- Release 0.1.2
-- Update changelogs for v0.1.1 ([#922](https://github.com/alloy-rs/alloy/issues/922))
-- Add docs.rs metadata to all manifests ([#917](https://github.com/alloy-rs/alloy/issues/917))
-
-## [0.1.1](https://github.com/alloy-rs/alloy/releases/tag/v0.1.1) - 2024-06-17
 
 ### Bug Fixes
 
@@ -1647,10 +1669,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- Add per-crate changelogs ([#914](https://github.com/alloy-rs/alloy/issues/914))
 - Update descriptions and top level summary ([#128](https://github.com/alloy-rs/alloy/issues/128))
 
 ### Features
 
+- Add eip-7251 consolidation request ([#919](https://github.com/alloy-rs/alloy/issues/919))
 - Derive serde for header ([#902](https://github.com/alloy-rs/alloy/issues/902))
 - Move `{,With}OtherFields` to serde crate ([#892](https://github.com/alloy-rs/alloy/issues/892))
 - Add as_ is_ functions to envelope ([#872](https://github.com/alloy-rs/alloy/issues/872))
@@ -1687,6 +1711,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Miscellaneous Tasks
 
+- Release 0.1.2
+- Update changelogs for v0.1.1 ([#922](https://github.com/alloy-rs/alloy/issues/922))
+- Add docs.rs metadata to all manifests ([#917](https://github.com/alloy-rs/alloy/issues/917))
 - [clippy] Apply lint suggestions ([#903](https://github.com/alloy-rs/alloy/issues/903))
 - Rm unused txtype mod ([#879](https://github.com/alloy-rs/alloy/issues/879))
 - [other] Use type aliases where possible to improve clarity  ([#859](https://github.com/alloy-rs/alloy/issues/859))

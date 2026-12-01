@@ -5,19 +5,244 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.8.3](https://github.com/alloy-rs/alloy/releases/tag/v1.8.3) - 2026-03-27
+## [2.7.0](https://github.com/alloy-rs/alloy/releases/tag/v2.7.0) - 2026-12-01
+
+### Bug Fixes
+
+- [provider] Apply fetched chain ID before wallet signs ([#4611](https://github.com/alloy-rs/alloy/issues/4611))
+- [provider] Release CCIP Read batch data before fetching nested requests ([#4606](https://github.com/alloy-rs/alloy/issues/4606))
+- [provider] Reject EIP-1559 fees during explicit legacy gas filling ([#4590](https://github.com/alloy-rs/alloy/issues/4590))
+- [provider] Recheck receipt block hash before confirming watches ([#4603](https://github.com/alloy-rs/alloy/issues/4603))
+- [provider] Enforce minimum blob gas fee estimate ([#4599](https://github.com/alloy-rs/alloy/issues/4599))
+- [provider] Let heartbeat pause once pending tx watchers are dropped ([#4598](https://github.com/alloy-rs/alloy/issues/4598))
+- [provider] Handle multicall block number overflow ([#4591](https://github.com/alloy-rs/alloy/issues/4591))
+- [provider] Bound CCIP Read gateway error messages ([#4592](https://github.com/alloy-rs/alloy/issues/4592))
+- [pubsub] Keep shared subscriptions open until every holder unsubscribes ([#4597](https://github.com/alloy-rs/alloy/issues/4597))
+- [provider] Forward transaction methods in CallBatchProvider and AnvilProvider ([#4583](https://github.com/alloy-rs/alloy/issues/4583))
+- [provider] Return locally signed envelope from FillProvider::sign_transaction ([#4582](https://github.com/alloy-rs/alloy/issues/4582))
+- [provider] Drop heartbeat lookbehind while paused ([#4584](https://github.com/alloy-rs/alloy/issues/4584))
+
+### Documentation
+
+- [provider] Note CacheLayer is not reorg-aware ([#4629](https://github.com/alloy-rs/alloy/issues/4629))
+
+## [2.6.1](https://github.com/alloy-rs/alloy/releases/tag/v2.6.1) - 2026-11-16
+
+## [2.6.0](https://github.com/alloy-rs/alloy/releases/tag/v2.6.0) - 2026-11-16
+
+### Bug Fixes
+
+- [provider] Keep EIP-1559 fees on GasFiller fallback ([#4537](https://github.com/alloy-rs/alloy/issues/4537))
+- [provider] Don't panic on a non-object pending block ([#4536](https://github.com/alloy-rs/alloy/issues/4536))
+- [provider] Keep every heartbeat timeout scheduled for the same instant ([#4512](https://github.com/alloy-rs/alloy/issues/4512))
+- [rpc-types-engine] List every EngineApi method in CAPABILITIES ([#4507](https://github.com/alloy-rs/alloy/issues/4507))
+- [provider] Report missing Multicall3 in MulticallBuilder ([#4471](https://github.com/alloy-rs/alloy/issues/4471))
+- [provider] Track reinclusion heights after reorgs ([#4437](https://github.com/alloy-rs/alloy/issues/4437))
+- [rpc] Preserve preparation and shutdown errors ([#4427](https://github.com/alloy-rs/alloy/issues/4427))
+- [provider] Return errors for filler loops ([#3917](https://github.com/alloy-rs/alloy/issues/3917))
+- [provider] Fail closed when call batching cannot inspect a request ([#4371](https://github.com/alloy-rs/alloy/issues/4371))
+- [provider] Preserve inner provider overrides in cache layer ([#4296](https://github.com/alloy-rs/alloy/issues/4296))
+- [provider] Keep all heartbeat watchers per tx ([#4350](https://github.com/alloy-rs/alloy/issues/4350))
+- [provider] Forward non-block methods through BlockIdProvider ([#4378](https://github.com/alloy-rs/alloy/issues/4378))
+- [provider] Wrap tenderly timestamp in params array ([#4334](https://github.com/alloy-rs/alloy/issues/4334))
+- [provider] Recheck paused state after notifications ([#4272](https://github.com/alloy-rs/alloy/issues/4272))
+- [provider] Don't drop fetched blocks when one fetch fails ([#4376](https://github.com/alloy-rs/alloy/issues/4376))
+- [provider] Detect same-height reorgs in NewBlocks ([#4256](https://github.com/alloy-rs/alloy/issues/4256))
+- [provider] Keep caller-set EIP-1559 fees in GasFiller ([#4395](https://github.com/alloy-rs/alloy/issues/4395))
+- [provider] Stream CCIP Read bodies on wasm ([#4394](https://github.com/alloy-rs/alloy/issues/4394))
+- [provider] Forward missing methods in FillProvider ([#4333](https://github.com/alloy-rs/alloy/issues/4333))
+- [rpc-client] Preserve pubsub frontend in connect_with_config ([#4273](https://github.com/alloy-rs/alloy/issues/4273))
+- [provider] Forward missing methods in DynProvider ([#4332](https://github.com/alloy-rs/alloy/issues/4332))
+- [provider] Honor block selection in call batching and multicall ([#4252](https://github.com/alloy-rs/alloy/issues/4252))
+- [provider] Preserve inner provider overrides in BlockIdLayer ([#4245](https://github.com/alloy-rs/alloy/issues/4245))
+- [provider] Ignore invalid heartbeat block heights ([#4241](https://github.com/alloy-rs/alloy/issues/4241))
+
+### Documentation
+
+- [provider] Correct filler return value and execution order docs ([#4431](https://github.com/alloy-rs/alloy/issues/4431))
+- Correct two copy-pasted doc comments ([#4429](https://github.com/alloy-rs/alloy/issues/4429))
+- Clarify public contracts and examples ([#4419](https://github.com/alloy-rs/alloy/issues/4419))
+- [provider] Note that CacheLayer entries are not scoped by chain ([#4253](https://github.com/alloy-rs/alloy/issues/4253))
+
+### Features
+
+- [provider] Add fill_and_sign_transaction to Provider trait ([#4207](https://github.com/alloy-rs/alloy/issues/4207))
+- [provider] Add legacy mode to GasFiller ([#4235](https://github.com/alloy-rs/alloy/issues/4235))
 
 ### Miscellaneous Tasks
 
+- Move function-local `use`s to module scope ([#4478](https://github.com/alloy-rs/alloy/issues/4478))
+- Remove redundant package homepages ([#4405](https://github.com/alloy-rs/alloy/issues/4405))
+- Remove dead code, no-op attributes and stale docs ([#4366](https://github.com/alloy-rs/alloy/issues/4366))
+
+### Performance
+
+- [provider] Dedup watch_pending_transaction and pending block codegen ([#4447](https://github.com/alloy-rs/alloy/issues/4447))
+
+### Testing
+
+- [provider] Fix anvil_reorg test ([#4459](https://github.com/alloy-rs/alloy/issues/4459))
+- Run multicall and anvil blob tests without a mainnet fork ([#4404](https://github.com/alloy-rs/alloy/issues/4404))
+- [provider] Remove dead and redundant tests ([#4368](https://github.com/alloy-rs/alloy/issues/4368))
+
+## [2.5.0](https://github.com/alloy-rs/alloy/releases/tag/v2.5.0) - 2026-09-23
+
+### Bug Fixes
+
+- [provider] Revert five recent RPC compatibility changes ([#4225](https://github.com/alloy-rs/alloy/issues/4225))
+- [provider] Accept nullable raw debug results ([#4223](https://github.com/alloy-rs/alloy/issues/4223))
+- [provider] Handle nullable trace collection results ([#4219](https://github.com/alloy-rs/alloy/issues/4219))
+- [provider] Preserve individual replay transaction hashes
+- [provider] Accept nullable uncle counts
+- [provider] Accept tree paths in trace_get
+- [trace] Decode regularGasUsed and explain gas ([#4195](https://github.com/alloy-rs/alloy/issues/4195))
+- [provider] Call eth_getBlockAccessList ([#4208](https://github.com/alloy-rs/alloy/issues/4208))
+
+### Testing
+
+- Allow slow Geth startup in Windows integration tests ([#4213](https://github.com/alloy-rs/alloy/issues/4213))
+
+## [2.4.2](https://github.com/alloy-rs/alloy/releases/tag/v2.4.2) - 2026-09-08
+
+### Features
+
+- [provider] Add CCIP Read (ERC-3668) support ([#4184](https://github.com/alloy-rs/alloy/issues/4184))
+- [provider] Expose request metadata and header helpers ([#4144](https://github.com/alloy-rs/alloy/issues/4144))
+- [provider] Add bogota engine api methods ([#4142](https://github.com/alloy-rs/alloy/issues/4142))
+
+### Other
+
+- Add block_opt method for optional block setting ([#4187](https://github.com/alloy-rs/alloy/issues/4187))
+
+### Styling
+
+- Fmt ([#4177](https://github.com/alloy-rs/alloy/issues/4177))
+
+## [2.4.0](https://github.com/alloy-rs/alloy/releases/tag/v2.4.0) - 2026-08-12
+
+### Bug Fixes
+
+- [provider] Skip cache for requireCanonical block hash queries ([#4075](https://github.com/alloy-rs/alloy/issues/4075))
+
+### Documentation
+
+- Clarify public API behavior ([#4123](https://github.com/alloy-rs/alloy/issues/4123))
+
+### Features
+
+- [contract] Add call timeout futures ([#4119](https://github.com/alloy-rs/alloy/issues/4119))
+- [provider] Add trace chain subscription ([#4116](https://github.com/alloy-rs/alloy/issues/4116))
+
+### Miscellaneous Tasks
+
+- Release 2.4.0
+
+## [2.3.0](https://github.com/alloy-rs/alloy/releases/tag/v2.3.0) - 2026-08-03
+
+### Bug Fixes
+
+- [provider] Preserve pending block miner ([#4094](https://github.com/alloy-rs/alloy/issues/4094))
+
+### Documentation
+
+- Clarify block ID check comment in should_batch_call ([#4037](https://github.com/alloy-rs/alloy/issues/4037))
+
+### Features
+
+- [provider-ext-mev] Add sim_mev_bundle call ([#4108](https://github.com/alloy-rs/alloy/issues/4108))
+
+### Miscellaneous Tasks
+
+- Release 2.3.0
+
+## [2.2.0](https://github.com/alloy-rs/alloy/releases/tag/v2.2.0) - 2026-07-17
+
+### Bug Fixes
+
+- Address Rust 1.97 clippy lints ([#4074](https://github.com/alloy-rs/alloy/issues/4074))
+- [provider] Clean up failed impersonated sends ([#3944](https://github.com/alloy-rs/alloy/issues/3944))
+- [ci] Stabilize main red tests ([#3942](https://github.com/alloy-rs/alloy/issues/3942))
+
+### Dependencies
+
+- [deps] Bump the ci-weekly group with 3 updates ([#4078](https://github.com/alloy-rs/alloy/issues/4078))
+
+### Features
+
+- [engine] Add testing build block params helper ([#4047](https://github.com/alloy-rs/alloy/issues/4047))
+- Provider::watch_canonical_logs_from ([#4022](https://github.com/alloy-rs/alloy/issues/4022))
+- [provider] Add anvil_dump_state_with_history to AnvilApi ([#4025](https://github.com/alloy-rs/alloy/issues/4025))
+- `Provider::watch_blocks_from` and `Provider::watch_canonical_blocks_from` ([#3722](https://github.com/alloy-rs/alloy/issues/3722))
+
+### Miscellaneous Tasks
+
+- Release 2.2.0
+- Release 2.2.0
+- Release 2.1.1
+- Expand zepter feature checks ([#4063](https://github.com/alloy-rs/alloy/issues/4063))
+- Release 2.1.0
+- Release 2.0.5
+
+### Other
+
+- Avoid caching pending tx snapshots by hash ([#4001](https://github.com/alloy-rs/alloy/issues/4001))
+
+## [2.0.4](https://github.com/alloy-rs/alloy/releases/tag/v2.0.4) - 2026-04-29
+
+### Miscellaneous Tasks
+
+- Release 2.0.4
+
+## [2.0.3](https://github.com/alloy-rs/alloy/releases/tag/v2.0.3) - 2026-04-29
+
+### Bug Fixes
+
+- [provider] Return network blocks from anvil_mine_detailed ([#3928](https://github.com/alloy-rs/alloy/issues/3928))
+- [provider] Skip batching eth_call with block overrides ([#3910](https://github.com/alloy-rs/alloy/issues/3910))
+- [provider] Update `test_anvil_set_time` for corrected `evm_setTime` ([#3889](https://github.com/alloy-rs/alloy/issues/3889))
+- [provider] Fall back to RPC on get_logs cache deserialization failure ([#3859](https://github.com/alloy-rs/alloy/issues/3859))
+- [provider] Error all callers on batch len mismatch ([#3827](https://github.com/alloy-rs/alloy/issues/3827))
+- Optimism network incompatible with ProviderBuilder::new constructor ([#3686](https://github.com/alloy-rs/alloy/issues/3686))
+- [provider] Match multicall tuple impls with alloy-core ([#3869](https://github.com/alloy-rs/alloy/issues/3869))
+- [provider] Fallback to get_block when get_header RPCs unsupported ([#3850](https://github.com/alloy-rs/alloy/issues/3850))
+- [provider] Skip caching missing transaction lookups ([#3826](https://github.com/alloy-rs/alloy/issues/3826))
+
+### Documentation
+
+- [provider] Clarify feature requirements for anvil helpers ([#3858](https://github.com/alloy-rs/alloy/issues/3858))
+
+### Features
+
+- [provider] Add ProviderBuilder apply helpers ([#3901](https://github.com/alloy-rs/alloy/issues/3901))
+- [provider] Add comprehensive Tenderly RPC API methods ([#3120](https://github.com/alloy-rs/alloy/issues/3120))
+- Add amsterdam fields ([#3871](https://github.com/alloy-rs/alloy/issues/3871))
+- [network] Generic TransactionResponse to TransactionRequest conversion
+- [alloy-provider] Add methods for creating custom gas estimator for `GasFiller` ([#3849](https://github.com/alloy-rs/alloy/issues/3849))
+- [provider] Add more-tuple-impls feature for multicall ([#3861](https://github.com/alloy-rs/alloy/issues/3861))
+
+### Miscellaneous Tasks
+
+- Release 2.0.3
+- Release 2.0.2
+- Release 2.0.1
+- Changed get_block_access_list_raw to accept BlockId ([#3907](https://github.com/alloy-rs/alloy/issues/3907))
+- Update reth rpc endpoints ([#3902](https://github.com/alloy-rs/alloy/issues/3902))
+- Added raw bal rpc ([#3892](https://github.com/alloy-rs/alloy/issues/3892))
+- Release 2.0.0
+- Release 1.8.3 ([#3848](https://github.com/alloy-rs/alloy/issues/3848))
 - Release 1.8.2
 
+### Refactor
+
+- [transport-ws] Make TLS opts selectable through features ([#3915](https://github.com/alloy-rs/alloy/issues/3915))
+- [network] Extract `NetworkTransactionBuilder` from `TransactionBuilder` ([#3344](https://github.com/alloy-rs/alloy/issues/3344))
+- [network] Unify EIP-4844 tx builder trait
+
+### Testing
+
+- [provider] Re-enable anvil tests ([#3903](https://github.com/alloy-rs/alloy/issues/3903))
+
 ## [1.8.1](https://github.com/alloy-rs/alloy/releases/tag/v1.8.1) - 2026-03-25
-
-### Miscellaneous Tasks
-
-- Release 1.8.1
-
-## [1.8.0](https://github.com/alloy-rs/alloy/releases/tag/v1.8.0) - 2026-03-25
 
 ### Bug Fixes
 
@@ -30,6 +255,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Miscellaneous Tasks
 
+- Release 1.8.1
 - Release 1.8.0
 
 ## [1.7.4](https://github.com/alloy-rs/alloy/releases/tag/v1.7.4) - 2026-03-09
@@ -46,25 +272,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Miscellaneous Tasks
 
 - Release 1.7.4
+- Release 1.7.3
+- Release 1.7.2
 
 ### Refactor
 
 - [provider] Reuse helper functions in block_and_aggregate / try_block_and_aggregate ([#3752](https://github.com/alloy-rs/alloy/issues/3752))
 
-## [1.7.3](https://github.com/alloy-rs/alloy/releases/tag/v1.7.3) - 2026-02-18
-
-### Miscellaneous Tasks
-
-- Release 1.7.3
-- Release 1.7.2
-
 ## [1.7.1](https://github.com/alloy-rs/alloy/releases/tag/v1.7.1) - 2026-02-17
-
-### Miscellaneous Tasks
-
-- Release 1.7.1
-
-## [1.7.0](https://github.com/alloy-rs/alloy/releases/tag/v1.7.0) - 2026-02-17
 
 ### Bug Fixes
 
@@ -78,26 +293,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - [provider] Add get_storage_values for batch storage slot retrieval ([#3692](https://github.com/alloy-rs/alloy/issues/3692))
 - [provider] Add engine_getBlobsV1/V2 to EngineApi trait ([#3670](https://github.com/alloy-rs/alloy/issues/3670))
-
-### Miscellaneous Tasks
-
-- Release 1.7.0
-
-## [1.6.3](https://github.com/alloy-rs/alloy/releases/tag/v1.6.3) - 2026-02-09
-
-### Miscellaneous Tasks
-
-- Release 1.6.3
-
-## [1.6.2](https://github.com/alloy-rs/alloy/releases/tag/v1.6.2) - 2026-02-09
-
-### Features
-
 - [provider] Add `with_default_block` to ProviderBuilder ([#3055](https://github.com/alloy-rs/alloy/issues/3055))
 - [provider] Add engine_getPayloadBodiesByHashV2 and engine_getPay… ([#3647](https://github.com/alloy-rs/alloy/issues/3647))
 
 ### Miscellaneous Tasks
 
+- Release 1.7.1
+- Release 1.7.0
+- Release 1.6.3
 - Release 1.6.2
 
 ### Performance
@@ -180,19 +383,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added  reth provider trait ext ([#3480](https://github.com/alloy-rs/alloy/issues/3480))
 - [provider] Add mapping and mutable accessors to JoinFill ([#3488](https://github.com/alloy-rs/alloy/issues/3488))
 - [alloy-provider] Add methods for creating custom gas estimator for `BlobGasFiller` ([#3489](https://github.com/alloy-rs/alloy/issues/3489))
-
-### Miscellaneous Tasks
-
-- Release 1.4.1
-
-### Refactor
-
-- [provider] Use BoxedFut alias in From impl for ProviderCall ([#3492](https://github.com/alloy-rs/alloy/issues/3492))
-
-## [1.4.0](https://github.com/alloy-rs/alloy/releases/tag/v1.4.0) - 2026-01-09
-
-### Features
-
 - [provider] Add filler getters to FillProvider ([#3485](https://github.com/alloy-rs/alloy/issues/3485))
 - Added custom estimator to blobgasfilter ([#3447](https://github.com/alloy-rs/alloy/issues/3447))
 - [provider] Add balance caching to CacheProvider ([#3453](https://github.com/alloy-rs/alloy/issues/3453))
@@ -200,7 +390,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Miscellaneous Tasks
 
+- Release 1.4.1
 - Release 1.4.0
+
+### Refactor
+
+- [provider] Use BoxedFut alias in From impl for ProviderCall ([#3492](https://github.com/alloy-rs/alloy/issues/3492))
 
 ## [1.3.0](https://github.com/alloy-rs/alloy/releases/tag/v1.3.0) - 2026-01-06
 
@@ -335,16 +530,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Release 1.0.42
 - Expose WebSocketConfig in RPC client and provider for non-WASM builds ([#3088](https://github.com/alloy-rs/alloy/issues/3088))
 - Enable debug_code_by_hash test ([#3052](https://github.com/alloy-rs/alloy/issues/3052))
+- Release 1.0.41
 
 ### Refactor
 
 - [provider] Simplify `HyperClient` init with `layer` method ([#3114](https://github.com/alloy-rs/alloy/issues/3114))
-
-## [1.0.41](https://github.com/alloy-rs/alloy/releases/tag/v1.0.41) - 2025-10-17
-
-### Miscellaneous Tasks
-
-- Release 1.0.41
 
 ## [1.0.40](https://github.com/alloy-rs/alloy/releases/tag/v1.0.40) - 2025-10-17
 
@@ -646,16 +836,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Miscellaneous Tasks
 
 - Release 1.0.12
+- Release 1.0.11
 
 ### Other
 
 - Added overrides_opt fn ([#2595](https://github.com/alloy-rs/alloy/issues/2595))
-
-## [1.0.11](https://github.com/alloy-rs/alloy/releases/tag/v1.0.11) - 2025-06-17
-
-### Miscellaneous Tasks
-
-- Release 1.0.11
 
 ## [1.0.10](https://github.com/alloy-rs/alloy/releases/tag/v1.0.10) - 2025-06-17
 
@@ -1364,16 +1549,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Miscellaneous Tasks
 
 - Release 0.3.6
+- Release 0.3.5
 
 ### Refactor
 
 - Separate transaction builders for tx types ([#1259](https://github.com/alloy-rs/alloy/issues/1259))
-
-## [0.3.5](https://github.com/alloy-rs/alloy/releases/tag/v0.3.5) - 2024-09-13
-
-### Miscellaneous Tasks
-
-- Release 0.3.5
 
 ## [0.3.4](https://github.com/alloy-rs/alloy/releases/tag/v0.3.4) - 2024-09-13
 
@@ -1464,6 +1644,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Bug Fixes
 
 - Fix watching already mined transactions ([#997](https://github.com/alloy-rs/alloy/issues/997))
+- Enable tls12 in rustls ([#952](https://github.com/alloy-rs/alloy/issues/952))
 
 ### Features
 
@@ -1472,51 +1653,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add trace_get ([#987](https://github.com/alloy-rs/alloy/issues/987))
 - Add net rpc namespace ([#989](https://github.com/alloy-rs/alloy/issues/989))
 - Add missing debug_* rpc methods ([#986](https://github.com/alloy-rs/alloy/issues/986))
+- Add trace_filter method ([#946](https://github.com/alloy-rs/alloy/issues/946))
 
 ### Miscellaneous Tasks
 
 - Release 0.1.4
 - [provider] Simplify nonce filler ([#976](https://github.com/alloy-rs/alloy/issues/976))
+- Release 0.1.3
+- Nightly clippy ([#947](https://github.com/alloy-rs/alloy/issues/947))
 
 ### Testing
 
 - Fix flaky anvil test ([#992](https://github.com/alloy-rs/alloy/issues/992))
 
-## [0.1.3](https://github.com/alloy-rs/alloy/releases/tag/v0.1.3) - 2024-06-25
-
-### Bug Fixes
-
-- Enable tls12 in rustls ([#952](https://github.com/alloy-rs/alloy/issues/952))
-
-### Features
-
-- Add trace_filter method ([#946](https://github.com/alloy-rs/alloy/issues/946))
-
-### Miscellaneous Tasks
-
-- Release 0.1.3
-- Nightly clippy ([#947](https://github.com/alloy-rs/alloy/issues/947))
-
 ## [0.1.2](https://github.com/alloy-rs/alloy/releases/tag/v0.1.2) - 2024-06-19
-
-### Documentation
-
-- Update get_balance docs ([#938](https://github.com/alloy-rs/alloy/issues/938))
-- Touch up docs, TODOs ([#918](https://github.com/alloy-rs/alloy/issues/918))
-- Add per-crate changelogs ([#914](https://github.com/alloy-rs/alloy/issues/914))
-
-### Features
-
-- Add trace_raw_transaction and trace_replay_block_transactions ([#925](https://github.com/alloy-rs/alloy/issues/925))
-- [provider] Support ethCall optional blockId serialization ([#900](https://github.com/alloy-rs/alloy/issues/900))
-
-### Miscellaneous Tasks
-
-- Release 0.1.2
-- Update changelogs for v0.1.1 ([#922](https://github.com/alloy-rs/alloy/issues/922))
-- Add docs.rs metadata to all manifests ([#917](https://github.com/alloy-rs/alloy/issues/917))
-
-## [0.1.1](https://github.com/alloy-rs/alloy/releases/tag/v0.1.1) - 2024-06-17
 
 ### Bug Fixes
 
@@ -1547,6 +1697,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- Update get_balance docs ([#938](https://github.com/alloy-rs/alloy/issues/938))
+- Touch up docs, TODOs ([#918](https://github.com/alloy-rs/alloy/issues/918))
+- Add per-crate changelogs ([#914](https://github.com/alloy-rs/alloy/issues/914))
 - [provider] Add examples to `raw_request{,dyn}` ([#486](https://github.com/alloy-rs/alloy/issues/486))
 - Add aliases to `get_transaction_count` ([#420](https://github.com/alloy-rs/alloy/issues/420))
 - More docs in `alloy-providers` ([#281](https://github.com/alloy-rs/alloy/issues/281))
@@ -1554,6 +1707,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Features
 
+- Add trace_raw_transaction and trace_replay_block_transactions ([#925](https://github.com/alloy-rs/alloy/issues/925))
+- [provider] Support ethCall optional blockId serialization ([#900](https://github.com/alloy-rs/alloy/issues/900))
 - Add trace_replay_transaction ([#908](https://github.com/alloy-rs/alloy/issues/908))
 - Move `{,With}OtherFields` to serde crate ([#892](https://github.com/alloy-rs/alloy/issues/892))
 - [alloy] Add `"full"` feature flag ([#877](https://github.com/alloy-rs/alloy/issues/877))
@@ -1603,6 +1758,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Miscellaneous Tasks
 
+- Release 0.1.2
+- Update changelogs for v0.1.1 ([#922](https://github.com/alloy-rs/alloy/issues/922))
+- Add docs.rs metadata to all manifests ([#917](https://github.com/alloy-rs/alloy/issues/917))
 - [clippy] Apply lint suggestions ([#903](https://github.com/alloy-rs/alloy/issues/903))
 - [other] Use type aliases where possible to improve clarity  ([#859](https://github.com/alloy-rs/alloy/issues/859))
 - [provider] Reorder methods in `Provider` trait ([#863](https://github.com/alloy-rs/alloy/issues/863))

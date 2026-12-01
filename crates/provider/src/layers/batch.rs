@@ -1,14 +1,18 @@
 use crate::{
     bindings::{ArbSys, IMulticall3},
-    Caller, Provider, ProviderCall, ProviderLayer, RootProvider, ARB_SYS_ADDRESS,
-    MULTICALL3_ADDRESS,
+    Caller, PendingTransactionBuilder, Provider, ProviderCall, ProviderLayer, RootProvider,
+    SendableTx, ARB_SYS_ADDRESS, MULTICALL3_ADDRESS,
 };
 use alloy_eips::BlockId;
+use alloy_json_rpc::RpcRecv;
 use alloy_network::{Ethereum, Network, TransactionBuilder};
-use alloy_primitives::{Address, Bytes, U256};
+use alloy_primitives::{Address, Bytes, U256, U64};
 use alloy_rpc_client::WeakClient;
+use alloy_rpc_types_eth::{erc4337::TransactionConditional, FillTransaction};
 use alloy_sol_types::{SolCall, SolType, SolValue};
-use alloy_transport::{utils::Spawnable, TransportErrorKind, TransportResult};
+use alloy_transport::{
+    utils::Spawnable, SharedTransportError, TransportErrorKind, TransportResult,
+};
 use std::{fmt, future::IntoFuture, marker::PhantomData, sync::Arc, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 
@@ -144,20 +148,6 @@ struct CallBatchMsg<N: Network> {
     tx: oneshot::Sender<CallBatchMsgTx>,
 }
 
-impl<N: Network> Clone for CallBatchMsgKind<N>
-where
-    N::TransactionRequest: Clone,
-{
-    fn clone(&self) -> Self {
-        match self {
-            Self::Call(tx) => Self::Call(tx.clone()),
-            Self::BlockNumber => Self::BlockNumber,
-            Self::ChainId => Self::ChainId,
-            Self::Balance(addr) => Self::Balance(*addr),
-        }
-    }
-}
-
 impl<N: Network> fmt::Debug for CallBatchMsg<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("BatchProviderMessage(")?;
@@ -246,29 +236,54 @@ struct CallBatchProviderInner<N: Network> {
     tx: mpsc::UnboundedSender<CallBatchMsg<N>>,
 }
 
+/// Returns `true` if the serialized transaction request can be represented as a Multicall3
+/// [`Call3`](IMulticall3::Call3), i.e. it is an object made up of nothing but `to`, `data` and
+/// `input`.
+///
+/// Any other shape is rejected. A `Call3` can only carry a target and calldata, so a request we
+/// cannot prove fits that shape must be sent as a regular `eth_call` rather than being silently
+/// stripped of its remaining fields when the multicall is built.
+fn is_multicall_compatible(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(obj) => {
+            obj.keys().all(|k| matches!(k.as_str(), "to" | "data" | "input"))
+        }
+        _ => false,
+    }
+}
+
 impl<N: Network> CallBatchProviderInner<N> {
     /// We only want to perform a scheduled multicall if:
     /// - The request has no block ID or state overrides,
     /// - The request has a target address,
-    /// - The request has no other properties (`nonce`, `gas`, etc cannot be sent with a multicall).
+    /// - The request can be represented as a Multicall3 `Call3`.
     ///
+    /// A `Call3` carries nothing but a target and calldata, so requests carrying any other property
+    /// (`nonce`, `gas`, etc.) must be sent as a regular `eth_call`. Requests we cannot inspect at
+    /// all are rejected too: falling back to a plain `eth_call` is always correct, batching them is
+    /// not.
     /// Ref: <https://github.com/wevm/viem/blob/ba8319f71503af8033fd3c77cfb64c7eb235c6a9/src/actions/public/call.ts#L295>
     fn should_batch_call(&self, params: &crate::EthCallParams<N>) -> bool {
-        // TODO: block ID is not yet implemented
+        // If a specific block ID is requested (not "latest"), skip batching
+        // as multicall only works reliably on the latest block.
         if params.block().is_some_and(|block| block != BlockId::latest()) {
             return false;
         }
         if params.overrides.as_ref().is_some_and(|overrides| !overrides.is_empty()) {
             return false;
         }
+        if params.block_overrides().is_some_and(|overrides| !overrides.is_empty()) {
+            return false;
+        }
         let tx = params.data();
         if tx.to().is_none() {
             return false;
         }
-        if let Ok(serde_json::Value::Object(obj)) = serde_json::to_value(tx) {
-            if obj.keys().any(|k| !matches!(k.as_str(), "to" | "data" | "input")) {
-                return false;
-            }
+        // A `Call3` can only carry a target and calldata, so only batch requests that are known to
+        // fit that shape. Anything that cannot be inspected (including a request that fails to
+        // serialize) falls back to a regular `eth_call`, which is always correct.
+        if !serde_json::to_value(tx).is_ok_and(|value| is_multicall_compatible(&value)) {
+            return false;
         }
         true
     }
@@ -310,14 +325,13 @@ struct CallBatchBackend<P, N: Network = Ethereum> {
     arbsys: bool,
     rx: mpsc::UnboundedReceiver<CallBatchMsg<N>>,
     pending: Vec<CallBatchMsg<N>>,
-    _pd: PhantomData<N>,
 }
 
 impl<P: Provider<N> + 'static, N: Network> CallBatchBackend<P, N> {
     fn spawn(inner: Arc<P>, layer: &CallBatchLayer) -> mpsc::UnboundedSender<CallBatchMsg<N>> {
         let CallBatchLayer { m3a, wait, arbsys } = *layer;
         let (tx, rx) = mpsc::unbounded_channel();
-        let this = Self { inner, m3a, wait, arbsys, rx, pending: Vec::new(), _pd: PhantomData };
+        let this = Self { inner, m3a, wait, arbsys, rx, pending: Vec::new() };
         this.run().spawn_task();
         tx
     }
@@ -389,8 +403,9 @@ impl<P: Provider<N> + 'static, N: Network> CallBatchBackend<P, N> {
                 }
             }
             Err(e) => {
+                let error = SharedTransportError::new(e);
                 for msg in pending {
-                    let _ = msg.tx.send(Err(TransportErrorKind::custom_str(&e.to_string())));
+                    let _ = msg.tx.send(Err(error.to_error()));
                 }
             }
         }
@@ -400,16 +415,21 @@ impl<P: Provider<N> + 'static, N: Network> CallBatchBackend<P, N> {
         let m3_res =
             |success, return_data| IMulticall3::Result { success, returnData: return_data };
         match msg {
-            CallBatchMsgKind::Call(tx) => self.inner.call(tx).await.map(|res| m3_res(true, res)),
+            CallBatchMsgKind::Call(tx) => {
+                self.inner.call(tx).latest().await.map(|res| m3_res(true, res))
+            }
             CallBatchMsgKind::BlockNumber => {
                 self.inner.get_block_number().await.map(|res| m3_res(true, res.abi_encode().into()))
             }
             CallBatchMsgKind::ChainId => {
                 self.inner.get_chain_id().await.map(|res| m3_res(true, res.abi_encode().into()))
             }
-            CallBatchMsgKind::Balance(addr) => {
-                self.inner.get_balance(addr).await.map(|res| m3_res(true, res.abi_encode().into()))
-            }
+            CallBatchMsgKind::Balance(addr) => self
+                .inner
+                .get_balance(addr)
+                .latest()
+                .await
+                .map(|res| m3_res(true, res.abi_encode().into())),
         }
     }
 
@@ -424,7 +444,9 @@ impl<P: Provider<N> + 'static, N: Network> CallBatchBackend<P, N> {
             .with_to(self.m3a)
             .with_input(IMulticall3::aggregate3Call { calls }.abi_encode());
 
-        let bytes = self.inner.call(tx).await?;
+        // Only calls targeting the latest block are batched (see `should_batch_call`), so pin the
+        // aggregate call to it instead of inheriting the `pending` default of `Provider::call`.
+        let bytes = self.inner.call(tx).latest().await?;
         if bytes.is_empty() {
             return Err(TransportErrorKind::custom_str(&format!(
                 "Multicall3 not deployed at {}",
@@ -438,6 +460,8 @@ impl<P: Provider<N> + 'static, N: Network> CallBatchBackend<P, N> {
     }
 }
 
+#[cfg_attr(target_family = "wasm", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_family = "wasm"), async_trait::async_trait)]
 impl<P: Provider<N> + 'static, N: Network> Provider<N> for CallBatchProvider<P, N> {
     fn root(&self) -> &RootProvider<N> {
         self.provider.root()
@@ -485,6 +509,71 @@ impl<P: Provider<N> + 'static, N: Network> Provider<N> for CallBatchProvider<P, 
             }
         })
     }
+
+    async fn send_raw_transaction(
+        &self,
+        encoded_tx: &[u8],
+    ) -> TransportResult<PendingTransactionBuilder<N>> {
+        self.provider.send_raw_transaction(encoded_tx).await
+    }
+
+    async fn send_raw_transaction_sync(
+        &self,
+        encoded_tx: &[u8],
+    ) -> TransportResult<N::ReceiptResponse> {
+        self.provider.send_raw_transaction_sync(encoded_tx).await
+    }
+
+    async fn send_raw_transaction_conditional(
+        &self,
+        encoded_tx: &[u8],
+        conditional: TransactionConditional,
+    ) -> TransportResult<PendingTransactionBuilder<N>> {
+        self.provider.send_raw_transaction_conditional(encoded_tx, conditional).await
+    }
+
+    async fn send_transaction_internal(
+        &self,
+        tx: SendableTx<N>,
+    ) -> TransportResult<PendingTransactionBuilder<N>> {
+        self.provider.send_transaction_internal(tx).await
+    }
+
+    async fn send_transaction_sync_internal(
+        &self,
+        tx: SendableTx<N>,
+    ) -> TransportResult<N::ReceiptResponse> {
+        self.provider.send_transaction_sync_internal(tx).await
+    }
+
+    async fn sign_transaction(&self, tx: N::TransactionRequest) -> TransportResult<Bytes> {
+        self.provider.sign_transaction(tx).await
+    }
+
+    async fn fill_transaction(
+        &self,
+        tx: N::TransactionRequest,
+    ) -> TransportResult<FillTransaction<N::TxEnvelope>>
+    where
+        N::TxEnvelope: RpcRecv,
+    {
+        self.provider.fill_transaction(tx).await
+    }
+
+    async fn fill_and_sign_transaction(
+        &self,
+        tx: N::TransactionRequest,
+    ) -> TransportResult<N::TxEnvelope> {
+        self.provider.fill_and_sign_transaction(tx).await
+    }
+
+    fn transaction_request(&self) -> N::TransactionRequest {
+        self.provider.transaction_request()
+    }
+
+    fn estimate_gas(&self, tx: N::TransactionRequest) -> crate::EthCall<N, U64, u64> {
+        self.provider.estimate_gas(tx)
+    }
 }
 
 struct CallBatchCaller<N: Network> {
@@ -531,8 +620,10 @@ impl<N: Network> Caller<N, Bytes> for CallBatchCaller<N> {
 mod tests {
     use super::*;
     use crate::ProviderBuilder;
+    use alloy_consensus::TxEnvelope;
+    use alloy_network::{Ethereum, TransactionBuilder};
     use alloy_primitives::{address, hex};
-    use alloy_rpc_types_eth::TransactionRequest;
+    use alloy_rpc_types_eth::{BlockOverrides, TransactionReceipt, TransactionRequest};
     use alloy_transport::mock::Asserter;
 
     // https://etherscan.io/address/0xcA11bde05977b3631167028862bE2a173976CA11#code
@@ -599,6 +690,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batch_preserves_rpc_error_payloads() {
+        let asserter = Asserter::new();
+        let provider =
+            ProviderBuilder::new().with_call_batching().connect_mocked_client(asserter.clone());
+        let payload =
+            serde_json::from_str(r#"{"code":-32005,"message":"rate limited","data":{"retry":5}}"#)
+                .unwrap();
+        asserter.push_failure(payload);
+
+        let (block_number, chain_id) =
+            tokio::join!(provider.get_block_number(), provider.get_chain_id());
+        for error in [block_number.unwrap_err(), chain_id.unwrap_err()] {
+            let payload = error.as_error_resp().unwrap();
+            assert_eq!(payload.code, -32005);
+            assert_eq!(payload.message, "rate limited");
+            assert_eq!(payload.data.as_ref().unwrap().get(), r#"{"retry":5}"#);
+        }
+        assert_eq!(asserter.requests().len(), 1);
+    }
+
+    #[test]
+    fn should_not_batch_calls_with_block_overrides() {
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let inner = CallBatchProviderInner::<Ethereum> { tx };
+        let params =
+            crate::EthCallParams::new(TransactionRequest::default().with_to(COUNTER_ADDRESS))
+                .with_block_overrides(BlockOverrides::default().with_number(U256::from(1)));
+
+        assert!(!inner.should_batch_call(&params));
+    }
+
+    #[test]
+    fn should_not_batch_calls_with_unrepresentable_fields() {
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let inner = CallBatchProviderInner::<Ethereum> { tx };
+
+        // Only `to`/`data`/`input` survive the conversion into a `Call3`.
+        let ok = crate::EthCallParams::new(
+            TransactionRequest::default().with_to(COUNTER_ADDRESS).with_input(hex!("0x8381f58a")),
+        );
+        assert!(inner.should_batch_call(&ok));
+
+        // Anything else has to go out as a regular `eth_call`.
+        let extra = crate::EthCallParams::new(
+            TransactionRequest::default().with_to(COUNTER_ADDRESS).with_gas_limit(1),
+        );
+        assert!(!inner.should_batch_call(&extra));
+    }
+
+    #[test]
+    fn multicall_compatibility_is_fail_closed() {
+        // A `Call3` carries a target and calldata, and nothing else.
+        assert!(is_multicall_compatible(&serde_json::json!({})));
+        assert!(is_multicall_compatible(&serde_json::json!({ "to": COUNTER_ADDRESS })));
+        assert!(is_multicall_compatible(
+            &serde_json::json!({ "to": COUNTER_ADDRESS, "data": "0x8381f58a" })
+        ));
+
+        // Any other field would be dropped when building the multicall.
+        assert!(!is_multicall_compatible(
+            &serde_json::json!({ "to": COUNTER_ADDRESS, "gas": "0x1" })
+        ));
+
+        // Shapes we cannot inspect at all must never be batched.
+        assert!(!is_multicall_compatible(&serde_json::json!([])));
+        assert!(!is_multicall_compatible(&serde_json::json!("0x")));
+        assert!(!is_multicall_compatible(&serde_json::Value::Null));
+    }
+
+    #[tokio::test]
     #[cfg(feature = "anvil-api")]
     async fn basic() {
         use crate::ext::AnvilApi;
@@ -633,42 +794,113 @@ mod tests {
         assert!(e.unwrap_err().to_string().contains("Multicall3 not deployed"));
 
         provider.anvil_set_code(MULTICALL3_ADDRESS, MULTICALL3_DEPLOYED_CODE.into()).await.unwrap();
+        let head = provider.get_block_number().await.unwrap();
 
         let (counter, block_number_raw, block_number, chain_id, balance) = do_calls().await;
         assert_eq!(counter.unwrap(), 0u64.abi_encode());
-        assert_eq!(block_number_raw.unwrap(), 1u64.abi_encode());
-        assert_eq!(block_number.unwrap(), 1);
+        assert_eq!(block_number_raw.unwrap(), head.abi_encode());
+        assert_eq!(block_number.unwrap(), head);
         assert_eq!(chain_id.unwrap(), alloy_chains::NamedChain::AnvilHardhat as u64);
         assert_eq!(balance.unwrap(), U256::from(123));
     }
 
     #[tokio::test]
-    #[ignore]
-    async fn arbitrum() {
-        let url = "https://arbitrum.rpc.subquery.network/public";
+    #[cfg(feature = "anvil-api")]
+    async fn ignores_inner_default_block() {
+        use crate::ext::AnvilApi;
+        let provider = ProviderBuilder::new()
+            .with_call_batching()
+            .with_default_block(1.into())
+            .connect_anvil();
+        provider.anvil_set_code(MULTICALL3_ADDRESS, MULTICALL3_DEPLOYED_CODE.into()).await.unwrap();
+        provider.anvil_set_balance(COUNTER_ADDRESS, U256::from(100)).await.unwrap();
+        provider.anvil_mine(Some(2), None).await.unwrap();
+        provider.anvil_set_balance(COUNTER_ADDRESS, U256::from(200)).await.unwrap();
 
-        let batched = ProviderBuilder::new().with_call_batching().connect(url).await.unwrap();
+        // A lone request takes the single-call fallback, a joined one goes through Multicall3.
+        let single = provider.get_balance(COUNTER_ADDRESS).await.unwrap();
+        let (batched, _) =
+            tokio::join!(provider.get_balance(COUNTER_ADDRESS), provider.get_chain_id());
+        assert_eq!(single, U256::from(200));
+        assert_eq!(batched.unwrap(), U256::from(200));
+    }
 
-        let batch_layer = CallBatchLayer::new().arbitrum_compat();
-        let batched_compat = ProviderBuilder::new().layer(batch_layer).connect(url).await.unwrap();
+    #[tokio::test]
+    async fn forwards_transaction_methods_to_inner() {
+        use std::sync::Mutex;
 
-        // single call so won't go through multicall3
-        let block = batched.get_block_number().await.unwrap();
+        /// Records which transaction methods reach it, standing in for an inner filler or
+        /// wallet layer that the batch layer must not bypass.
+        #[derive(Clone, Debug)]
+        struct Recorder {
+            root: RootProvider<Ethereum>,
+            calls: Arc<Mutex<Vec<&'static str>>>,
+        }
 
-        // force batching
-        let (b, _) = tokio::join!(batched.get_block_number(), batched.get_chain_id());
-        // we expect this to be the L1 block number
-        let block_wrong = b.unwrap();
+        #[async_trait::async_trait]
+        impl Provider<Ethereum> for Recorder {
+            fn root(&self) -> &RootProvider<Ethereum> {
+                &self.root
+            }
 
-        // force batch transaction
-        let (b, _) = tokio::join!(batched_compat.get_block_number(), batched.get_chain_id());
-        // compat mode returns correct block
-        let block_compat = b.unwrap();
+            async fn send_transaction_internal(
+                &self,
+                tx: SendableTx<Ethereum>,
+            ) -> TransportResult<PendingTransactionBuilder<Ethereum>> {
+                self.calls.lock().unwrap().push("send_transaction_internal");
+                self.root.send_transaction_internal(tx).await
+            }
 
-        dbg!(block, block_wrong, block_compat);
+            async fn send_transaction_sync_internal(
+                &self,
+                tx: SendableTx<Ethereum>,
+            ) -> TransportResult<TransactionReceipt> {
+                self.calls.lock().unwrap().push("send_transaction_sync_internal");
+                self.root.send_transaction_sync_internal(tx).await
+            }
 
-        // arbitrum blocks move fast so we assert with some error margin
-        assert!(block.abs_diff(block_compat) < 10);
-        assert!(block.abs_diff(block_wrong) > 100_000);
+            async fn sign_transaction(&self, tx: TransactionRequest) -> TransportResult<Bytes> {
+                self.calls.lock().unwrap().push("sign_transaction");
+                self.root.sign_transaction(tx).await
+            }
+
+            async fn fill_and_sign_transaction(
+                &self,
+                tx: TransactionRequest,
+            ) -> TransportResult<TxEnvelope> {
+                self.calls.lock().unwrap().push("fill_and_sign_transaction");
+                self.root.fill_and_sign_transaction(tx).await
+            }
+
+            fn estimate_gas(&self, tx: TransactionRequest) -> crate::EthCall<Ethereum, U64, u64> {
+                self.calls.lock().unwrap().push("estimate_gas");
+                self.root.estimate_gas(tx)
+            }
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Recorder {
+            root: RootProvider::new(alloy_rpc_client::RpcClient::mocked(Asserter::new())),
+            calls: calls.clone(),
+        };
+        let provider = CallBatchProvider::new(recorder, &CallBatchLayer::new());
+
+        // The empty mock fails every request; only reaching the recorder matters.
+        let _ = provider.send_transaction(TransactionRequest::default()).await;
+        let _ = provider.send_transaction_sync(TransactionRequest::default()).await;
+        let _ = provider.sign_transaction(TransactionRequest::default()).await;
+        let _ = provider.fill_and_sign_transaction(TransactionRequest::default()).await;
+        let _ = provider.estimate_gas(TransactionRequest::default()).await;
+
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                "send_transaction_internal",
+                "send_transaction_sync_internal",
+                "sign_transaction",
+                "fill_and_sign_transaction",
+                "estimate_gas",
+            ]
+        );
     }
 }

@@ -1,6 +1,9 @@
 use crate::{WsBackend, DEFAULT_KEEPALIVE};
 use alloy_pubsub::PubSubConnect;
-use alloy_transport::{utils::Spawnable, Authorization, TransportErrorKind, TransportResult};
+use alloy_transport::{
+    utils::{redact_url, Spawnable},
+    Authorization, TransportErrorKind, TransportResult,
+};
 use futures::{SinkExt, StreamExt};
 use serde_json::value::RawValue;
 use std::time::Duration;
@@ -15,7 +18,7 @@ type TungsteniteStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 pub use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 /// Simple connection details for a websocket connection.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct WsConnect {
     /// The URL to connect to.
     url: String,
@@ -26,12 +29,30 @@ pub struct WsConnect {
     /// Max number of retries before failing and exiting the connection.
     /// Default is 10.
     max_retries: u32,
-    /// The interval between retries.
+    /// The base interval between retries.
+    ///
+    /// Reconnect retries use capped exponential backoff from this base interval.
     /// Default is 3 seconds.
     retry_interval: Duration,
     /// The interval between keepalive pings.
     /// Default is 10 seconds.
     keepalive_interval: Duration,
+}
+
+impl std::fmt::Debug for WsConnect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("WsConnect");
+        match url::Url::parse(&self.url) {
+            Ok(url) => d.field("url", &redact_url(&url).as_str()),
+            Err(_) => d.field("url", &format_args!("<redacted>")),
+        };
+        d.field("auth", &self.auth)
+            .field("config", &self.config)
+            .field("max_retries", &self.max_retries)
+            .field("retry_interval", &self.retry_interval)
+            .field("keepalive_interval", &self.keepalive_interval)
+            .finish()
+    }
 }
 
 impl WsConnect {
@@ -95,7 +116,9 @@ impl WsConnect {
         self
     }
 
-    /// Sets the interval between retries.
+    /// Sets the base interval between retries.
+    ///
+    /// Reconnect retries use capped exponential backoff from this base interval.
     /// Default is 3 seconds.
     pub const fn with_retry_interval(mut self, retry_interval: Duration) -> Self {
         self.retry_interval = retry_interval;
@@ -135,11 +158,8 @@ impl PubSubConnect for WsConnect {
     }
 
     async fn connect(&self) -> TransportResult<alloy_pubsub::ConnectionHandle> {
-        // Install the default rustls crypto provider if not already set.
-        // Required since rustls 0.23+ no longer auto-installs a provider.
-        let _ = rustls::crypto::CryptoProvider::install_default(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        );
+        #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
+        install_default_crypto_provider();
 
         let request = self.clone().into_client_request();
         let req = request.map_err(TransportErrorKind::custom)?;
@@ -154,6 +174,23 @@ impl PubSubConnect for WsConnect {
 
         Ok(handle.with_max_retries(self.max_retries).with_retry_interval(self.retry_interval))
     }
+}
+
+/// Install a default rustls crypto provider if none is set.
+///
+/// Required since rustls 0.23+ no longer auto-installs one.
+#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
+fn install_default_crypto_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_some() {
+        return;
+    }
+    #[cfg(feature = "aws-lc-rs")]
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
+    let provider = rustls::crypto::ring::default_provider();
+    // install_default returns Err if a concurrent caller raced us past the get_default check;
+    // either provider is valid.
+    let _ = rustls::crypto::CryptoProvider::install_default(provider);
 }
 
 impl WsBackend<TungsteniteStream> {
@@ -279,24 +316,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_basic_auth_from_url() {
-        let ws = WsConnect::new("wss://user:pass@example.com/path");
-        assert_eq!(ws.url(), "wss://user:pass@example.com/path");
-        assert_eq!(ws.auth(), Some(&Authorization::basic("user", "pass")));
-    }
-
-    #[test]
-    fn parse_username_only_from_url() {
-        let ws = WsConnect::new("ws://user@example.com");
-        assert_eq!(ws.url(), "ws://user@example.com");
-        assert_eq!(ws.auth(), Some(&Authorization::basic("user", "")));
-    }
-
-    #[test]
-    fn no_auth_when_url_has_no_credentials() {
-        let ws = WsConnect::new("wss://example.com/rpc");
-        assert_eq!(ws.url(), "wss://example.com/rpc");
-        assert!(ws.auth().is_none());
+    fn auth_from_url() {
+        for (url, auth) in [
+            ("wss://user:pass@example.com/path", Some(Authorization::basic("user", "pass"))),
+            ("ws://user@example.com", Some(Authorization::basic("user", ""))),
+            ("wss://example.com/rpc", None),
+            ("ws://localhost:8545", None),
+        ] {
+            let ws = WsConnect::new(url);
+            assert_eq!(ws.url(), url);
+            assert_eq!(ws.auth(), auth.as_ref(), "{url}");
+        }
     }
 
     #[test]
@@ -307,8 +337,12 @@ mod tests {
     }
 
     #[test]
-    fn no_auth_for_localhost_username() {
-        let ws = WsConnect::new("ws://localhost:8545");
-        assert!(ws.auth().is_none());
+    fn debug_redacts_url_credentials() {
+        let debug = format!("{:?}", WsConnect::new("wss://user:pass@example.com/rpc"));
+        assert!(debug.starts_with(
+            r#"WsConnect { url: "wss://redacted:redacted@example.com/rpc", auth: Some(Basic(<redacted>))"#
+        ), "{debug}");
+        let debug = format!("{:?}", WsConnect::new("wss://user:pass@[bad"));
+        assert!(debug.starts_with("WsConnect { url: <redacted>, auth: None"), "{debug}");
     }
 }

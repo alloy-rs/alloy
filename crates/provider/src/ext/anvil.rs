@@ -5,8 +5,7 @@ use alloy_consensus::Blob;
 use alloy_network::{Network, TransactionBuilder};
 use alloy_primitives::{Address, Bytes, TxHash, B256, U128, U256, U64};
 use alloy_rpc_types_anvil::{Forking, Metadata, MineOptions, NodeInfo, ReorgOptions};
-use alloy_rpc_types_eth::Block;
-use alloy_transport::{TransportError, TransportResult};
+use alloy_transport::TransportResult;
 use futures::try_join;
 
 /// Anvil namespace rpc interface that gives access to several non-standard RPC methods.
@@ -99,6 +98,15 @@ pub trait AnvilApi<N: Network>: Send + Sync {
     /// process by calling `anvil_loadState`
     async fn anvil_dump_state(&self) -> TransportResult<Bytes>;
 
+    /// Like [`anvil_dump_state`](Self::anvil_dump_state) but also includes historical states of
+    /// accounts and storage at particular block hashes, allowing a reloaded node to serve RPC
+    /// calls for blocks prior to the one at which state was dumped.
+    ///
+    /// Equivalent to running anvil with `--preserve-historical-states` at startup.
+    ///
+    /// The returned buffer can be passed to [`anvil_load_state`](Self::anvil_load_state).
+    async fn anvil_dump_state_with_history(&self) -> TransportResult<Bytes>;
+
     /// Append chain state buffer to current chain. Will overwrite any conflicting addresses or
     /// storage.
     async fn anvil_load_state(&self, buf: Bytes) -> TransportResult<bool>;
@@ -144,7 +152,10 @@ pub trait AnvilApi<N: Network>: Send + Sync {
 
     /// Mine blocks, instantly and return the mined blocks.
     /// This will mine the blocks regardless of the configured mining mode.
-    async fn anvil_mine_detailed(&self, opts: Option<MineOptions>) -> TransportResult<Vec<Block>>;
+    async fn anvil_mine_detailed(
+        &self,
+        opts: Option<MineOptions>,
+    ) -> TransportResult<Vec<N::BlockResponse>>;
 
     /// Sets the backend rpc url.
     async fn anvil_set_rpc_url(&self, url: String) -> TransportResult<()>;
@@ -307,6 +318,10 @@ where
         self.client().request_noparams("anvil_dumpState").await
     }
 
+    async fn anvil_dump_state_with_history(&self) -> TransportResult<Bytes> {
+        self.client().request("anvil_dumpState", (true,)).await
+    }
+
     async fn anvil_load_state(&self, buf: Bytes) -> TransportResult<bool> {
         self.client().request("anvil_loadState", (buf,)).await
     }
@@ -359,7 +374,10 @@ where
         self.client().request("evm_mine", (opts,)).await
     }
 
-    async fn anvil_mine_detailed(&self, opts: Option<MineOptions>) -> TransportResult<Vec<Block>> {
+    async fn anvil_mine_detailed(
+        &self,
+        opts: Option<MineOptions>,
+    ) -> TransportResult<Vec<N::BlockResponse>> {
         self.client().request("evm_mine_detailed", (opts,)).await
     }
 
@@ -436,9 +454,9 @@ where
         config: ImpersonateConfig,
     ) -> TransportResult<PendingTransactionBuilder<N>> {
         let from = request.from().ok_or_else(|| {
-            TransportError::from(alloy_transport::TransportErrorKind::Custom(
-                "TransactionRequest must have a `from` address set.".to_string().into(),
-            ))
+            alloy_transport::TransportErrorKind::custom_str(
+                "TransactionRequest must have a `from` address set.",
+            )
         })?;
 
         let impersonate_future = self.anvil_impersonate_account(from);
@@ -450,13 +468,16 @@ where
             impersonate_future.await?;
         }
 
-        let tx_hash = self.anvil_send_impersonated_transaction(request).await?;
-        let pending = PendingTransactionBuilder::new(self.root().clone(), tx_hash);
+        let tx_hash = self.anvil_send_impersonated_transaction(request).await;
 
         if config.stop_impersonate {
-            self.anvil_stop_impersonating_account(from).await?;
+            let stop_result = self.anvil_stop_impersonating_account(from).await;
+            if tx_hash.is_ok() {
+                stop_result?;
+            }
         }
 
+        let pending = PendingTransactionBuilder::new(self.root().clone(), tx_hash?);
         Ok(pending)
     }
 }
@@ -510,15 +531,17 @@ mod tests {
         fillers::{ChainIdFiller, GasFiller},
         ProviderBuilder,
     };
-    use alloy_consensus::{SidecarBuilder, SimpleCoder};
+    use alloy_consensus::{BlockHeader, SidecarBuilder, SimpleCoder};
     use alloy_eips::BlockNumberOrTag;
-    use alloy_network::{TransactionBuilder, TransactionBuilder4844};
+    use alloy_network::{AnyNetwork, TransactionBuilder, TransactionBuilder4844};
+    use alloy_network_primitives::BlockResponse as _;
     use alloy_primitives::{address, B256};
+    use alloy_rpc_types_anvil::TransactionData;
     use alloy_rpc_types_eth::TransactionRequest;
     use alloy_sol_types::{sol, SolCall};
+    use alloy_transport::mock::Asserter;
 
-    // use alloy_node_bindings::Anvil; (to be used in `test_anvil_reset`)
-    const FORK_URL: &str = "https://reth-ethereum.ithaca.xyz/rpc";
+    const FORK_URL: &str = "https://ethereum.reth.rs/rpc";
 
     #[tokio::test]
     async fn test_anvil_impersonate_account_stop_impersonating_account() {
@@ -588,6 +611,25 @@ mod tests {
 
         let recipient_balance = provider.get_balance(to).await.unwrap();
         assert_eq!(recipient_balance, val);
+    }
+
+    #[tokio::test]
+    async fn test_anvil_impersonated_send_stops_on_send_error() {
+        let asserter = Asserter::new();
+        let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
+
+        asserter.push_success(&());
+        asserter.push_failure_msg("send failed");
+        asserter.push_success(&());
+
+        let tx = TransactionRequest::default().with_from(Address::random());
+        let err = provider
+            .anvil_send_impersonated_transaction_with_config(tx, ImpersonateConfig::default())
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("send failed"));
+        assert!(asserter.read_q().is_empty(), "stop impersonation response should be consumed");
     }
 
     #[tokio::test]
@@ -733,29 +775,22 @@ mod tests {
         provider.anvil_drop_all_transactions().await.unwrap();
     }
 
-    // TODO: Fix this test, `chain_id` is not being set correctly.
-    // #[tokio::test]
-    // async fn test_anvil_reset() {
-    //     let fork1 = Anvil::default().chain_id(777).spawn();
-    //     let fork2 = Anvil::default().chain_id(888).spawn();
+    #[tokio::test]
+    async fn test_anvil_reset() {
+        let provider = ProviderBuilder::new().connect_anvil();
 
-    //     let provider = ProviderBuilder::new()
-    //         .connect_anvil_with_config(|config| config.fork(fork1.endpoint_url().to_string()));
+        let alice = Address::random();
+        let balance = U256::from(1e18 as u64);
+        provider.anvil_set_balance(alice, balance).await.unwrap();
 
-    //     let chain_id = provider.get_chain_id().await.unwrap();
-    //     assert_eq!(chain_id, 777);
+        let current_balance = provider.get_balance(alice).await.unwrap();
+        assert_eq!(current_balance, balance);
 
-    //     provider
-    //         .anvil_reset(Some(Forking {
-    //             json_rpc_url: Some(fork2.endpoint_url().to_string()),
-    //             block_number: Some(0),
-    //         }))
-    //         .await
-    //         .unwrap();
+        provider.anvil_reset(None).await.unwrap();
 
-    //     let chain_id = provider.get_chain_id().await.unwrap();
-    //     assert_eq!(chain_id, 888);
-    // }
+        let reset_balance = provider.get_balance(alice).await.unwrap();
+        assert_eq!(reset_balance, U256::ZERO);
+    }
 
     #[tokio::test]
     async fn test_anvil_set_chain_id() {
@@ -869,6 +904,19 @@ mod tests {
         let provider = ProviderBuilder::new().connect_anvil();
 
         let state = provider.anvil_dump_state().await.unwrap();
+
+        assert!(!state.is_empty());
+
+        let res = provider.anvil_load_state(state).await.unwrap();
+
+        assert!(res);
+    }
+
+    #[tokio::test]
+    async fn test_anvil_dump_state_with_history() {
+        let provider = ProviderBuilder::new().connect_anvil();
+
+        let state = provider.anvil_dump_state_with_history().await.unwrap();
 
         assert!(!state.is_empty());
 
@@ -1015,7 +1063,7 @@ mod tests {
 
         let seconds = provider.anvil_set_time(1001).await.unwrap();
 
-        assert_eq!(seconds, 1);
+        assert_eq!(seconds, 1001);
     }
 
     #[tokio::test]
@@ -1091,21 +1139,20 @@ mod tests {
         assert_eq!(num, start_num + 10);
     }
 
-    // TODO: Fix this test, only a single block is being mined regardless of the `blocks` parameter.
-    // #[tokio::test]
-    // async fn test_evm_mine_with_configuration() {
-    //     let provider = ProviderBuilder::new().connect_anvil();
+    #[tokio::test]
+    async fn test_evm_mine_with_configuration() {
+        let provider = ProviderBuilder::new().connect_anvil();
 
-    //     let start_num = provider.get_block_number().await.unwrap();
+        let start_num = provider.get_block_number().await.unwrap();
 
-    //     provider
-    //         .evm_mine(Some(MineOptions::Options { timestamp: Some(100), blocks: Some(10) }))
-    //         .await
-    //         .unwrap();
+        provider
+            .evm_mine(Some(MineOptions::Options { timestamp: None, blocks: Some(10) }))
+            .await
+            .unwrap();
 
-    //     let num = provider.get_block_number().await.unwrap();
-    //     assert_eq!(num, start_num + 10);
-    // }
+        let num = provider.get_block_number().await.unwrap();
+        assert_eq!(num, start_num + 10);
+    }
 
     #[tokio::test]
     async fn test_anvil_mine_detailed_single_block() {
@@ -1123,28 +1170,41 @@ mod tests {
         assert_eq!(num, start_num + 10);
     }
 
-    // TODO: Fix this test, only a single block is being mined regardless of the `blocks` parameter.
-    // #[tokio::test]
-    // async fn test_anvil_mine_detailed_with_configuration() {
-    //     let provider = ProviderBuilder::new().connect_anvil();
+    #[tokio::test]
+    async fn test_anvil_mine_detailed_with_configuration() {
+        let provider = ProviderBuilder::new().connect_anvil();
 
-    //     let start_num = provider.get_block_number().await.unwrap();
+        let start_num = provider.get_block_number().await.unwrap();
 
-    //     let blocks = provider
-    //         .anvil_mine_detailed(Some(MineOptions::Options {
-    //             timestamp: Some(100),
-    //             blocks: Some(10),
-    //         }))
-    //         .await
-    //         .unwrap();
+        let blocks = provider
+            .anvil_mine_detailed(Some(MineOptions::Options { timestamp: None, blocks: Some(10) }))
+            .await
+            .unwrap();
 
-    //     let num = provider.get_block_number().await.unwrap();
-    //     assert_eq!(num, start_num + 10);
+        let num = provider.get_block_number().await.unwrap();
+        assert_eq!(num, start_num + 10);
 
-    //     for (idx, block) in blocks.iter().enumerate() {
-    //         assert_eq!(block.header.number, Some(start_num + idx as u64 + 1));
-    //     }
-    // }
+        for (idx, block) in blocks.iter().enumerate() {
+            assert_eq!(block.header().number(), start_num + idx as u64 + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_anvil_mine_detailed_with_any_network() {
+        let provider = ProviderBuilder::new().network::<AnyNetwork>().connect_anvil();
+
+        let start_num = provider.get_block_number().await.unwrap();
+
+        let blocks = provider
+            .anvil_mine_detailed(Some(MineOptions::Options { timestamp: None, blocks: Some(2) }))
+            .await
+            .unwrap();
+
+        assert_eq!(blocks.len(), 2);
+        for (idx, block) in blocks.iter().enumerate() {
+            assert_eq!(block.header().number(), start_num + idx as u64 + 1);
+        }
+    }
 
     #[tokio::test]
     async fn test_anvil_set_rpc_url() {
@@ -1162,7 +1222,19 @@ mod tests {
         provider.anvil_mine(Some(2), None).await.unwrap();
 
         let reorged_block = provider.get_block_by_number(2.into()).await.unwrap().unwrap();
-        provider.anvil_reorg(ReorgOptions { depth: 1, tx_block_pairs: Vec::new() }).await.unwrap();
+
+        // An empty replacement block can be identical to the original, so mine a transaction.
+        let tx = TransactionRequest::default()
+            .with_from(provider.get_accounts().await.unwrap()[0])
+            .with_to(Address::ZERO)
+            .with_value(U256::from(1));
+        provider
+            .anvil_reorg(ReorgOptions {
+                depth: 1,
+                tx_block_pairs: vec![(TransactionData::JSON(tx), 0)],
+            })
+            .await
+            .unwrap();
 
         let new_block = provider.get_block_by_number(2.into()).await.unwrap().unwrap();
 
@@ -1170,8 +1242,51 @@ mod tests {
         assert_ne!(reorged_block.header.hash, new_block.header.hash);
     }
 
+    // A reorg while the heartbeat is paused must not let a later watch resolve from the
+    // reorged-out block.
     #[tokio::test]
-    #[ignore]
+    async fn test_watch_after_reorg_while_paused() {
+        let provider = ProviderBuilder::new().connect_anvil_with_wallet();
+        let accounts = provider.get_accounts().await.unwrap();
+
+        let tx = TransactionRequest::default().with_to(Address::ZERO).with_value(U256::from(1));
+        // Mine manually so the heartbeat, not the receipt check, sees the transaction's block.
+        provider.anvil_set_auto_mine(false).await.unwrap();
+        let pending = provider.send_transaction(tx).await.unwrap().register().await.unwrap();
+        provider.evm_mine(None).await.unwrap();
+        let tx_hash = pending.await.unwrap();
+
+        let replacement = TransactionRequest::default()
+            .with_from(accounts[1])
+            .with_to(Address::ZERO)
+            .with_value(U256::from(2));
+        provider
+            .anvil_reorg(ReorgOptions {
+                depth: 1,
+                tx_block_pairs: vec![(TransactionData::JSON(replacement), 0)],
+            })
+            .await
+            .unwrap();
+        assert!(provider.get_transaction_receipt(tx_hash).await.unwrap().is_none());
+
+        let res = provider
+            .watch_pending_transaction(
+                crate::PendingTransactionConfig::new(tx_hash)
+                    .with_timeout(Some(std::time::Duration::from_secs(1))),
+            )
+            .await
+            .unwrap()
+            .await;
+        assert!(
+            matches!(
+                res,
+                Err(crate::PendingTransactionError::TxWatcher(crate::WatchTxError::Timeout))
+            ),
+            "{res:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_anvil_rollback() {
         let provider = ProviderBuilder::new().connect_anvil();
 
@@ -1226,7 +1341,7 @@ mod tests {
                 rt.block_on(async {
                     let provider = ProviderBuilder::new()
                         .connect_anvil_with_wallet_and_config(|anvil| {
-                            anvil.fork(FORK_URL).args(["--hardfork", "cancun"])
+                            anvil.args(["--hardfork", "cancun"])
                         })
                         .unwrap();
 
@@ -1266,7 +1381,7 @@ mod tests {
                 rt.block_on(async {
                     let provider = ProviderBuilder::new()
                         .connect_anvil_with_wallet_and_config(|anvil| {
-                            anvil.fork(FORK_URL).args(["--hardfork", "cancun"])
+                            anvil.args(["--hardfork", "cancun"])
                         })
                         .unwrap();
 

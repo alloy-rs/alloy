@@ -2,22 +2,58 @@ use alloy_json_rpc::RpcError;
 use alloy_transport::{BoxTransport, TransportConnect, TransportError, TransportErrorKind};
 use std::{str::FromStr, time::Duration};
 
-#[cfg(any(feature = "ws", feature = "ipc"))]
+#[cfg(any(feature = "ws-base", feature = "ipc"))]
 use alloy_pubsub::PubSubConnect;
 
+// Both re-export `http::header`.
+#[cfg(feature = "hyper")]
+use alloy_transport_http::hyper::header;
+#[cfg(all(
+    not(feature = "hyper"),
+    feature = "reqwest",
+    not(all(target_os = "wasi", target_env = "p1"))
+))]
+use reqwest::header;
+
 /// Connection string for built-in transports.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BuiltInConnectionString {
     /// HTTP transport.
     #[cfg(any(feature = "reqwest", feature = "hyper"))]
     Http(url::Url),
     /// WebSocket transport.
-    #[cfg(feature = "ws")]
+    #[cfg(feature = "ws-base")]
     Ws(url::Url, Option<alloy_transport::Authorization>),
     /// IPC transport.
     #[cfg(feature = "ipc")]
     Ipc(std::path::PathBuf),
+}
+
+impl std::fmt::Debug for BuiltInConnectionString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            #[cfg(any(feature = "reqwest", feature = "hyper"))]
+            Self::Http(url) => {
+                f.debug_tuple("Http").field(&alloy_transport::utils::redact_url(url)).finish()
+            }
+            #[cfg(feature = "ws-base")]
+            Self::Ws(url, auth) => f
+                .debug_tuple("Ws")
+                .field(&alloy_transport::utils::redact_url(url))
+                .field(auth)
+                .finish(),
+            #[cfg(feature = "ipc")]
+            Self::Ipc(path) => f.debug_tuple("Ipc").field(path).finish(),
+            #[cfg(not(any(
+                feature = "reqwest",
+                feature = "hyper",
+                feature = "ws-base",
+                feature = "ipc"
+            )))]
+            _ => unreachable!(),
+        }
+    }
 }
 
 impl TransportConnect for BuiltInConnectionString {
@@ -25,14 +61,14 @@ impl TransportConnect for BuiltInConnectionString {
         match self {
             #[cfg(any(feature = "reqwest", feature = "hyper"))]
             Self::Http(url) => alloy_transport::utils::guess_local_url(url),
-            #[cfg(feature = "ws")]
+            #[cfg(feature = "ws-base")]
             Self::Ws(url, _) => alloy_transport::utils::guess_local_url(url),
             #[cfg(feature = "ipc")]
             Self::Ipc(_) => true,
             #[cfg(not(any(
                 feature = "reqwest",
                 feature = "hyper",
-                feature = "ws",
+                feature = "ws-base",
                 feature = "ipc"
             )))]
             _ => false,
@@ -101,7 +137,7 @@ impl BuiltInConnectionString {
     ///
     /// # Notes
     ///
-    /// - If `hyper` feature is enabled
+    /// - If the `hyper` feature is enabled, HTTP connections use hyper instead of reqwest.
     /// - WS will extract auth, however, auth is disabled for wasm.
     pub async fn connect_boxed(&self) -> Result<BoxTransport, TransportError> {
         self.connect_boxed_with(ConnectionConfig::default()).await
@@ -114,32 +150,78 @@ impl BuiltInConnectionString {
     ///
     /// # Notes
     ///
-    /// - If `hyper` feature is enabled
-    /// - WS will extract auth, however, auth is disabled for wasm.
-    /// - Some configuration options may not apply to all transport types.
+    /// - If the `hyper` feature is enabled, HTTP connections use hyper instead of reqwest.
+    /// - [`ConnectionConfig::auth`] is sent as the `Authorization` header of every HTTP request and
+    ///   of the WS handshake. It takes precedence over credentials in the URL, which are then not
+    ///   sent. A header set on an individual request takes precedence over it for HTTP. WS auth is
+    ///   disabled for wasm.
+    /// - [`ConnectionConfig::max_retries`] and [`ConnectionConfig::retry_interval`] control WS
+    ///   reconnects only. HTTP has no persistent connection to retry; use `RetryBackoffLayer` to
+    ///   retry HTTP requests.
+    /// - IPC ignores the configuration.
     pub async fn connect_boxed_with(
         &self,
         config: ConnectionConfig,
     ) -> Result<BoxTransport, TransportError> {
-        // Note: Configuration is currently only applied to WebSocket transports.
-        // HTTP and IPC transports will use their default settings.
-        let _ = &config; // Suppress unused warning for non-WS transports
+        let _ = &config; // Suppress unused warning when no transport reads it
         match self {
             // reqwest is enabled, hyper is not
-            #[cfg(all(not(feature = "hyper"), feature = "reqwest"))]
+            #[cfg(all(
+                not(feature = "hyper"),
+                feature = "reqwest",
+                not(all(target_os = "wasi", target_env = "p1"))
+            ))]
             Self::Http(url) => {
-                Ok(alloy_transport::Transport::boxed(
-                    alloy_transport_http::Http::<reqwest::Client>::new(url.clone()),
-                ))
+                let (url, auth) = http_auth(url, &config)?;
+                let mut builder = reqwest::Client::builder();
+                if let Some(auth) = auth {
+                    // Default headers are only added when the request does not set them.
+                    builder = builder.default_headers(header::HeaderMap::from_iter([(
+                        header::AUTHORIZATION,
+                        auth,
+                    )]));
+                }
+                let client = builder.build().map_err(TransportErrorKind::custom)?;
+                Ok(alloy_transport::Transport::boxed(alloy_transport_http::Http::with_client(
+                    client, url,
+                )))
             }
 
-            // hyper is enabled, reqwest is not
-            #[cfg(feature = "hyper")]
-            Self::Http(url) => Ok(alloy_transport::Transport::boxed(
-                alloy_transport_http::HyperTransport::new_hyper(url.clone()),
+            #[cfg(all(
+                not(feature = "hyper"),
+                feature = "reqwest",
+                all(target_os = "wasi", target_env = "p1")
+            ))]
+            Self::Http(_) => Err(TransportErrorKind::custom_str(
+                "reqwest HTTP transport is not supported on wasm32-wasip1",
             )),
 
-            #[cfg(feature = "ws")]
+            // hyper takes precedence over reqwest when enabled
+            #[cfg(feature = "hyper")]
+            Self::Http(url) => {
+                let (url, auth) = http_auth(url, &config)?;
+                let Some(auth) = auth else {
+                    return Ok(alloy_transport::Transport::boxed(
+                        alloy_transport_http::HyperTransport::new_hyper(url),
+                    ));
+                };
+                // Only add the header when the request does not set it.
+                let client = alloy_transport_http::HyperClient::new().layer(
+                    tower::util::MapRequestLayer::new(
+                        move |mut req: alloy_transport_http::hyper::Request<_>| {
+                            req.headers_mut()
+                                .entry(header::AUTHORIZATION)
+                                .or_insert_with(|| auth.clone());
+                            req
+                        },
+                    ),
+                );
+                Ok(alloy_transport::Transport::boxed(alloy_transport_http::Http::with_client(
+                    client, url,
+                )))
+            }
+
+            #[cfg(feature = "ws-base")]
             Self::Ws(url, existing_auth) => {
                 let mut ws_connect = alloy_transport_ws::WsConnect::new(url.clone());
 
@@ -178,7 +260,7 @@ impl BuiltInConnectionString {
             #[cfg(not(any(
                 feature = "reqwest",
                 feature = "hyper",
-                feature = "ws",
+                feature = "ws-base",
                 feature = "ipc"
             )))]
             _ => Err(TransportErrorKind::custom_str(
@@ -208,7 +290,7 @@ impl BuiltInConnectionString {
     }
 
     /// Tries to parse the given string as a WebSocket URL.
-    #[cfg(feature = "ws")]
+    #[cfg(feature = "ws-base")]
     pub fn try_as_ws(s: &str) -> Result<Self, TransportError> {
         let url = if s.starts_with("localhost:") || s.parse::<std::net::SocketAddr>().is_ok() {
             let s = format!("ws://{s}");
@@ -233,17 +315,48 @@ impl BuiltInConnectionString {
     /// the path does not exist.
     #[cfg(feature = "ipc")]
     pub fn try_as_ipc(s: &str) -> Result<Self, TransportError> {
+        let original = s;
         let s = s.strip_prefix("file://").or_else(|| s.strip_prefix("ipc://")).unwrap_or(s);
 
         // Check if it exists.
         let path = std::path::Path::new(s);
         let _meta = path.metadata().map_err(|e| {
-            let msg = format!("failed to read IPC path {}: {e}", path.display());
+            let msg = if original == s {
+                format!("failed to read IPC path '{}': {e}", path.display())
+            } else {
+                format!("failed to read IPC path '{}' from '{original}': {e}", path.display())
+            };
             TransportErrorKind::custom_str(&msg)
         })?;
 
         Ok(Self::Ipc(path.to_path_buf()))
     }
+}
+
+/// Returns the URL and `Authorization` header value to use for an HTTP connection.
+///
+/// [`ConnectionConfig::auth`] takes precedence over credentials in the URL, as it does for WS. When
+/// it is set, the userinfo is removed from the URL, because reqwest would otherwise send it as a
+/// request header that wins over the configured one.
+#[cfg(any(
+    feature = "hyper",
+    all(feature = "reqwest", not(all(target_os = "wasi", target_env = "p1")))
+))]
+fn http_auth(
+    url: &url::Url,
+    config: &ConnectionConfig,
+) -> Result<(url::Url, Option<header::HeaderValue>), TransportError> {
+    let mut url = url.clone();
+    let Some(auth) = &config.auth else { return Ok((url, None)) };
+
+    // These only fail for URLs that cannot carry credentials, which have none to remove.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+
+    let mut value =
+        header::HeaderValue::from_str(&auth.to_string()).map_err(TransportErrorKind::custom)?;
+    value.set_sensitive(true);
+    Ok((url, Some(value)))
 }
 
 impl FromStr for BuiltInConnectionString {
@@ -256,7 +369,7 @@ impl FromStr for BuiltInConnectionString {
         )));
         #[cfg(any(feature = "reqwest", feature = "hyper"))]
         let res = res.or_else(|_| Self::try_as_http(s));
-        #[cfg(feature = "ws")]
+        #[cfg(feature = "ws-base")]
         let res = res.or_else(|_| Self::try_as_ws(s));
         #[cfg(feature = "ipc")]
         let res = res.or_else(|_| Self::try_as_ipc(s));
@@ -272,13 +385,21 @@ impl FromStr for BuiltInConnectionString {
 #[non_exhaustive]
 pub struct ConnectionConfig {
     /// Authorization header for authenticated connections.
+    ///
+    /// Applied to HTTP requests and to the WebSocket handshake, in place of any credentials in the
+    /// URL. Ignored for IPC.
     pub auth: Option<alloy_transport::Authorization>,
     /// Maximum number of connection retries.
+    ///
+    /// Only used for WebSocket reconnects. Ignored for HTTP and IPC.
     pub max_retries: Option<u32>,
-    /// Interval between connection retries.
+    /// Base interval between connection retries.
+    ///
+    /// WebSocket reconnect retries use capped exponential backoff from this base interval.
+    /// Ignored for HTTP and IPC.
     pub retry_interval: Option<Duration>,
     /// WebSocket-specific configuration.
-    #[cfg(all(feature = "ws", not(target_family = "wasm")))]
+    #[cfg(all(feature = "ws-base", not(target_family = "wasm")))]
     pub ws_config: Option<alloy_transport_ws::WebSocketConfig>,
 }
 
@@ -289,7 +410,7 @@ impl ConnectionConfig {
             auth: None,
             max_retries: None,
             retry_interval: None,
-            #[cfg(all(feature = "ws", not(target_family = "wasm")))]
+            #[cfg(all(feature = "ws-base", not(target_family = "wasm")))]
             ws_config: None,
         }
     }
@@ -301,19 +422,24 @@ impl ConnectionConfig {
     }
 
     /// Set the maximum number of retries.
+    ///
+    /// Only used for WebSocket reconnects. Ignored for HTTP and IPC.
     pub const fn with_max_retries(mut self, max_retries: u32) -> Self {
         self.max_retries = Some(max_retries);
         self
     }
 
-    /// Set the retry interval.
+    /// Set the base retry interval.
+    ///
+    /// WebSocket reconnect retries use capped exponential backoff from this base interval.
+    /// Ignored for HTTP and IPC.
     pub const fn with_retry_interval(mut self, retry_interval: Duration) -> Self {
         self.retry_interval = Some(retry_interval);
         self
     }
 
     /// Set the WebSocket configuration.
-    #[cfg(all(feature = "ws", not(target_family = "wasm")))]
+    #[cfg(all(feature = "ws-base", not(target_family = "wasm")))]
     pub const fn with_ws_config(mut self, config: alloy_transport_ws::WebSocketConfig) -> Self {
         self.ws_config = Some(config);
         self
@@ -360,7 +486,7 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "ws")]
+    #[cfg(feature = "ws-base")]
     fn test_parsing_ws() {
         use alloy_transport::Authorization;
 
@@ -383,6 +509,18 @@ mod test {
                 "ws://alice:pass@127.0.0.1:8545".parse::<Url>().unwrap(),
                 Some(Authorization::basic("alice", "pass"))
             )
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "ipc")]
+    #[cfg_attr(windows, ignore = "TODO: windows IPC")]
+    fn empty_ipc_path_error_includes_path() {
+        let err = BuiltInConnectionString::try_as_ipc("ipc://").unwrap_err().to_string();
+
+        assert!(
+            err.contains("failed to read IPC path '' from 'ipc://'"),
+            "unexpected IPC path error: {err}"
         );
     }
 
@@ -415,33 +553,127 @@ mod test {
         );
     }
 
-    #[test]
-    #[cfg(feature = "ws")]
-    fn test_ws_config_auth_priority() {
-        use alloy_transport::Authorization;
+    /// Serves one JSON-RPC response on a local socket and returns the raw request it received.
+    #[cfg(any(feature = "reqwest", feature = "hyper"))]
+    async fn serve_once() -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        // Test that config auth takes precedence over URL auth
-        let config_auth = Authorization::bearer("config-token");
-        let url_auth = Some(Authorization::basic("user", "pass"));
-
-        let _ws_connection =
-            BuiltInConnectionString::Ws("ws://user:pass@localhost:8545".parse().unwrap(), url_auth);
-
-        let config = ConnectionConfig::new().with_auth(config_auth.clone());
-
-        // In the actual connect_boxed_with implementation:
-        // config.auth.as_ref().or(existing_auth.as_ref())
-        // This means config auth takes priority
-        assert_eq!(config.auth.as_ref().unwrap().to_string(), config_auth.to_string());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            // Read the whole request before responding: closing the socket with unread bytes
+            // makes the client see a connection reset instead of the response.
+            let mut buf = Vec::new();
+            let mut chunk = [0; 4096];
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(n, 0, "connection closed before the request was complete");
+                buf.extend_from_slice(&chunk[..n]);
+                let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                let len = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .map_or(0, |len| len.trim().parse::<usize>().unwrap());
+                if buf.len() >= end + 4 + len {
+                    break;
+                }
+            }
+            let body = r#"{"jsonrpc":"2.0","id":0,"result":"0x1"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&buf).to_lowercase()
+        });
+        (url, handle)
     }
 
-    #[test]
-    fn test_backward_compatibility() {
-        // Verify connect() uses default config (maintaining backward compatibility)
-        let default_config = ConnectionConfig::default();
-        assert!(default_config.auth.is_none());
-        assert!(default_config.max_retries.is_none());
+    #[cfg(any(feature = "reqwest", feature = "hyper"))]
+    async fn send(url: &str, config: ConnectionConfig, header: Option<&'static str>) {
+        use alloy_json_rpc::{Id, Request, RequestPacket};
+        use tower::Service;
 
-        // connect() -> connect_boxed() -> connect_boxed_with(default) ensures compatibility
+        let mut transport = BuiltInConnectionString::connect_with(url, config).await.unwrap();
+        let mut req = Request::new("eth_blockNumber", Id::Number(0), ());
+        if let Some(header) = header {
+            req.meta
+                .headers_mut()
+                .insert(http::header::AUTHORIZATION, http::HeaderValue::from_static(header));
+        }
+        transport.call(RequestPacket::Single(req.serialize().unwrap())).await.unwrap();
+    }
+
+    #[cfg(any(feature = "reqwest", feature = "hyper"))]
+    #[tokio::test]
+    async fn http_applies_config_auth() {
+        let (url, server) = serve_once().await;
+        let config =
+            ConnectionConfig::new().with_auth(alloy_transport::Authorization::bearer("t0k"));
+        send(&url, config, None).await;
+        let request = server.await.unwrap();
+        assert!(request.contains("\r\nauthorization: bearer t0k\r\n"), "{request}");
+    }
+
+    #[cfg(any(feature = "reqwest", feature = "hyper"))]
+    #[tokio::test]
+    async fn http_request_header_overrides_config_auth() {
+        let (url, server) = serve_once().await;
+        let config =
+            ConnectionConfig::new().with_auth(alloy_transport::Authorization::bearer("t0k"));
+        send(&url, config, Some("Bearer other")).await;
+        let request = server.await.unwrap();
+        assert!(request.contains("\r\nauthorization: bearer other\r\n"), "{request}");
+        assert_eq!(request.matches("authorization:").count(), 1, "{request}");
+    }
+
+    #[cfg(any(feature = "reqwest", feature = "hyper"))]
+    #[tokio::test]
+    async fn http_without_auth_sends_no_authorization() {
+        let (url, server) = serve_once().await;
+        send(&url, ConnectionConfig::new(), None).await;
+        let request = server.await.unwrap();
+        assert!(!request.contains("authorization:"), "{request}");
+    }
+
+    #[cfg(any(feature = "reqwest", feature = "hyper"))]
+    #[tokio::test]
+    async fn http_config_auth_overrides_url_credentials() {
+        let (url, server) = serve_once().await;
+        let url = url.replacen("http://", "http://user:pass@", 1);
+        let config =
+            ConnectionConfig::new().with_auth(alloy_transport::Authorization::bearer("t0k"));
+        send(&url, config, None).await;
+        let request = server.await.unwrap();
+        assert!(request.contains("\r\nauthorization: bearer t0k\r\n"), "{request}");
+        assert_eq!(request.matches("authorization:").count(), 1, "{request}");
+    }
+
+    #[cfg(any(feature = "reqwest", feature = "hyper"))]
+    #[tokio::test]
+    async fn http_rejects_invalid_config_auth() {
+        let config =
+            ConnectionConfig::new().with_auth(alloy_transport::Authorization::raw("t0k\nen"));
+        let res = BuiltInConnectionString::connect_with("http://127.0.0.1:8545", config).await;
+        assert!(res.is_err());
+    }
+
+    #[cfg(any(feature = "reqwest", feature = "hyper"))]
+    #[tokio::test]
+    async fn http_sends_url_credentials_unless_the_request_sets_them() {
+        for (header, expected) in
+            [(None, "Basic dXM6ZXI6cEBzcw=="), (Some("Bearer other"), "Bearer other")]
+        {
+            let (url, server) = serve_once().await;
+            let url = url.replacen("http://", "http://us%3Aer:p%40ss@", 1);
+            send(&url, ConnectionConfig::new(), header).await;
+            let request = server.await.unwrap();
+            let expected = format!("\r\nauthorization: {}\r\n", expected.to_lowercase());
+            assert!(request.contains(&expected), "{request}");
+            assert_eq!(request.matches("authorization:").count(), 1, "{request}");
+        }
     }
 }
