@@ -117,6 +117,11 @@ impl<T> EthereumTxEnvelope<T> {
     }
 
     /// Returns a mutable reference to the transaction's input.
+    ///
+    /// # Warning
+    ///
+    /// Modifying the input invalidates the signature and any cached hash. The cache is not
+    /// automatically cleared.
     #[doc(hidden)]
     pub fn input_mut(&mut self) -> &mut Bytes
     where
