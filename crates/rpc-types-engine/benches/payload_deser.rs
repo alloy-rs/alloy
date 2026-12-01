@@ -1,10 +1,11 @@
-//! Deserialization of engine API execution payloads from JSON.
+//! Deserialization of engine API execution payloads from JSON, and decoding of their transactions.
 
+use alloy_consensus::TxEnvelope;
 use alloy_rpc_types_engine::{
     ExecutionPayload, ExecutionPayloadFieldV2, ExecutionPayloadInputV2, ExecutionPayloadV2,
     ExecutionPayloadV3, ExecutionPayloadV4,
 };
-use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::hint::black_box;
@@ -85,5 +86,36 @@ fn payload_deser(c: &mut Criterion) {
     bench_payload::<ExecutionPayload>(c, "ExecutionPayload", "v4", &v4);
 }
 
-criterion_group!(benches, payload_deser);
+/// Converts the mainnet fixtures into blocks and reads every transaction hash, as a node does for
+/// `engine_newPayload`.
+fn payload_decode(c: &mut Criterion) {
+    let payloads = v3_payloads()
+        .into_iter()
+        .map(|payload| serde_json::from_value::<ExecutionPayloadV3>(payload).unwrap())
+        .collect::<Vec<_>>();
+    let transactions = payloads
+        .iter()
+        .map(|payload| payload.payload_inner.payload_inner.transactions.len())
+        .sum::<usize>();
+
+    let mut group = c.benchmark_group("engine_payload_decode");
+    group.throughput(Throughput::Elements(transactions as u64));
+    group.bench_function("try_into_block_tx_hashes", |b| {
+        b.iter_batched(
+            || payloads.clone(),
+            |payloads| {
+                for payload in payloads {
+                    let block = payload.try_into_block::<TxEnvelope>().unwrap();
+                    for tx in &block.body.transactions {
+                        black_box(tx.tx_hash());
+                    }
+                }
+            },
+            BatchSize::SmallInput,
+        )
+    });
+    group.finish();
+}
+
+criterion_group!(benches, payload_deser, payload_decode);
 criterion_main!(benches);

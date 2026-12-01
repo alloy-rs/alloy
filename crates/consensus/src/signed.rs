@@ -9,7 +9,7 @@ use alloy_eips::{
     eip2718::{Eip2718Error, Eip2718Result},
     Decodable2718, Encodable2718, Typed2718,
 };
-use alloy_primitives::{Sealed, Signature, B256};
+use alloy_primitives::{keccak256, Keccak256, Sealed, Signature, B256};
 use alloy_rlp::BufMut;
 use core::{
     fmt::Debug,
@@ -385,23 +385,39 @@ where
             return Err(Eip2718Error::UnexpectedType(ty));
         }
 
-        let decoded = T::rlp_decode_signed(buf)?;
+        let original = *buf;
+        let (tx, signature) = T::rlp_decode_with_signature(buf)?;
 
-        if decoded.ty() != ty {
+        if tx.ty() != ty {
             return Err(Eip2718Error::UnexpectedType(ty));
         }
 
-        Ok(decoded)
+        if !tx.encoding_is_hash_preimage() {
+            return Ok(Self::new_unhashed(tx, signature));
+        }
+
+        // The decoder only accepts the canonical encoding, so the type byte and the consumed
+        // bytes are the hash preimage, and the transaction is not encoded again to hash it.
+        let mut hasher = Keccak256::new();
+        hasher.update([ty]);
+        hasher.update(&original[..original.len() - buf.len()]);
+        Ok(Self::new_unchecked(tx, signature, hasher.finalize()))
     }
 
     fn fallback_decode(buf: &mut &[u8]) -> Eip2718Result<Self> {
-        let decoded = T::rlp_decode_signed(buf)?;
+        let original = *buf;
+        let (tx, signature) = T::rlp_decode_with_signature(buf)?;
 
-        if decoded.ty() != 0 {
+        if tx.ty() != 0 {
             return Err(Eip2718Error::UnexpectedType(0));
         }
 
-        Ok(decoded)
+        if !tx.encoding_is_hash_preimage() {
+            return Ok(Self::new_unhashed(tx, signature));
+        }
+
+        // An untagged transaction has no type byte in its hash preimage, see `typed_decode`.
+        Ok(Self::new_unchecked(tx, signature, keccak256(&original[..original.len() - buf.len()])))
     }
 }
 
