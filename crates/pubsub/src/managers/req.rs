@@ -1,7 +1,7 @@
 use crate::managers::InFlight;
 use alloy_json_rpc::{Id, Response, SubId};
 use alloy_primitives::map::HashMap;
-use alloy_transport::TransportErrorKind;
+use alloy_transport::{TransportErrorKind, TransportResult};
 use serde_json::value::RawValue;
 
 /// Maximum number of times a single in-flight request may be re-issued across
@@ -32,13 +32,19 @@ impl RequestManager {
         None
     }
 
-    /// Bump each request's reconnect count. Requests that have been re-issued
-    /// [`MAX_REQUEST_REISSUES`] times are drained with a `backend_gone` error.
-    /// Returns the serialized messages for the surviving requests so the caller
-    /// can dispatch them to the new backend.
-    pub(crate) fn reissue_or_drain(&mut self) -> Vec<Box<RawValue>> {
+    /// Re-issue each in-flight request through `dispatch`, bumping its reconnect
+    /// count only once the dispatch succeeds. Requests that have already been
+    /// re-issued [`MAX_REQUEST_REISSUES`] times are drained with a `backend_gone`
+    /// error instead.
+    ///
+    /// Stops dispatching at the first error and returns it. Requests that were not
+    /// dispatched stay in flight with their count unchanged.
+    pub(crate) fn reissue_or_drain(
+        &mut self,
+        mut dispatch: impl FnMut(Box<RawValue>) -> TransportResult<()>,
+    ) -> TransportResult<()> {
         let reqs = std::mem::take(&mut self.reqs);
-        let mut to_reissue = Vec::new();
+        let mut result = Ok(());
 
         for (id, mut in_flight) in reqs {
             if in_flight.reconnect_count >= MAX_REQUEST_REISSUES {
@@ -48,13 +54,45 @@ impl RequestManager {
                     "Dropping in-flight request after too many reconnects"
                 );
                 let _ = in_flight.tx.send(Err(TransportErrorKind::backend_gone()));
-            } else {
-                in_flight.reconnect_count += 1;
-                to_reissue.push(in_flight.request.serialized().to_owned());
-                self.reqs.insert(id, in_flight);
+                continue;
             }
+
+            if result.is_ok() {
+                result = dispatch(in_flight.request.serialized().to_owned());
+                if result.is_ok() {
+                    in_flight.reconnect_count += 1;
+                }
+            }
+            self.reqs.insert(id, in_flight);
         }
 
-        to_reissue
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_json_rpc::Request;
+
+    #[test]
+    fn failed_dispatch_does_not_use_reissue_budget() {
+        let req = Request::new("eth_getLogs", Id::Number(1), ()).serialize().unwrap();
+        let (in_flight, mut rx) = InFlight::new(req, 16);
+        let mut reqs = RequestManager::default();
+        reqs.insert(in_flight);
+
+        // Failed dispatches never reached a backend, so the request stays in flight.
+        for _ in 0..=MAX_REQUEST_REISSUES {
+            reqs.reissue_or_drain(|_| Err(TransportErrorKind::backend_gone())).unwrap_err();
+        }
+        for _ in 0..MAX_REQUEST_REISSUES {
+            reqs.reissue_or_drain(|_| Ok(())).unwrap();
+        }
+        assert!(rx.try_recv().is_err(), "request should still be in flight");
+
+        // The budget is now used up by successful dispatches.
+        reqs.reissue_or_drain(|_| panic!("drained request should not be dispatched")).unwrap();
+        assert!(rx.try_recv().unwrap().is_err(), "request should be drained with an error");
     }
 }
