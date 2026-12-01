@@ -35,8 +35,8 @@ pub struct CallFrame {
     /// `None` means not reported (for example, a nested frame, older fork, or unsupported node).
     #[serde(
         default,
-        rename = "executionGasUsed",
-        alias = "regularGasUsed",
+        rename = "regularGasUsed",
+        alias = "executionGasUsed",
         skip_serializing_if = "Option::is_none"
     )]
     pub execution_gas_used: Option<U256>,
@@ -63,6 +63,14 @@ pub struct CallFrame {
     /// means not reported. See [EIP-8037](https://eips.ethereum.org/EIPS/eip-8037).
     #[serde(default, rename = "stateGasRefund", skip_serializing_if = "Option::is_none")]
     pub state_gas_refund: Option<U256>,
+    /// EIP-8037 state gas available when this frame is entered.
+    ///
+    /// On the root this is the reservoir after pre-execution. A child receives the caller's
+    /// reservoir after the calling instruction's state charge, outside the regular-gas 63/64 rule.
+    /// Reported on every Amsterdam frame, including zero; omitted before activation. Synthetic
+    /// SELFDESTRUCT frames report zero. `None` means not reported.
+    #[serde(default, rename = "stateGasReservoir", skip_serializing_if = "Option::is_none")]
+    pub state_gas_reservoir: Option<U256>,
     /// The address of the contract that was called.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<Address>,
