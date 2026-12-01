@@ -9,7 +9,7 @@ use alloy_eips::{
     eip2718::{Eip2718Error, Eip2718Result},
     Decodable2718, Encodable2718, Typed2718,
 };
-use alloy_primitives::{keccak256, Keccak256, Sealed, Signature, B256};
+use alloy_primitives::{keccak256_uncached, Sealed, Signature, B256};
 use alloy_rlp::BufMut;
 use core::{
     fmt::Debug,
@@ -394,13 +394,18 @@ where
 
         // The decoder only accepts the canonical encoding, so the type byte and the consumed
         // bytes are the hash preimage, and the transaction is not encoded again to hash it. A
-        // hash that an override of `rlp_decode_signed` cached is kept.
+        // hash that an override of `rlp_decode_signed` cached is kept. The preimage is copied
+        // into one buffer because the `native-keccak` host hook hashes a single slice, which the
+        // streaming `Keccak256` hasher does not call.
         if decoded.tx.encoding_is_hash_preimage() {
-            let mut hasher = Keccak256::new();
-            hasher.update([ty]);
-            hasher.update(&original[..original.len() - buf.len()]);
+            let payload = &original[..original.len() - buf.len()];
             #[allow(clippy::useless_conversion)]
-            decoded.hash.get_or_init(|| hasher.finalize().into());
+            decoded.hash.get_or_init(|| {
+                let mut preimage = alloc::vec::Vec::with_capacity(1 + payload.len());
+                preimage.push(ty);
+                preimage.extend_from_slice(payload);
+                keccak256_uncached(&preimage).into()
+            });
         }
 
         Ok(decoded)
@@ -416,8 +421,9 @@ where
 
         // An untagged transaction has no type byte in its hash preimage, see `typed_decode`.
         if decoded.tx.encoding_is_hash_preimage() {
+            let preimage = &original[..original.len() - buf.len()];
             #[allow(clippy::useless_conversion)]
-            decoded.hash.get_or_init(|| keccak256(&original[..original.len() - buf.len()]).into());
+            decoded.hash.get_or_init(|| keccak256_uncached(preimage).into());
         }
 
         Ok(decoded)
