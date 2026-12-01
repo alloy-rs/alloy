@@ -1,6 +1,9 @@
 use super::{WsBackend, DEFAULT_KEEPALIVE};
 use alloy_pubsub::PubSubConnect;
-use alloy_transport::{utils::Spawnable, TransportErrorKind, TransportResult};
+use alloy_transport::{
+    utils::{redact_url, Spawnable},
+    TransportErrorKind, TransportResult,
+};
 use futures::{
     sink::SinkExt,
     stream::{Fuse, StreamExt},
@@ -10,7 +13,7 @@ use std::time::Duration;
 use ws_stream_wasm::{WsErr, WsMessage, WsMeta, WsStream};
 
 /// Simple connection info for the websocket.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct WsConnect {
     /// The URL to connect to.
     url: String,
@@ -25,6 +28,20 @@ pub struct WsConnect {
     /// The interval between keepalive pings.
     /// Default is 10 seconds.
     keepalive_interval: Duration,
+}
+
+impl std::fmt::Debug for WsConnect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("WsConnect");
+        match url::Url::parse(&self.url) {
+            Ok(url) => d.field("url", &redact_url(&url).as_str()),
+            Err(_) => d.field("url", &format_args!("<redacted>")),
+        };
+        d.field("max_retries", &self.max_retries)
+            .field("retry_interval", &self.retry_interval)
+            .field("keepalive_interval", &self.keepalive_interval)
+            .finish()
+    }
 }
 
 impl WsConnect {
@@ -56,11 +73,7 @@ impl WsConnect {
 
     /// Sets the keepalive ping interval.
     ///
-    /// A ping is sent if no other messages have been sent within this interval.
-    /// If the server does not respond with a pong before the next ping is due,
-    /// the connection is considered dead and will be closed.
-    ///
-    /// Default is 10 seconds.
+    /// The wasm backend does not send keepalive pings, so this setting currently has no effect.
     pub const fn with_keepalive_interval(mut self, keepalive_interval: Duration) -> Self {
         self.keepalive_interval = keepalive_interval;
         self
@@ -116,11 +129,9 @@ impl WsBackend<Fuse<WsStream>> {
                 // We bias the loop as follows
                 // 1. New dispatch to server.
                 // 2. Response or notification from server.
-                // This ensures that keepalive is sent only if no other messages
-                // have been sent in the last 10 seconds. And prioritizes new
-                // dispatches over responses from the server. This will fail if
-                // the client saturates the task with dispatches, but that's
-                // probably not a big deal.
+                // This prioritizes new dispatches over responses from the server.
+                // This will fail if the client saturates the task with
+                // dispatches, but that's probably not a big deal.
                 tokio::select! {
                     biased;
                     // we've received a new dispatch, so we send it via

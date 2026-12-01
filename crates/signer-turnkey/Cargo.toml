@@ -7,7 +7,6 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
-homepage.workspace = true
 repository.workspace = true
 exclude.workspace = true
 
@@ -31,7 +30,7 @@ alloy-signer.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-turnkey_client = "0.6"
+turnkey_client = "0.7"
 
 [dev-dependencies]
 k256 = { workspace = true, features = ["ecdsa"] }

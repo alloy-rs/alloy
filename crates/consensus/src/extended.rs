@@ -1,23 +1,12 @@
 //! Extended transaction types
 
-use crate::{EthereumTxEnvelope, Transaction};
+use crate::{transaction::delegate_transaction, EthereumTxEnvelope, Transaction};
 use alloy_eips::{
     eip2718::{Eip2718Error, Eip2718Result, IsTyped2718},
-    eip2930::AccessList,
-    eip7702::SignedAuthorization,
     Decodable2718, Encodable2718, Typed2718,
 };
-use alloy_primitives::{Bytes, ChainId, TxKind, B256, U256};
+use alloy_primitives::B256;
 use alloy_rlp::{BufMut, Decodable, Encodable, Result as RlpResult};
-
-macro_rules! delegate {
-    ($self:expr => $tx:ident.$method:ident($($arg:expr),*)) => {
-        match $self {
-            Self::BuiltIn($tx) => $tx.$method($($arg),*),
-            Self::Other($tx) => $tx.$method($($arg),*),
-        }
-    };
-}
 
 /// An enum that combines two different transaction types.
 ///
@@ -121,73 +110,7 @@ where
     B: Transaction,
     T: Transaction,
 {
-    fn chain_id(&self) -> Option<ChainId> {
-        delegate!(self => tx.chain_id())
-    }
-
-    fn nonce(&self) -> u64 {
-        delegate!(self => tx.nonce())
-    }
-
-    fn gas_limit(&self) -> u64 {
-        delegate!(self => tx.gas_limit())
-    }
-
-    fn gas_price(&self) -> Option<u128> {
-        delegate!(self => tx.gas_price())
-    }
-
-    fn max_fee_per_gas(&self) -> u128 {
-        delegate!(self => tx.max_fee_per_gas())
-    }
-
-    fn max_priority_fee_per_gas(&self) -> Option<u128> {
-        delegate!(self => tx.max_priority_fee_per_gas())
-    }
-
-    fn max_fee_per_blob_gas(&self) -> Option<u128> {
-        delegate!(self => tx.max_fee_per_blob_gas())
-    }
-
-    fn priority_fee_or_price(&self) -> u128 {
-        delegate!(self => tx.priority_fee_or_price())
-    }
-
-    fn effective_gas_price(&self, base_fee: Option<u64>) -> u128 {
-        delegate!(self => tx.effective_gas_price(base_fee))
-    }
-
-    fn is_dynamic_fee(&self) -> bool {
-        delegate!(self => tx.is_dynamic_fee())
-    }
-
-    fn kind(&self) -> TxKind {
-        delegate!(self => tx.kind())
-    }
-
-    fn is_create(&self) -> bool {
-        delegate!(self => tx.is_create())
-    }
-
-    fn value(&self) -> U256 {
-        delegate!(self => tx.value())
-    }
-
-    fn input(&self) -> &Bytes {
-        delegate!(self => tx.input())
-    }
-
-    fn access_list(&self) -> Option<&AccessList> {
-        delegate!(self => tx.access_list())
-    }
-
-    fn blob_versioned_hashes(&self) -> Option<&[B256]> {
-        delegate!(self => tx.blob_versioned_hashes())
-    }
-
-    fn authorization_list(&self) -> Option<&[SignedAuthorization]> {
-        delegate!(self => tx.authorization_list())
-    }
+    delegate_transaction!(self => match Self::BuiltIn, Self::Other);
 }
 
 impl<B, T> IsTyped2718 for Extended<B, T>
@@ -253,6 +176,13 @@ where
             Self::Other(tx) => tx.encode_2718(out),
         }
     }
+
+    fn trie_hash(&self) -> B256 {
+        match self {
+            Self::BuiltIn(envelope) => envelope.trie_hash(),
+            Self::Other(tx) => tx.trie_hash(),
+        }
+    }
 }
 
 impl<B, T> Encodable for Extended<B, T>
@@ -296,5 +226,31 @@ where
 impl<Eip4844, Tx> From<EthereumTxEnvelope<Eip4844>> for Extended<EthereumTxEnvelope<Eip4844>, Tx> {
     fn from(value: EthereumTxEnvelope<Eip4844>) -> Self {
         Self::BuiltIn(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{transaction::TxEip4844Variant, EthereumTxEnvelope, Signed, TxEip4844};
+    use alloy_eips::eip4844::BlobTransactionSidecar;
+    use alloy_primitives::{keccak256, Signature};
+
+    // `trie_hash` must forward to the inner envelope so a pooled blob tx hashes without its
+    // sidecar.
+    #[test]
+    fn trie_hash_excludes_sidecar() {
+        let tx = TxEip4844Variant::TxEip4844WithSidecar(
+            TxEip4844::default().with_sidecar(BlobTransactionSidecar::default()),
+        );
+        let signed = Signed::new_unhashed(tx, Signature::test_signature());
+        let hash = *signed.hash();
+        let envelope = EthereumTxEnvelope::Eip4844(signed);
+        assert_ne!(hash, keccak256(envelope.encoded_2718()));
+
+        let extended = Extended::<_, EthereumTxEnvelope<TxEip4844Variant>>::BuiltIn(envelope);
+        assert_eq!(extended.trie_hash(), hash);
+        let either = either::Either::<_, EthereumTxEnvelope<TxEip4844>>::Left(extended);
+        assert_eq!(either.trie_hash(), hash);
     }
 }

@@ -5,10 +5,115 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.1.0](https://github.com/alloy-rs/alloy/releases/tag/v2.1.0) - 2026-06-16
+## [2.7.0](https://github.com/alloy-rs/alloy/releases/tag/v2.7.0) - 2026-12-01
 
 ### Bug Fixes
 
+- [eips] Prevent overflow in next-block excess blob gas ([#4589](https://github.com/alloy-rs/alloy/issues/4589))
+- Forward trie_hash for Extended and Either ([#4581](https://github.com/alloy-rs/alloy/issues/4581))
+
+### Features
+
+- [eips] Add `blob_from_data_cells` ([#4624](https://github.com/alloy-rs/alloy/issues/4624))
+- [eips] Add a cell sidecar for partially available blobs ([#4604](https://github.com/alloy-rs/alloy/issues/4604))
+- [eips] Add BlobCellMask helpers for eth/72 ([#4601](https://github.com/alloy-rs/alloy/issues/4601))
+
+### Performance
+
+- [eips] Fast-path the empty requests hash ([#4621](https://github.com/alloy-rs/alloy/issues/4621))
+
+## [2.6.1](https://github.com/alloy-rs/alloy/releases/tag/v2.6.1) - 2026-11-16
+
+## [2.6.0](https://github.com/alloy-rs/alloy/releases/tag/v2.6.0) - 2026-11-16
+
+### Bug Fixes
+
+- [eips] Drop trailing zero bytes from EIP-7251 code ([#4535](https://github.com/alloy-rs/alloy/issues/4535))
+- [consensus] Align EIP-8141 types with Bogota devnet 2 ([#4443](https://github.com/alloy-rs/alloy/issues/4443))
+- [eips] Enforce RLP wrapper lengths ([#4493](https://github.com/alloy-rs/alloy/issues/4493))
+- [eips] Reject + sign in block number strings ([#4488](https://github.com/alloy-rs/alloy/issues/4488))
+- [eips] Distinguish invalid setup points ([#4422](https://github.com/alloy-rs/alloy/issues/4422))
+- [eips] Validate blob parameter schedules ([#4421](https://github.com/alloy-rs/alloy/issues/4421))
+- [eips] Avoid division by zero with zero blob capacity ([#4373](https://github.com/alloy-rs/alloy/issues/4373))
+- [eips] Update frame contract constants for frames devnet  ([#4393](https://github.com/alloy-rs/alloy/issues/4393))
+- [eips] Decode blob cell masks as little-endian ([#4243](https://github.com/alloy-rs/alloy/issues/4243))
+
+### Documentation
+
+- Clarify public contracts and examples ([#4419](https://github.com/alloy-rs/alloy/issues/4419))
+
+### Features
+
+- [eips] Add EIP-8141 transaction type helpers ([#4280](https://github.com/alloy-rs/alloy/issues/4280))
+- [consensus] Add EIP-8250 keyed frame nonces ([#4276](https://github.com/alloy-rs/alloy/issues/4276))
+-  feat(eips): add EIP-8272 recent-root constants ([#4239](https://github.com/alloy-rs/alloy/issues/4239))
+- [eips] Add lenient_block_number_or_tag::opt deserializer ([#4259](https://github.com/alloy-rs/alloy/issues/4259))
+- [eips] Add EIP-6110 deposit log encoding helpers ([#4244](https://github.com/alloy-rs/alloy/issues/4244))
+
+### Miscellaneous Tasks
+
+- Move function-local `use`s to module scope ([#4478](https://github.com/alloy-rs/alloy/issues/4478))
+- Remove redundant package homepages ([#4405](https://github.com/alloy-rs/alloy/issues/4405))
+- Remove dead code, no-op attributes and stale docs ([#4366](https://github.com/alloy-rs/alloy/issues/4366))
+
+### Performance
+
+- [eips] Compute fake exponential in u128 ([#4526](https://github.com/alloy-rs/alloy/issues/4526))
+- [eips] Avoid redundant blob copies in sidecars ([#4454](https://github.com/alloy-rs/alloy/issues/4454))
+- [eips] Hash nonce keys without heap allocation ([#4289](https://github.com/alloy-rs/alloy/issues/4289))
+
+### Refactor
+
+- [eips] Iterate sidecars lazily ([#4423](https://github.com/alloy-rs/alloy/issues/4423))
+- [eips] Deduplicate blob sidecar internals ([#4379](https://github.com/alloy-rs/alloy/issues/4379))
+
+### Testing
+
+- Remove trivial tests in eips, genesis and consensus ([#4369](https://github.com/alloy-rs/alloy/issues/4369))
+
+## [2.5.0](https://github.com/alloy-rs/alloy/releases/tag/v2.5.0) - 2026-09-23
+
+### Documentation
+
+- Document decoder compatibility constraints ([#4217](https://github.com/alloy-rs/alloy/issues/4217))
+
+### Features
+
+- [rpc-types-beacon] Add EIP-8282 builder execution requests ([#4215](https://github.com/alloy-rs/alloy/issues/4215))
+- [eips] Re-export EIP-8141 types ([#4200](https://github.com/alloy-rs/alloy/issues/4200))
+
+## [2.4.2](https://github.com/alloy-rs/alloy/releases/tag/v2.4.2) - 2026-09-08
+
+### Features
+
+- [eips] Support blobless sidecar encoding ([#4161](https://github.com/alloy-rs/alloy/issues/4161))
+- [eips] Add EIP-8282 builder system contract variants ([#4146](https://github.com/alloy-rs/alloy/issues/4146))
+
+## [2.4.0](https://github.com/alloy-rs/alloy/releases/tag/v2.4.0) - 2026-08-12
+
+### Documentation
+
+- Clarify public API behavior ([#4123](https://github.com/alloy-rs/alloy/issues/4123))
+
+### Features
+
+- [eip7594] Reconstruct sidecars from sparse cells ([#4120](https://github.com/alloy-rs/alloy/issues/4120))
+- [consensus] Add EIP-8070 blob clearing helpers ([#4121](https://github.com/alloy-rs/alloy/issues/4121))
+
+### Miscellaneous Tasks
+
+- Release 2.4.0
+
+### Styling
+
+- [eips] Remove redundant format import ([#4134](https://github.com/alloy-rs/alloy/issues/4134))
+
+## [2.3.0](https://github.com/alloy-rs/alloy/releases/tag/v2.3.0) - 2026-08-03
+
+### Bug Fixes
+
+- [eips] Serialize hash block ids as bare hashes ([#4052](https://github.com/alloy-rs/alloy/issues/4052))
+- [eips] Avoid fake exponential overflow ([#3961](https://github.com/alloy-rs/alloy/issues/3961))
 - [eips] Avoid panic in 7594 match_versioned_hashes ([#3975](https://github.com/alloy-rs/alloy/issues/3975))
 - [eip1559] Prevent divide-by-zero in next base fee calculation
 
@@ -18,12 +123,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Features
 
+- [consensus] Add block gas limit validation ([#4072](https://github.com/alloy-rs/alloy/issues/4072))
 - [rpc-beacon-type] Extend ssz decoding to `SignedBeaconBlock` ([#4029](https://github.com/alloy-rs/alloy/issues/4029))
 - Add ssz encoding and decoding to Payload Envelopes ([#4024](https://github.com/alloy-rs/alloy/issues/4024))
 - [eips] Add EIP-7594 matching cell computation ([#3974](https://github.com/alloy-rs/alloy/issues/3974))
 
 ### Miscellaneous Tasks
 
+- Release 2.3.0
+- Release 2.2.0
+- [eips] Address nightly clippy lint ([#4080](https://github.com/alloy-rs/alloy/issues/4080))
+- Release 2.1.1
+- Expand zepter feature checks ([#4063](https://github.com/alloy-rs/alloy/issues/4063))
+- Release 2.1.0
 - Release 2.0.5
 - [eips] Move blob cell mask before serde compat ([#3972](https://github.com/alloy-rs/alloy/issues/3972))
 

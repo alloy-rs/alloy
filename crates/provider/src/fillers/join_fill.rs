@@ -12,7 +12,10 @@ use futures::try_join;
 ///
 /// This filler can be used to compose any number of fillers in layers by recursively joining them.
 ///
-/// The left filler is called before the right filler.
+/// Ready fillers run [`TxFiller::prepare`] concurrently on the same transaction request.
+/// Their prepared values are then applied by [`TxFiller::fill`] from left to right.
+/// Both preparations finish before either [`TxFiller::fill`] is called.
+/// [`TxFiller::fill_sync`] also runs from left to right.
 ///
 /// [`TransactionRequest`]: alloy_rpc_types_eth::TransactionRequest
 #[derive(Clone, Copy, Debug, Default)]
@@ -117,6 +120,11 @@ where
     fn fill_sync(&self, tx: &mut SendableTx<N>) {
         self.left.fill_sync(tx);
         self.right.fill_sync(tx);
+    }
+
+    fn fill_sync_after_prepare(&self, tx: &mut SendableTx<N>) {
+        self.left.fill_sync_after_prepare(tx);
+        self.right.fill_sync_after_prepare(tx);
     }
 
     async fn prepare<P>(

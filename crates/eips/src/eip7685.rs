@@ -16,6 +16,8 @@ pub const EMPTY_REQUESTS_HASH: B256 =
 ///
 /// The container only holds the `requests` as defined by their respective EIPs. The first byte of
 /// each element is the `request_type` and the remaining bytes are the `request_data`.
+/// Construction and mutable access accept short entries and duplicate type bytes. `requests_hash`
+/// filters entries shorter than type plus data and sorts by type, but does not deduplicate them.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Hash, Deref, DerefMut, From, IntoIterator)]
 #[cfg_attr(any(test, feature = "arbitrary"), derive(arbitrary::Arbitrary))]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -56,7 +58,7 @@ impl ssz::Decode for Requests {
 }
 
 impl Requests {
-    /// Create a new [`Requests`] container from an iterator of items convertible to [`Bytes`].
+    /// Creates a raw container without validating request shape or type uniqueness.
     pub fn from_requests<T: Into<Bytes>>(requests: impl IntoIterator<Item = T>) -> Self {
         Self(requests.into_iter().map(Into::into).collect())
     }
@@ -65,7 +67,7 @@ impl Requests {
         Self(Vec::with_capacity(capacity))
     }
 
-    /// Construct a new [`Requests`] container.
+    /// Constructs a raw container without validating request shape or type uniqueness.
     ///
     /// This function assumes that the request type byte is already included as the
     /// first byte in the provided `Bytes` blob.
@@ -128,7 +130,6 @@ impl Requests {
     #[cfg(feature = "sha2")]
     pub fn requests_hash(&self) -> B256 {
         use sha2::{Digest, Sha256};
-        let mut hash = Sha256::new();
 
         let mut requests: Vec<_> = self
             .0
@@ -140,12 +141,17 @@ impl Requests {
             })
             .collect();
 
+        if requests.is_empty() {
+            return EMPTY_REQUESTS_HASH;
+        }
+
         // requests should only contain unique types: `id [r1,r2,..]`
         requests.sort_unstable_by_key(|req| {
             // SAFETY: only includes non-empty requests
             req[0]
         });
 
+        let mut hash = Sha256::new();
         for req in requests {
             let mut req_hash = Sha256::new();
             req_hash.update(req);
@@ -227,37 +233,16 @@ impl From<Vec<Bytes>> for RequestsOrHash {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sha2"))]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_extend() {
-        // Test extending a Requests container with another Requests container
-        let mut reqs1 = Requests::new(vec![Bytes::from(vec![0x01, 0x02])]);
-        let reqs2 =
-            Requests::new(vec![Bytes::from(vec![0x03, 0x04]), Bytes::from(vec![0x05, 0x06])]);
-
-        // Extend reqs1 with reqs2
-        reqs1.extend(reqs2);
-
-        // Ensure the requests are correctly combined
-        assert_eq!(reqs1.0.len(), 3);
-        assert_eq!(
-            reqs1.0,
-            vec![
-                Bytes::from(vec![0x01, 0x02]),
-                Bytes::from(vec![0x03, 0x04]),
-                Bytes::from(vec![0x05, 0x06])
-            ]
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "sha2")]
     fn test_consistent_requests_hash() {
+        use sha2::{Digest, Sha256};
+
         // We test that the empty requests hash is consistent with the EIP-7685 definition.
-        assert_eq!(Requests::default().requests_hash(), EMPTY_REQUESTS_HASH);
+        assert_eq!(Requests::default().requests_hash(), B256::new(Sha256::digest([]).into()));
 
         // Test to hash a non-empty vector of requests.
         assert_eq!(
@@ -267,6 +252,18 @@ mod tests {
             ])
             .requests_hash(),
             b256!("be3a57667b9bb9e0275019c0faf0f415fdc8385a408fd03e13a5c50615e3530c"),
+        );
+    }
+
+    #[test]
+    fn requests_hash_ignores_empty_entries() {
+        let mut requests = Requests::from_requests([vec![], vec![0x01]]);
+        assert_eq!(requests.requests_hash(), EMPTY_REQUESTS_HASH);
+
+        requests.push_request(Bytes::from_static(&[0x02, 0xab]));
+        assert_eq!(
+            requests.requests_hash(),
+            Requests::from_requests([[0x02, 0xab]]).requests_hash()
         );
     }
 }

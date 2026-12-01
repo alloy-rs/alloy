@@ -7,7 +7,6 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
-homepage.workspace = true
 repository.workspace = true
 exclude.workspace = true
 
@@ -45,4 +44,8 @@ serde.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [features]
-eip712 = ["dep:alloy-sol-types", "dep:alloy-dyn-abi"]
+eip712 = [
+    "dep:alloy-sol-types",
+    "dep:alloy-dyn-abi",
+    "alloy-dyn-abi?/eip712",
+]
