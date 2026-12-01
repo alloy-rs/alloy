@@ -228,18 +228,37 @@ impl<T: PubSubConnect> PubSubService<T> {
         let local_id = request.params_hash();
 
         // Nobody waits for the response and the subscription is gone, e.g. it was unsubscribed
-        // while being re-issued after a reconnect. Don't re-create it without a consumer, and
-        // cancel it on the server, which otherwise keeps sending its notifications.
-        if in_flight.tx.is_closed() && !self.subs.contains(&local_id) {
-            // A failed dispatch means that the backend is gone, and the subscription with it.
-            let _ = self.dispatch_unsubscribe(local_id, &server_id);
+        // while being re-issued after a reconnect. Don't re-create it without a consumer.
+        let unclaimed = in_flight.tx.is_closed() && !self.subs.contains(&local_id);
+
+        // A server that merges subscriptions can repeat a server ID. If another subscription
+        // routes this one, it is live: there is nothing to create and nothing to cancel.
+        if unclaimed && self.subs.local_id_for(&server_id).is_some_and(|routed| routed != local_id)
+        {
             return Ok(());
         }
 
-        // A request with the params of an active subscription takes over its routing. Cancel
-        // the server ID that it replaces, as its notifications are no longer routed.
+        // A response takes over the server ID of its params. Cancel the server ID that it
+        // replaces, as its notifications are no longer routed. A failed dispatch means that
+        // the backend is gone, and the subscription with it.
         if let Some(replaced) = self.subs.server_id_for(&local_id).filter(|id| **id != server_id) {
             let _ = self.dispatch_unsubscribe(local_id, replaced);
+        }
+
+        if unclaimed {
+            if self.in_flights.iter().any(|(_, other)| {
+                other.is_subscription() && other.request.params_hash() == local_id
+            }) {
+                // The server may acknowledge an identical subscribe that is in flight with
+                // this server ID. Keep it until that response routes it or replaces it.
+                self.subs.change_server_id(local_id, server_id);
+            } else {
+                // Cancel it on the server, which otherwise keeps sending its notifications, and
+                // forget a server ID that was kept for these params.
+                let _ = self.dispatch_unsubscribe(local_id, &server_id);
+                self.subs.remove_sub(local_id);
+            }
+            return Ok(());
         }
         self.subs.upsert(request, server_id, in_flight.channel_size);
 

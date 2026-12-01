@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 pub(crate) struct SubscriptionManager {
     /// The subscriptions.
     local_to_sub: BiBTreeMap<B256, ActiveSubscription>,
-    /// Tracks the CURRENT server id for a subscription.
+    /// Tracks the CURRENT server id for a subscription. A local id without a subscription can
+    /// have one too: the server id of an unclaimed subscribe response, kept while an identical
+    /// subscribe is in flight.
     local_to_server: BiBTreeMap<B256, SubId>,
     /// Number of subscribe responses delivered per local id. Identical
     /// requests share one subscription, so it stays open until each of them
@@ -83,8 +85,8 @@ impl SubscriptionManager {
         self.local_to_server.clear();
     }
 
-    /// Change the server_id of a subscription.
-    fn change_server_id(&mut self, local_id: B256, server_id: SubId) {
+    /// Change the server_id of a local_id.
+    pub(crate) fn change_server_id(&mut self, local_id: B256, server_id: SubId) {
         self.local_to_server.insert(local_id, server_id);
     }
 
