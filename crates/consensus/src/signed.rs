@@ -386,38 +386,41 @@ where
         }
 
         let original = *buf;
-        let (tx, signature) = T::rlp_decode_with_signature(buf)?;
+        let decoded = T::rlp_decode_signed(buf)?;
 
-        if tx.ty() != ty {
+        if decoded.ty() != ty {
             return Err(Eip2718Error::UnexpectedType(ty));
         }
 
-        if !tx.encoding_is_hash_preimage() {
-            return Ok(Self::new_unhashed(tx, signature));
+        // The decoder only accepts the canonical encoding, so the type byte and the consumed
+        // bytes are the hash preimage, and the transaction is not encoded again to hash it. A
+        // hash that an override of `rlp_decode_signed` cached is kept.
+        if decoded.tx.encoding_is_hash_preimage() {
+            let mut hasher = Keccak256::new();
+            hasher.update([ty]);
+            hasher.update(&original[..original.len() - buf.len()]);
+            #[allow(clippy::useless_conversion)]
+            decoded.hash.get_or_init(|| hasher.finalize().into());
         }
 
-        // The decoder only accepts the canonical encoding, so the type byte and the consumed
-        // bytes are the hash preimage, and the transaction is not encoded again to hash it.
-        let mut hasher = Keccak256::new();
-        hasher.update([ty]);
-        hasher.update(&original[..original.len() - buf.len()]);
-        Ok(Self::new_unchecked(tx, signature, hasher.finalize()))
+        Ok(decoded)
     }
 
     fn fallback_decode(buf: &mut &[u8]) -> Eip2718Result<Self> {
         let original = *buf;
-        let (tx, signature) = T::rlp_decode_with_signature(buf)?;
+        let decoded = T::rlp_decode_signed(buf)?;
 
-        if tx.ty() != 0 {
+        if decoded.ty() != 0 {
             return Err(Eip2718Error::UnexpectedType(0));
         }
 
-        if !tx.encoding_is_hash_preimage() {
-            return Ok(Self::new_unhashed(tx, signature));
+        // An untagged transaction has no type byte in its hash preimage, see `typed_decode`.
+        if decoded.tx.encoding_is_hash_preimage() {
+            #[allow(clippy::useless_conversion)]
+            decoded.hash.get_or_init(|| keccak256(&original[..original.len() - buf.len()]).into());
         }
 
-        // An untagged transaction has no type byte in its hash preimage, see `typed_decode`.
-        Ok(Self::new_unchecked(tx, signature, keccak256(&original[..original.len() - buf.len()])))
+        Ok(decoded)
     }
 }
 
