@@ -394,6 +394,21 @@ async fn abandoned_subscribe_keeps_server_id_for_identical_in_flight_subscribe()
         assert_eq!(unsubscribe["method"], "eth_unsubscribe");
         assert_eq!(unsubscribe["params"], json!([server_id]));
     }
+
+    // A failed subscribe is a last response too: the service then cancels the kept server ID.
+    let abandoned = tokio::spawn(frontend.send(request("eth_subscribe", 17, json!(["newHeads"]))));
+    assert_eq!(backend.recv().await["id"], 17);
+    abandoned.abort();
+    assert!(within(abandoned).await.unwrap_err().is_cancelled());
+    let failed = tokio::spawn(frontend.send(request("eth_subscribe", 18, json!(["newHeads"]))));
+    assert_eq!(backend.recv().await["id"], 18);
+    backend.respond(17, json!("0x555"));
+    backend
+        .send(json!({ "jsonrpc": "2.0", "id": 18, "error": { "code": -32000, "message": "no" } }));
+    assert!(within(failed).await.unwrap().unwrap().payload.is_error());
+    let unsubscribe = backend.recv().await;
+    assert_eq!(unsubscribe["method"], "eth_unsubscribe");
+    assert_eq!(unsubscribe["params"], json!(["0x555"]));
 }
 
 #[tokio::test(start_paused = true)]
@@ -420,6 +435,32 @@ async fn abandoned_subscribe_does_not_cancel_routed_server_id() {
     within(resp).await.unwrap().unwrap();
     backend.notify("0xaaa", json!(1));
     assert_eq!(within(sub.recv()).await.unwrap().get(), "1");
+
+    // The same holds while the other spelling is still in flight and routes nothing yet.
+    let address = "0x00000000000000000000000000000000000000bb";
+    let abandoned = tokio::spawn(frontend.send(request(
+        "eth_subscribe",
+        4,
+        json!(["logs", { "address": address }]),
+    )));
+    assert_eq!(backend.recv().await["id"], 4);
+    abandoned.abort();
+    assert!(within(abandoned).await.unwrap_err().is_cancelled());
+    let params = json!(["logs", { "address": address.to_uppercase().replace('X', "x") }]);
+    let live = tokio::spawn(frontend.send(request("eth_subscribe", 5, params)));
+    assert_eq!(backend.recv().await["id"], 5);
+    backend.respond(4, json!("0xbbb"));
+    backend.respond(5, json!("0xbbb"));
+    let resp = within(live).await.unwrap().unwrap();
+    let local_id = serde_json::from_str(resp.payload.as_success().unwrap().get()).unwrap();
+    let mut sub = frontend.get_subscription(local_id).await.unwrap();
+
+    let resp = tokio::spawn(frontend.send(request("eth_blockNumber", 6, json!([]))));
+    assert_eq!(backend.recv().await["method"], "eth_blockNumber");
+    backend.respond(6, json!("0x10"));
+    within(resp).await.unwrap().unwrap();
+    backend.notify("0xbbb", json!(2));
+    assert_eq!(within(sub.recv()).await.unwrap().get(), "2");
 }
 
 #[tokio::test(start_paused = true)]

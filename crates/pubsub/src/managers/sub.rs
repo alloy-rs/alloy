@@ -11,8 +11,8 @@ pub(crate) struct SubscriptionManager {
     /// Tracks the CURRENT server id for a subscription.
     local_to_server: BiBTreeMap<B256, SubId>,
     /// Server ids of subscribe responses that were unclaimed, or that a later response replaced.
-    /// They are kept, even without a subscription, while an identical subscribe is in flight:
-    /// its response can repeat one of them.
+    /// They are kept, even without a subscription, while a subscribe is in flight: a server
+    /// that merges subscriptions can repeat one of them in its response.
     kept_server_ids: BTreeMap<B256, Vec<SubId>>,
     /// Number of subscribe responses delivered per local id. Identical
     /// requests share one subscription, so it stays open until each of them
@@ -104,17 +104,19 @@ impl SubscriptionManager {
         }
     }
 
-    /// Whether a server_id is kept for this local_id.
-    pub(crate) fn has_kept_server_ids(&self, local_id: &B256) -> bool {
-        self.kept_server_ids.contains_key(local_id)
+    /// Whether a server_id is kept.
+    pub(crate) fn has_kept_server_ids(&self) -> bool {
+        !self.kept_server_ids.is_empty()
     }
 
-    /// Take the kept server_ids of a local_id that no subscription routes. A server that merges
-    /// subscriptions can repeat a server_id, so another local_id can route a kept one.
-    pub(crate) fn take_unrouted(&mut self, local_id: &B256) -> Vec<SubId> {
-        let mut kept = self.kept_server_ids.remove(local_id).unwrap_or_default();
-        kept.retain(|server_id| !self.local_to_server.contains_right(server_id));
-        kept
+    /// Take the kept server_ids that no subscription routes, each with its local_id. A server
+    /// that merges subscriptions can repeat a server_id, so any local_id can route a kept one.
+    pub(crate) fn take_unrouted(&mut self) -> Vec<(B256, SubId)> {
+        let kept = std::mem::take(&mut self.kept_server_ids);
+        kept.into_iter()
+            .flat_map(|(local_id, server_ids)| server_ids.into_iter().map(move |id| (local_id, id)))
+            .filter(|(_, server_id)| !self.local_to_server.contains_right(server_id))
+            .collect()
     }
 
     /// Record that a subscribe response for this local_id was delivered.

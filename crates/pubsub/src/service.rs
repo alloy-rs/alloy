@@ -206,14 +206,36 @@ impl<T: PubSubConnect> PubSubService<T> {
     /// Handle an item from the backend.
     fn handle_item(&mut self, item: PubSubItem) -> TransportResult<()> {
         match item {
-            PubSubItem::Response(resp) => match self.in_flights.handle_response(resp) {
-                Some((server_id, in_flight)) => self.handle_sub_response(in_flight, server_id),
-                None => Ok(()),
-            },
+            PubSubItem::Response(resp) => {
+                if let Some((server_id, in_flight)) = self.in_flights.handle_response(resp) {
+                    self.handle_sub_response(in_flight, server_id)?;
+                }
+                // Any response can be the last one of a subscribe, also a failed one.
+                self.cancel_unrouted();
+                Ok(())
+            }
             PubSubItem::Notification(notification) => {
                 self.subs.notify(notification);
                 Ok(())
             }
+        }
+    }
+
+    /// Cancel the kept server IDs that no subscription routes, as the server otherwise keeps
+    /// sending their notifications.
+    ///
+    /// A server that merges subscriptions can acknowledge a subscribe with a server ID that it
+    /// gave before, also for params that are spelled differently. A cancel therefore waits until
+    /// no subscribe is in flight.
+    fn cancel_unrouted(&mut self) {
+        if !self.subs.has_kept_server_ids()
+            || self.in_flights.iter().any(|(_, in_flight)| in_flight.is_subscription())
+        {
+            return;
+        }
+        for (local_id, server_id) in self.subs.take_unrouted() {
+            // A failed dispatch means that the backend is gone, and the subscription with it.
+            let _ = self.dispatch_unsubscribe(local_id, &server_id);
         }
     }
 
@@ -240,20 +262,6 @@ impl<T: PubSubConnect> PubSubService<T> {
             self.subs.upsert(request, server_id, in_flight.channel_size);
         }
 
-        // The server may acknowledge an identical subscribe that is in flight with a kept
-        // server ID. After the last such response, cancel each kept server ID that no
-        // subscription routes, as the server otherwise keeps sending its notifications. A
-        // failed dispatch means that the backend is gone, and the subscription with it.
-        if self.subs.has_kept_server_ids(&local_id) {
-            let pending = self.in_flights.iter().any(|(_, other)| {
-                other.is_subscription() && other.request.params_hash() == local_id
-            });
-            if !pending {
-                for unrouted in self.subs.take_unrouted(&local_id) {
-                    let _ = self.dispatch_unsubscribe(local_id, &unrouted);
-                }
-            }
-        }
         if unclaimed {
             return Ok(());
         }
