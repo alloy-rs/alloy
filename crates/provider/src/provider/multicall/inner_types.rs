@@ -185,11 +185,18 @@ impl<D: CallDecoder> CallTuple for Dynamic<D> {
 ///
 /// Nested payable calls are not supported; entries are always encoded with zero value.
 ///
-/// ## Failure indices
+/// ## Failures
 ///
 /// On the fallible path (`aggregate3`/`try_aggregate`) an entry decodes to
 /// `Result<Inner::Returns, Failure>`: the outer `Err(Failure)` uses the **outer** index (the whole
 /// nested call failed), while any [`Failure`] inside `Inner::Returns` uses the **inner** index.
+///
+/// The whole nested call fails when an inner call that does not allow failure reverts, which
+/// reverts the inner `aggregate3`. On the outer `aggregate3`/`aggregate3_value` paths, the entry's
+/// `allow_failure` decides whether that reverts the whole outer multicall or yields the outer
+/// `Err(Failure)`.
+/// Inner calls that allow failure never revert the inner batch; on the success path (`aggregate`)
+/// any such failure makes the whole result [`MulticallError::CallFailed`].
 #[derive(Debug)]
 pub struct Nested<Inner: CallTuple>(PhantomData<fn(Inner) -> Inner>);
 

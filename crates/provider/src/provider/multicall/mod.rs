@@ -147,9 +147,10 @@ where
     /// let results: Vec<(totalSupplyReturn, balanceOfReturn)> = provider
     ///     .multicall()
     ///     .dynamic_nested()
-    ///     .extend_nested_dynamic(tokens.iter().map(|t| {
-    ///         provider.multicall().add(t.totalSupply()).add(t.balanceOf(owner))
-    ///     }))
+    ///     .extend_nested_dynamic(
+    ///         tokens.iter().map(|t| provider.multicall().add(t.totalSupply()).add(t.balanceOf(owner))),
+    ///         false,
+    ///     )
     ///     .aggregate()
     ///     .await?;
     /// ```
@@ -278,6 +279,19 @@ where
     /// (which must be a Multicall3-compatible contract). All entries must share the same `Inner`
     /// tuple. The `inner` builder's `block` and `state_override` are ignored.
     ///
+    /// ## Failures
+    ///
+    /// - An inner call that does not allow failure makes the inner `aggregate3` revert, so the
+    ///   whole nested call fails. On the outer [`aggregate3`](MulticallBuilder::aggregate3) and
+    ///   [`aggregate3_value`](MulticallBuilder::aggregate3_value) paths, `allow_failure` decides
+    ///   whether that reverts the whole outer multicall (`false`) or is reported as `Err(Failure {
+    ///   idx })` with this entry's outer index (`true`). The outer `aggregate` path always reverts,
+    ///   and `tryAggregate` uses its `require_success` instead.
+    /// - Inner calls that allow failure (e.g. `inner.add_call(call.into_call(true))`) do not revert
+    ///   the inner batch. On the outer `aggregate3` path they show up as [`Failure`]s with their
+    ///   inner index. On the outer [`aggregate`](MulticallBuilder::aggregate) path, any such
+    ///   failure makes the whole result [`MulticallError::CallFailed`].
+    ///
     /// # Panics
     ///
     /// Panics if any of the `inner` builder's calls carry a non-zero `value` (nested payable calls
@@ -285,6 +299,7 @@ where
     pub fn add_nested_dynamic<IP: Provider<N>>(
         mut self,
         inner: MulticallBuilder<Inner, IP, N>,
+        allow_failure: bool,
     ) -> Self {
         assert!(
             inner.calls.iter().all(|c| c.value.is_zero()),
@@ -292,20 +307,22 @@ where
         );
         self.calls.push(Call3Value {
             target: inner.address,
-            allowFailure: false,
+            allowFailure: allow_failure,
             value: U256::ZERO,
             callData: inner.to_aggregate3_call().abi_encode().into(),
         });
         self
     }
 
-    /// Extend the dynamic builder with a sequence of nested multicalls.
+    /// Extend the dynamic builder with a sequence of nested multicalls, each added with the given
+    /// `allow_failure`. See [`add_nested_dynamic`](MulticallBuilder::add_nested_dynamic).
     pub fn extend_nested_dynamic<IP: Provider<N>>(
         mut self,
         inners: impl IntoIterator<Item = MulticallBuilder<Inner, IP, N>>,
+        allow_failure: bool,
     ) -> Self {
         for inner in inners {
-            self = self.add_nested_dynamic(inner);
+            self = self.add_nested_dynamic(inner, allow_failure);
         }
         self
     }
@@ -396,11 +413,23 @@ where
     ///
     /// The `inner` builder's calls are encoded as one `aggregate3` call, so the nested result
     /// becomes one entry of the outer tuple (e.g. nesting two dynamic multicalls yields
-    /// `(Vec<A>, Vec<B>)`). The nested call is not allowed to fail: if an inner call reverts, the
-    /// inner `aggregate3` reverts and propagates to the outer call.
+    /// `(Vec<A>, Vec<B>)`).
     ///
     /// The `inner` builder's `block` and `state_override` are ignored; its `address` is used as the
     /// nested call target and must be a Multicall3-compatible contract.
+    ///
+    /// ## Failures
+    ///
+    /// - An inner call that does not allow failure makes the inner `aggregate3` revert, so the
+    ///   whole nested call fails. On the outer [`aggregate3`](MulticallBuilder::aggregate3) and
+    ///   [`aggregate3_value`](MulticallBuilder::aggregate3_value) paths, `allow_failure` decides
+    ///   whether that reverts the whole outer multicall (`false`) or is reported as `Err(Failure {
+    ///   idx })` with this entry's outer index (`true`). The outer `aggregate` path always reverts,
+    ///   and `tryAggregate` uses its `require_success` instead.
+    /// - Inner calls that allow failure (e.g. `inner.add_call(call.into_call(true))`) do not revert
+    ///   the inner batch. On the outer `aggregate3` path they show up as [`Failure`]s with their
+    ///   inner index. On the outer [`aggregate`](MulticallBuilder::aggregate) path, any such
+    ///   failure makes the whole result [`MulticallError::CallFailed`].
     ///
     /// # Panics
     ///
@@ -409,6 +438,7 @@ where
     pub fn add_nested<InnerT, IP>(
         mut self,
         inner: MulticallBuilder<InnerT, IP, N>,
+        allow_failure: bool,
     ) -> MulticallBuilder<T::Pushed, P, N>
     where
         InnerT: CallTuple + 'static,
@@ -422,7 +452,7 @@ where
         );
         self.calls.push(Call3Value {
             target: inner.address,
-            allowFailure: false,
+            allowFailure: allow_failure,
             value: U256::ZERO,
             callData: inner.to_aggregate3_call().abi_encode().into(),
         });

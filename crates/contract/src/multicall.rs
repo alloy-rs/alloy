@@ -350,8 +350,8 @@ mod tests {
 
         let (supplies, balances) = provider
             .multicall()
-            .add_nested(supplies_inner)
-            .add_nested(balances_inner)
+            .add_nested(supplies_inner, false)
+            .add_nested(balances_inner, false)
             .aggregate()
             .await
             .unwrap();
@@ -390,7 +390,7 @@ mod tests {
         let results = provider
             .multicall()
             .dynamic_nested()
-            .extend_nested_dynamic(vec![weth_tuple, usdc_tuple])
+            .extend_nested_dynamic(vec![weth_tuple, usdc_tuple], false)
             .aggregate()
             .await
             .unwrap();
@@ -428,13 +428,42 @@ mod tests {
             provider.multicall().add(erc20.totalSupply()).add_call(dummy.fail().into_call(true));
 
         // Outer tuple multicall, nested, fallible aggregation.
-        let (nested_res,) = provider.multicall().add_nested(inner).aggregate3().await.unwrap();
+        let (nested_res,) =
+            provider.multicall().add_nested(inner, false).aggregate3().await.unwrap();
 
         // The nested call itself succeeded (inner aggregate3 did not revert), so we get the inner
         // results, with the failure indexed relative to the inner builder.
         let (ts, fail) = nested_res.unwrap();
         assert!(ts.is_ok());
         assert!(matches!(fail.unwrap_err(), Failure { idx: 1, return_data: _ }));
+    }
+
+    #[tokio::test]
+    async fn test_nested_allow_failure_outer_index() {
+        let weth = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
+        let provider = ProviderBuilder::new()
+            .connect_anvil_with_wallet_and_config(|a| a.fork(FORK_URL))
+            .unwrap();
+
+        let dummy = deploy_dummy(provider.clone()).await;
+        let erc20 = ERC20::new(weth, &provider);
+
+        // The inner call does not allow failure, so the inner aggregate3 reverts.
+        let ok_inner = provider.multicall().add(erc20.totalSupply());
+        let failing_inner = provider.multicall().add(dummy.fail());
+
+        // The nested entry allows failure, so the outer batch still succeeds and reports the
+        // failure at the outer index.
+        let (ok, failed) = provider
+            .multicall()
+            .add_nested(ok_inner, false)
+            .add_nested(failing_inner, true)
+            .aggregate3()
+            .await
+            .unwrap();
+
+        assert!(ok.unwrap().0.is_ok());
+        assert!(matches!(failed.unwrap_err(), Failure { idx: 1, return_data: _ }));
     }
 
     #[tokio::test]
@@ -456,7 +485,7 @@ mod tests {
         );
 
         // Should panic: nested builders cannot carry value.
-        let _ = provider.multicall().add_nested(inner_with_value);
+        let _ = provider.multicall().add_nested(inner_with_value, false);
     }
 
     #[tokio::test]
