@@ -566,10 +566,9 @@ impl BlobTransactionSidecarEip7594 {
     /// `cell_mask` identifies the cells supplied for each commitment. `cells` must be flattened in
     /// blob-major order: all selected cells for `commitments[0]`, followed by all selected cells
     /// for `commitments[1]`, and so on. At least half of the 128 extended blob cells must be
-    /// selected, and only the first half of the selected cells is used. The recovered sidecar
-    /// contains the complete blob data and all 128 cell proofs.
-    ///
-    /// Recovery is cheapest when cells `0..64` are selected, since they hold the blob itself.
+    /// selected, and only the lowest 64 are used. Cells `0..64` hold the blob itself, so selecting
+    /// them skips the erasure recovery. The recovered sidecar contains the complete blob data and
+    /// all 128 cell proofs.
     ///
     /// Recovery authenticates each reconstructed blob by recomputing and comparing its
     /// commitment. It does not verify proofs for the input cells; callers accepting untrusted
@@ -625,14 +624,12 @@ impl BlobTransactionSidecarEip7594 {
             return Ok(Self::new(Vec::new(), commitments, Vec::new()));
         }
 
-        // Any half of the cells determines the blob, so the cells past the first half are not
-        // used and a corrupt one among them can't fail the recovery.
+        // Any 64 cells determine the blob, so a corrupt cell past them can't fail recovery.
         let needed = CELLS_PER_EXT_BLOB / 2;
-        let cell_indices =
-            cell_mask.selected_indices().take(needed).map(|index| index as u64).collect::<Vec<_>>();
-        // The first half of the extended cells is the blob itself. When all of it is present,
-        // the blob is copied out and only its proofs are computed, skipping the erasure recovery.
-        let has_blob_half = BlobCellMask::ALL.first(needed).is_subset_of(cell_mask);
+        let used = cell_mask.first(needed);
+        let cell_indices = used.selected_indices().map(|index| index as u64).collect::<Vec<_>>();
+        // Cells `0..64` are the blob itself, so only the proofs need computing.
+        let has_blob_half = used == BlobCellMask::ALL.first(needed);
         let mut blobs = Vec::with_capacity(commitments.len());
         let cell_proof_capacity = commitments
             .len()
@@ -643,29 +640,28 @@ impl BlobTransactionSidecarEip7594 {
         for (blob_index, (blob_cells, expected_commitment)) in
             cells.chunks_exact(cells_per_blob).zip(&commitments).enumerate()
         {
-            // The check above ensures `cells_per_blob >= needed`.
+            // `cells_per_blob >= needed` is checked above.
             let blob_cells = &blob_cells[..needed];
-            let (blob, recovered_proofs) = if has_blob_half {
-                let blob = blob_from_data_cells(blob_cells).ok_or(
-                    BlobCellRecoveryError::CellCountMismatch {
-                        provided: blob_cells.len(),
-                        expected: needed,
-                    },
-                )?;
-                let (_, proofs) = settings.compute_cells_and_kzg_proofs(blob.as_ckzg())?;
-                (blob, proofs)
+            // The blob is built once, after the branch, to keep one copy of it on the stack.
+            let recovered;
+            let (data_cells, recovered_proofs) = if has_blob_half {
+                (blob_cells, None)
             } else {
                 let ckzg_cells = crate::eip7594::Cell::slice_as_ckzg(blob_cells);
-                let (recovered_cells, proofs) =
+                let (cells, proofs) =
                     settings.recover_cells_and_kzg_proofs(&cell_indices, ckzg_cells)?;
-                let recovered = c_kzg::Cell::slice_as_alloy(recovered_cells.as_ref());
-                let blob = blob_from_data_cells(recovered).ok_or(
-                    BlobCellRecoveryError::CellCountMismatch {
-                        provided: recovered.len(),
-                        expected: CELLS_PER_EXT_BLOB,
-                    },
-                )?;
-                (blob, proofs)
+                recovered = cells;
+                (c_kzg::Cell::slice_as_alloy(recovered.as_ref()), Some(proofs))
+            };
+            let blob = blob_from_data_cells(data_cells).ok_or(
+                BlobCellRecoveryError::CellCountMismatch {
+                    provided: data_cells.len(),
+                    expected: needed,
+                },
+            )?;
+            let recovered_proofs = match recovered_proofs {
+                Some(proofs) => proofs,
+                None => settings.compute_cells_and_kzg_proofs(blob.as_ckzg())?.1,
             };
 
             let commitment = settings.blob_to_kzg_commitment(blob.as_ckzg())?;
@@ -1899,8 +1895,7 @@ mod tests {
         assert_eq!(recovered.cell_proofs, sidecar.cell_proofs);
     }
 
-    /// The blob half, which skips the erasure recovery, and the extension half give the same
-    /// sidecar, and cells past the first half are not used.
+    /// Either half of the cells recovers the sidecar, and cells past the lowest 64 are ignored.
     #[test]
     #[cfg(feature = "kzg")]
     fn recover_sparse_blobs_from_either_half_of_the_cells() {
@@ -1920,14 +1915,14 @@ mod tests {
         };
 
         let half = CELLS_PER_EXT_BLOB / 2;
-        let blob_half = BlobCellMask::from_bits(u128::MAX >> half);
-        let extension_half = BlobCellMask::from_bits(u128::MAX << half);
+        let blob_half = BlobCellMask::ALL.first(half);
+        let extension_half = BlobCellMask::ALL.difference(blob_half);
         for cell_mask in [blob_half, extension_half] {
             let cells = sparse_cells_for_mask(&sidecar, cell_mask, settings);
             assert_eq!(recover(cell_mask, &cells).unwrap(), sidecar);
         }
 
-        let cell_mask = BlobCellMask::from_bits(u128::MAX >> (half / 2));
+        let cell_mask = BlobCellMask::ALL.first(half + half / 2);
         let mut cells = sparse_cells_for_mask(&sidecar, cell_mask, settings);
         let per_blob = cell_mask.count();
         cells[half][0] ^= 0xff;
