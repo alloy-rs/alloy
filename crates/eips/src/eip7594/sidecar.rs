@@ -3,7 +3,7 @@ use crate::{
         Blob, BlobAndProofV2, BlobTransactionSidecar, Bytes48, BYTES_PER_BLOB,
         BYTES_PER_COMMITMENT, BYTES_PER_PROOF,
     },
-    eip7594::{Cell, BYTES_PER_CELL, CELLS_PER_EXT_BLOB, EIP_7594_WRAPPER_VERSION},
+    eip7594::{Cell, BYTES_PER_CELL, CELLS_PER_BLOB, CELLS_PER_EXT_BLOB, EIP_7594_WRAPPER_VERSION},
 };
 use alloc::vec::Vec;
 use alloy_primitives::{B128, B256};
@@ -606,7 +606,7 @@ impl BlobTransactionSidecarEip7594 {
         if !commitments.is_empty() && !cell_mask.is_recoverable() {
             return Err(BlobCellRecoveryError::InsufficientCells {
                 provided: cells_per_blob,
-                required: CELLS_PER_EXT_BLOB / 2,
+                required: CELLS_PER_BLOB,
             });
         }
 
@@ -625,11 +625,10 @@ impl BlobTransactionSidecarEip7594 {
         }
 
         // Any 64 cells determine the blob, so a corrupt cell past them can't fail recovery.
-        let needed = CELLS_PER_EXT_BLOB / 2;
-        let used = cell_mask.first(needed);
+        let used = cell_mask.first(CELLS_PER_BLOB);
         let cell_indices = used.selected_indices().map(|index| index as u64).collect::<Vec<_>>();
         // Cells `0..64` are the blob itself, so only the proofs need computing.
-        let has_blob_half = used == BlobCellMask::ALL.first(needed);
+        let has_blob_half = used == BlobCellMask::DATA;
         let mut blobs = Vec::with_capacity(commitments.len());
         let cell_proof_capacity = commitments
             .len()
@@ -640,8 +639,8 @@ impl BlobTransactionSidecarEip7594 {
         for (blob_index, (blob_cells, expected_commitment)) in
             cells.chunks_exact(cells_per_blob).zip(&commitments).enumerate()
         {
-            // `cells_per_blob >= needed` is checked above.
-            let blob_cells = &blob_cells[..needed];
+            // `cells_per_blob >= CELLS_PER_BLOB` is checked above.
+            let blob_cells = &blob_cells[..CELLS_PER_BLOB];
             // The blob is built once, after the branch, to keep one copy of it on the stack.
             let recovered;
             let (data_cells, recovered_proofs) = if has_blob_half {
@@ -656,7 +655,7 @@ impl BlobTransactionSidecarEip7594 {
             let blob = blob_from_data_cells(data_cells).ok_or(
                 BlobCellRecoveryError::CellCountMismatch {
                     provided: data_cells.len(),
-                    expected: needed,
+                    expected: CELLS_PER_BLOB,
                 },
             )?;
             let recovered_proofs = match recovered_proofs {
@@ -1241,7 +1240,7 @@ impl From<c_kzg::Error> for BlobCellRecoveryError {
 ///
 /// Returns `None` if there are fewer cells. No KZG work is done, so the cells aren't checked.
 pub fn blob_from_data_cells(cells: &[Cell]) -> Option<Blob> {
-    let cells = cells.first_chunk::<{ CELLS_PER_EXT_BLOB / 2 }>()?;
+    let cells = cells.first_chunk::<CELLS_PER_BLOB>()?;
     let mut blob = Blob::ZERO;
     for (chunk, cell) in blob.as_chunks_mut::<BYTES_PER_CELL>().0.iter_mut().zip(cells) {
         chunk.copy_from_slice(cell.as_slice());
@@ -1337,6 +1336,9 @@ impl BlobCellMask {
     /// A mask that selects every cell.
     pub const ALL: Self = Self { value: u128::MAX };
 
+    /// A mask that selects the cells holding the blob itself, `0..CELLS_PER_BLOB`.
+    pub const DATA: Self = Self::ALL.first(CELLS_PER_BLOB);
+
     /// Creates a mask from the Engine API 16-byte, little-endian bitarray.
     /// Cell `i` is selected by bit `i % 8` of byte `i / 8`.
     #[inline]
@@ -1372,7 +1374,7 @@ impl BlobCellMask {
     /// [`CELLS_PER_EXT_BLOB`].
     #[inline]
     pub const fn is_recoverable(self) -> bool {
-        self.count() >= CELLS_PER_EXT_BLOB / 2
+        self.count() >= CELLS_PER_BLOB
     }
 
     /// Returns true if the given cell index is selected.
@@ -1879,7 +1881,7 @@ mod tests {
         let cell_mask = BlobCellMask::from_bits(
             (0..CELLS_PER_EXT_BLOB).step_by(2).fold(0, |mask, index| mask | (1u128 << index)),
         );
-        assert_eq!(cell_mask.count(), CELLS_PER_EXT_BLOB / 2);
+        assert_eq!(cell_mask.count(), CELLS_PER_BLOB);
         let sparse_cells = sparse_cells_for_mask(&sidecar, cell_mask, settings);
 
         let recovered = BlobTransactionSidecarEip7594::try_recover_from_cells_with_settings(
@@ -1914,19 +1916,16 @@ mod tests {
             )
         };
 
-        let half = CELLS_PER_EXT_BLOB / 2;
-        let blob_half = BlobCellMask::ALL.first(half);
-        let extension_half = BlobCellMask::ALL.difference(blob_half);
-        for cell_mask in [blob_half, extension_half] {
+        for cell_mask in [BlobCellMask::DATA, BlobCellMask::ALL.difference(BlobCellMask::DATA)] {
             let cells = sparse_cells_for_mask(&sidecar, cell_mask, settings);
             assert_eq!(recover(cell_mask, &cells).unwrap(), sidecar);
         }
 
-        let cell_mask = BlobCellMask::ALL.first(half + half / 2);
+        let cell_mask = BlobCellMask::ALL.first(CELLS_PER_BLOB + CELLS_PER_BLOB / 2);
         let mut cells = sparse_cells_for_mask(&sidecar, cell_mask, settings);
         let per_blob = cell_mask.count();
-        cells[half][0] ^= 0xff;
-        cells[per_blob + half][0] ^= 0xff;
+        cells[CELLS_PER_BLOB][0] ^= 0xff;
+        cells[per_blob + CELLS_PER_BLOB][0] ^= 0xff;
         assert_eq!(recover(cell_mask, &cells).unwrap(), sidecar);
     }
 
@@ -1934,7 +1933,7 @@ mod tests {
     #[cfg(feature = "kzg")]
     fn recover_sparse_blobs_rejects_insufficient_cells() {
         let settings = EnvKzgSettings::Default.get();
-        let cell_mask = BlobCellMask::from_bits((1u128 << (CELLS_PER_EXT_BLOB / 2 - 1)) - 1);
+        let cell_mask = BlobCellMask::from_bits((1u128 << (CELLS_PER_BLOB - 1)) - 1);
         let cells = vec![crate::eip7594::Cell::repeat_byte(0); cell_mask.count()];
 
         let err = BlobTransactionSidecarEip7594::try_recover_from_cells_with_settings(
@@ -1949,8 +1948,8 @@ mod tests {
             BlobCellRecoveryError::InsufficientCells {
                 provided,
                 required,
-            } if provided == CELLS_PER_EXT_BLOB / 2 - 1
-                && required == CELLS_PER_EXT_BLOB / 2
+            } if provided == CELLS_PER_BLOB - 1
+                && required == CELLS_PER_BLOB
         ));
     }
 
@@ -1958,7 +1957,7 @@ mod tests {
     #[cfg(feature = "kzg")]
     fn recover_sparse_blobs_rejects_mismatched_cell_count() {
         let settings = EnvKzgSettings::Default.get();
-        let cell_mask = BlobCellMask::from_bits((1u128 << (CELLS_PER_EXT_BLOB / 2)) - 1);
+        let cell_mask = BlobCellMask::DATA;
         let cells = vec![crate::eip7594::Cell::repeat_byte(0); cell_mask.count() - 1];
 
         let err = BlobTransactionSidecarEip7594::try_recover_from_cells_with_settings(
@@ -1973,7 +1972,7 @@ mod tests {
             BlobCellRecoveryError::CellCountMismatch {
                 provided,
                 expected,
-            } if provided == CELLS_PER_EXT_BLOB / 2 - 1 && expected == CELLS_PER_EXT_BLOB
+            } if provided == CELLS_PER_BLOB - 1 && expected == CELLS_PER_EXT_BLOB
         ));
     }
 
@@ -1986,7 +1985,7 @@ mod tests {
             settings,
         )
         .unwrap();
-        let cell_mask = BlobCellMask::from_bits((1u128 << (CELLS_PER_EXT_BLOB / 2)) - 1);
+        let cell_mask = BlobCellMask::DATA;
         let sparse_cells = sparse_cells_for_mask(&sidecar, cell_mask, settings);
 
         let err = BlobTransactionSidecarEip7594::try_recover_from_cells_with_settings(
@@ -2009,7 +2008,7 @@ mod tests {
             settings,
         )
         .unwrap();
-        let cell_mask = BlobCellMask::from_bits((1u128 << (CELLS_PER_EXT_BLOB / 2)) - 1);
+        let cell_mask = BlobCellMask::DATA;
         let mut sparse_cells = sparse_cells_for_mask(&sidecar, cell_mask, settings);
         sparse_cells[0][0] ^= 0xff;
 
@@ -2166,17 +2165,19 @@ mod tests {
         assert_eq!(a.first(0), BlobCellMask::default());
         assert_eq!(a.first(1).bits(), 0b0100);
         assert_eq!(a.first(3), a);
-        let half = CELLS_PER_EXT_BLOB / 2;
-        assert_eq!(BlobCellMask::ALL.first(half).bits(), u128::MAX >> half);
+        assert_eq!(BlobCellMask::ALL.first(CELLS_PER_BLOB).bits(), u128::MAX >> CELLS_PER_BLOB);
         assert_eq!(BlobCellMask::ALL.first(CELLS_PER_EXT_BLOB), BlobCellMask::ALL);
+        assert_eq!(
+            BlobCellMask::DATA.selected_indices().collect::<Vec<_>>(),
+            (0..64).collect::<Vec<_>>()
+        );
     }
 
     #[test]
     fn blob_cell_mask_is_recoverable_from_half_of_the_cells() {
-        let half = CELLS_PER_EXT_BLOB / 2;
         assert!(BlobCellMask::ALL.is_recoverable());
-        assert!(BlobCellMask::ALL.first(half).is_recoverable());
-        assert!(!BlobCellMask::ALL.first(half - 1).is_recoverable());
+        assert!(BlobCellMask::DATA.is_recoverable());
+        assert!(!BlobCellMask::ALL.first(CELLS_PER_BLOB - 1).is_recoverable());
         assert!(!BlobCellMask::default().is_recoverable());
     }
 
@@ -2185,7 +2186,7 @@ mod tests {
         let blob = Blob::repeat_byte(0x11);
         let mut cells =
             blob.as_chunks::<BYTES_PER_CELL>().0.iter().map(Cell::from).collect::<Vec<_>>();
-        assert_eq!(blob_from_data_cells(&cells[..CELLS_PER_EXT_BLOB / 2 - 1]), None);
+        assert_eq!(blob_from_data_cells(&cells[..CELLS_PER_BLOB - 1]), None);
 
         cells[1] = Cell::repeat_byte(0x22);
         cells.resize(CELLS_PER_EXT_BLOB, Cell::repeat_byte(0x33));

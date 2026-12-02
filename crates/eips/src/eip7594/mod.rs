@@ -16,6 +16,9 @@ pub const BYTES_PER_CELL: usize = FIELD_ELEMENTS_PER_CELL * FIELD_ELEMENT_BYTES 
 /// The number of cells in an extended blob.
 pub const CELLS_PER_EXT_BLOB: usize = FIELD_ELEMENTS_PER_EXT_BLOB / FIELD_ELEMENTS_PER_CELL;
 
+/// The number of cells holding the blob itself, the first half of an extended blob.
+pub const CELLS_PER_BLOB: usize = CELLS_PER_EXT_BLOB / 2;
+
 /// A wrapper version for EIP-7594 sidecar encoding.
 pub const EIP_7594_WRAPPER_VERSION: u8 = 1;
 
