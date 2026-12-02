@@ -653,13 +653,22 @@ mod tests {
         assert_eq!(service.subs.len(), 0);
 
         // A backend that is gone takes its subscriptions with it, so a failed cancel is not an
-        // error.
+        // error, neither for an abandoned response nor for a replaced server ID.
         drop(next_interface);
-        let (pending, response) = InFlight::new(request, 16);
+        let (pending, response) = InFlight::new(request.clone(), 16);
         drop(response);
         service.in_flights.insert(pending);
         service.handle_item(serde_json::from_str(ack).unwrap()).unwrap();
         assert_eq!(service.subs.len(), 0);
+
+        let (live, _response) = InFlight::new(request.clone(), 16);
+        service.in_flights.insert(live);
+        service.handle_item(serde_json::from_str(ack).unwrap()).unwrap();
+        let (live, _response) = InFlight::new(request, 16);
+        service.in_flights.insert(live);
+        let ack = r#"{"jsonrpc":"2.0","id":3,"result":"0x2"}"#;
+        service.handle_item(serde_json::from_str(ack).unwrap()).unwrap();
+        assert_eq!(service.subs.len(), 1);
     }
 
     #[tokio::test]
