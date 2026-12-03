@@ -1005,11 +1005,12 @@ impl BlobTransactionSidecarEip7594 {
         if !cell_mask.is_subset_of(BlobCellMask::DATA_COLUMNS) {
             return None;
         }
-        let data_cells = blob.as_chunks::<BYTES_PER_CELL>().0;
         let mut blob_cells = Vec::with_capacity(cell_mask.count());
         let mut selected_proofs = Vec::with_capacity(cell_mask.count());
-        for cell_index in cell_mask.selected_indices() {
-            blob_cells.push(data_cells.get(cell_index).map(Cell::from));
+        for (cell_index, cell) in
+            blob_data_cells(blob).enumerate().filter(|(index, _)| cell_mask.contains(*index))
+        {
+            blob_cells.push(Some(cell));
             selected_proofs.push(proofs.get(cell_index).copied());
         }
 
@@ -1246,6 +1247,13 @@ impl From<c_kzg::Error> for BlobCellRecoveryError {
     fn from(source: c_kzg::Error) -> Self {
         Self::Kzg(source)
     }
+}
+
+/// Splits a blob into its data cells, the first [`CELLS_PER_EXT_BLOB`] / 2 cells of its extension.
+///
+/// The reverse of [`blob_from_data_cells`]. No KZG work is done.
+pub fn blob_data_cells(blob: &Blob) -> impl ExactSizeIterator<Item = Cell> + '_ {
+    blob.as_chunks::<BYTES_PER_CELL>().0.iter().map(Cell::from)
 }
 
 /// Joins the first [`CELLS_PER_EXT_BLOB`] / 2 cells of an extended blob, which hold the blob
@@ -2203,8 +2211,9 @@ mod tests {
     #[test]
     fn blob_from_data_cells_joins_the_first_half() {
         let blob = Blob::repeat_byte(0x11);
-        let mut cells =
-            blob.as_chunks::<BYTES_PER_CELL>().0.iter().map(Cell::from).collect::<Vec<_>>();
+        let mut cells = blob_data_cells(&blob).collect::<Vec<_>>();
+        assert_eq!(cells.len(), CELLS_PER_EXT_BLOB / 2);
+        assert_eq!(blob_from_data_cells(&cells), Some(blob));
         assert_eq!(blob_from_data_cells(&cells[..CELLS_PER_EXT_BLOB / 2 - 1]), None);
 
         cells[1] = Cell::repeat_byte(0x22);
