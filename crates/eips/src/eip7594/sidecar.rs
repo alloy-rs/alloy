@@ -1790,6 +1790,32 @@ mod tests {
 
     #[test]
     #[cfg(feature = "kzg")]
+    fn validate_7594_sidecar_rejects_fewer_blobs_than_commitments() {
+        let settings = EnvKzgSettings::Default.get();
+        let mut sidecar = BlobTransactionSidecarEip7594::try_from_blobs_with_settings(
+            vec![Blob::repeat_byte(0x01), Blob::repeat_byte(0x02)],
+            settings,
+        )
+        .unwrap();
+        let versioned_hashes = sidecar.versioned_hashes().collect::<Vec<_>>();
+
+        // Drop the second blob and its cell proofs, but keep its commitment.
+        sidecar.blobs.pop();
+        sidecar.cell_proofs.truncate(CELLS_PER_EXT_BLOB);
+
+        let err = sidecar.validate(&versioned_hashes, settings).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                BlobTransactionValidationError::KZGError(c_kzg::Error::MismatchLength(ref msg))
+                    if msg == "There are 1 blobs and 2 commitments"
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "kzg")]
     fn compute_cells_for_7594_sidecar() {
         let settings = EnvKzgSettings::Default.get();
         let sidecar = BlobTransactionSidecarEip7594::try_from_blobs_with_settings(
