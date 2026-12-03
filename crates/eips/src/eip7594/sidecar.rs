@@ -1002,7 +1002,7 @@ impl BlobTransactionSidecarEip7594 {
         blob: &Blob,
         proofs: &[Bytes48],
     ) -> Option<crate::eip4844::BlobCellsAndProofsV1> {
-        if !cell_mask.is_subset_of(BlobCellMask::ALL.first(CELLS_PER_EXT_BLOB / 2)) {
+        if !cell_mask.is_subset_of(BlobCellMask::DATA_COLUMNS) {
             return None;
         }
         let data_cells = blob.as_chunks::<BYTES_PER_CELL>().0;
@@ -1348,6 +1348,10 @@ pub struct BlobCellMask {
 impl BlobCellMask {
     /// A mask that selects every cell.
     pub const ALL: Self = Self { value: u128::MAX };
+
+    /// A mask that selects the data cells, the first half of an extended blob, which hold the blob
+    /// itself.
+    pub const DATA_COLUMNS: Self = Self::ALL.first(CELLS_PER_EXT_BLOB / 2);
 
     /// Creates a mask from the Engine API 16-byte, little-endian bitarray.
     /// Cell `i` is selected by bit `i % 8` of byte `i / 8`.
@@ -2124,7 +2128,7 @@ mod tests {
         )
         .unwrap();
         let versioned_hash = sidecar.versioned_hashes().next().unwrap();
-        let data_columns = BlobCellMask::ALL.first(CELLS_PER_EXT_BLOB / 2);
+        let data_columns = BlobCellMask::DATA_COLUMNS;
 
         let cells = settings.compute_cells(sidecar.blobs[0].as_ckzg()).unwrap();
         let expected = BlobTransactionSidecarEip7594::blob_cells_and_proofs_from_computed_cells(
@@ -2183,6 +2187,7 @@ mod tests {
         assert_eq!(a.first(3), a);
         let half = CELLS_PER_EXT_BLOB / 2;
         assert_eq!(BlobCellMask::ALL.first(half).bits(), u128::MAX >> half);
+        assert!(BlobCellMask::DATA_COLUMNS.selected_indices().eq(0..half));
         assert_eq!(BlobCellMask::ALL.first(CELLS_PER_EXT_BLOB), BlobCellMask::ALL);
     }
 
