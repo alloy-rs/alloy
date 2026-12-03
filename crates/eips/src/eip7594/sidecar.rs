@@ -963,6 +963,11 @@ impl BlobTransactionSidecarEip7594 {
         if cell_mask.count() == 0 {
             return Ok(Some(crate::eip4844::BlobCellsAndProofsV1::default()));
         }
+        if let Some(cells_and_proofs) =
+            Self::blob_cells_and_proofs_from_data_cells(cell_mask, blob, proofs)
+        {
+            return Ok(Some(cells_and_proofs));
+        }
 
         let cells = settings.compute_cells(blob.as_ckzg())?;
 
@@ -987,6 +992,28 @@ impl BlobTransactionSidecarEip7594 {
         }
 
         crate::eip4844::BlobCellsAndProofsV1 { blob_cells, proofs: selected_proofs }
+    }
+
+    /// Returns the requested cells and proofs copied from `blob`, or `None` if `cell_mask` selects
+    /// any parity cell. Data cells are the blob itself, so no KZG work is done.
+    #[cfg(feature = "kzg")]
+    fn blob_cells_and_proofs_from_data_cells(
+        cell_mask: BlobCellMask,
+        blob: &Blob,
+        proofs: &[Bytes48],
+    ) -> Option<crate::eip4844::BlobCellsAndProofsV1> {
+        if !cell_mask.is_subset_of(BlobCellMask::ALL.first(CELLS_PER_EXT_BLOB / 2)) {
+            return None;
+        }
+        let data_cells = blob.as_chunks::<BYTES_PER_CELL>().0;
+        let mut blob_cells = Vec::with_capacity(cell_mask.count());
+        let mut selected_proofs = Vec::with_capacity(cell_mask.count());
+        for cell_index in cell_mask.selected_indices() {
+            blob_cells.push(data_cells.get(cell_index).map(Cell::from));
+            selected_proofs.push(proofs.get(cell_index).copied());
+        }
+
+        Some(crate::eip4844::BlobCellsAndProofsV1 { blob_cells, proofs: selected_proofs })
     }
 
     /// Matches versioned hashes and returns an iterator of (index, [`BlobAndProofV2`]) pairs
@@ -1078,6 +1105,10 @@ impl BlobTransactionSidecarEip7594 {
 
                 let cells_and_proofs = if cell_mask.count() == 0 {
                     crate::eip4844::BlobCellsAndProofsV1::default()
+                } else if let Some(cells_and_proofs) =
+                    Self::blob_cells_and_proofs_from_data_cells(cell_mask, blob, proofs)
+                {
+                    cells_and_proofs
                 } else if let Some((_, cells_and_proofs)) =
                     cells_and_proofs_by_blob.iter().find(|(index, _)| *index == blob_index)
                 {
@@ -2081,6 +2112,44 @@ mod tests {
             .unwrap()
             .collect::<Vec<_>>();
         assert_eq!(matches, vec![(0, cells_and_proofs)]);
+    }
+
+    #[test]
+    #[cfg(feature = "kzg")]
+    fn data_cells_are_copied_without_extending_the_blob() {
+        let settings = EnvKzgSettings::Default.get();
+        let mut sidecar = BlobTransactionSidecarEip7594::try_from_blobs_with_settings(
+            vec![Blob::repeat_byte(0x01)],
+            settings,
+        )
+        .unwrap();
+        let versioned_hash = sidecar.versioned_hashes().next().unwrap();
+        let data_columns = BlobCellMask::ALL.first(CELLS_PER_EXT_BLOB / 2);
+
+        let cells = settings.compute_cells(sidecar.blobs[0].as_ckzg()).unwrap();
+        let expected = BlobTransactionSidecarEip7594::blob_cells_and_proofs_from_computed_cells(
+            data_columns,
+            cells.as_ref(),
+            &sidecar.cell_proofs,
+        );
+        assert_eq!(
+            sidecar.blob_cells_and_proofs_with_settings(0, data_columns, settings).unwrap(),
+            Some(expected.clone())
+        );
+        let matches = sidecar
+            .match_versioned_hashes_cells_with_settings(&[versioned_hash], data_columns, settings)
+            .unwrap()
+            .collect::<Vec<_>>();
+        assert_eq!(matches, vec![(0, expected)]);
+
+        // A blob that can't be extended still serves its data cells, but not its parity cells.
+        let invalid_blob = Blob::repeat_byte(0xff);
+        assert!(settings.compute_cells(invalid_blob.as_ckzg()).is_err());
+        sidecar.blobs[0] = invalid_blob;
+        assert!(sidecar.blob_cells_and_proofs_with_settings(0, data_columns, settings).is_ok());
+        assert!(sidecar
+            .blob_cells_and_proofs_with_settings(0, BlobCellMask::from_bits(1 << 64), settings)
+            .is_err());
     }
 
     #[test]
