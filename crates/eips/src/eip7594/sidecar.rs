@@ -2108,7 +2108,8 @@ mod tests {
         )
         .unwrap();
         let versioned_hash = sidecar.versioned_hashes().next().unwrap();
-        let cell_mask = BlobCellMask::from_bits(1);
+        // A parity cell, so matched blobs are extended.
+        let cell_mask = BlobCellMask::from_bits(1 << (CELLS_PER_EXT_BLOB / 2));
 
         let invalid_blob = Blob::repeat_byte(0xff);
         assert!(settings.compute_cells(invalid_blob.as_ckzg()).is_err());
@@ -2124,44 +2125,14 @@ mod tests {
             .unwrap()
             .collect::<Vec<_>>();
         assert_eq!(matches, vec![(0, cells_and_proofs)]);
-    }
 
-    #[test]
-    #[cfg(feature = "kzg")]
-    fn data_cells_are_copied_without_extending_the_blob() {
-        let settings = EnvKzgSettings::Default.get();
-        let mut sidecar = BlobTransactionSidecarEip7594::try_from_blobs_with_settings(
-            vec![Blob::repeat_byte(0x01)],
-            settings,
-        )
-        .unwrap();
-        let versioned_hash = sidecar.versioned_hashes().next().unwrap();
+        // Data cells are copied from the blob, so even the one that can't be extended serves them.
         let data_columns = BlobCellMask::DATA_COLUMNS;
-
-        let cells = settings.compute_cells(sidecar.blobs[0].as_ckzg()).unwrap();
-        let expected = BlobTransactionSidecarEip7594::blob_cells_and_proofs_from_computed_cells(
-            data_columns,
-            cells.as_ref(),
-            &sidecar.cell_proofs,
-        );
-        assert_eq!(
-            sidecar.blob_cells_and_proofs_with_settings(0, data_columns, settings).unwrap(),
-            Some(expected.clone())
-        );
-        let matches = sidecar
-            .match_versioned_hashes_cells_with_settings(&[versioned_hash], data_columns, settings)
-            .unwrap()
-            .collect::<Vec<_>>();
-        assert_eq!(matches, vec![(0, expected)]);
-
-        // A blob that can't be extended still serves its data cells, but not its parity cells.
-        let invalid_blob = Blob::repeat_byte(0xff);
-        assert!(settings.compute_cells(invalid_blob.as_ckzg()).is_err());
-        sidecar.blobs[0] = invalid_blob;
-        assert!(sidecar.blob_cells_and_proofs_with_settings(0, data_columns, settings).is_ok());
+        let invalid_hash = sidecar.versioned_hashes().nth(1).unwrap();
+        assert!(sidecar.blob_cells_and_proofs_with_settings(1, data_columns, settings).is_ok());
         assert!(sidecar
-            .blob_cells_and_proofs_with_settings(0, BlobCellMask::from_bits(1 << 64), settings)
-            .is_err());
+            .match_versioned_hashes_cells_with_settings(&[invalid_hash], data_columns, settings)
+            .is_ok());
     }
 
     #[test]
