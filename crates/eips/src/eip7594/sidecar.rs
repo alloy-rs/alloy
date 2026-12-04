@@ -862,7 +862,17 @@ impl BlobTransactionSidecarEip7594 {
             .into());
         }
 
+        // Ensure there is one blob per commitment, before computing any cell.
         let blobs_len = self.blobs.len();
+        if blobs_len != self.commitments.len() {
+            return Err(c_kzg::Error::MismatchLength(format!(
+                "There are {} blobs and {} commitments",
+                blobs_len,
+                self.commitments.len()
+            ))
+            .into());
+        }
+
         let expected_cell_proofs_len = blobs_len * CELLS_PER_EXT_BLOB;
         if self.cell_proofs.len() != expected_cell_proofs_len {
             return Err(c_kzg::Error::MismatchLength(format!(
@@ -1809,6 +1819,60 @@ mod tests {
         let versioned_hashes = sidecar.versioned_hashes().collect::<Vec<_>>();
 
         sidecar.validate(&versioned_hashes, EnvKzgSettings::Default.get()).unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "kzg")]
+    fn validate_7594_sidecar_rejects_more_blobs_than_commitments() {
+        let settings = EnvKzgSettings::Default.get();
+        let mut sidecar = BlobTransactionSidecarEip7594::try_from_blobs_with_settings(
+            vec![Blob::repeat_byte(0x01)],
+            settings,
+        )
+        .unwrap();
+        let versioned_hashes = sidecar.versioned_hashes().collect::<Vec<_>>();
+
+        // A blob without a commitment, which also has no cells.
+        let invalid_blob = Blob::repeat_byte(0xff);
+        assert!(settings.compute_cells(invalid_blob.as_ckzg()).is_err());
+        sidecar.blobs.push(invalid_blob);
+        sidecar.cell_proofs.extend(core::iter::repeat_n(Bytes48::ZERO, CELLS_PER_EXT_BLOB));
+
+        let err = sidecar.validate(&versioned_hashes, settings).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                BlobTransactionValidationError::KZGError(c_kzg::Error::MismatchLength(ref msg))
+                    if msg == "There are 2 blobs and 1 commitments"
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "kzg")]
+    fn validate_7594_sidecar_rejects_fewer_blobs_than_commitments() {
+        let settings = EnvKzgSettings::Default.get();
+        let mut sidecar = BlobTransactionSidecarEip7594::try_from_blobs_with_settings(
+            vec![Blob::repeat_byte(0x01), Blob::repeat_byte(0x02)],
+            settings,
+        )
+        .unwrap();
+        let versioned_hashes = sidecar.versioned_hashes().collect::<Vec<_>>();
+
+        // Drop the second blob and its cell proofs, but keep its commitment.
+        sidecar.blobs.pop();
+        sidecar.cell_proofs.truncate(CELLS_PER_EXT_BLOB);
+
+        let err = sidecar.validate(&versioned_hashes, settings).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                BlobTransactionValidationError::KZGError(c_kzg::Error::MismatchLength(ref msg))
+                    if msg == "There are 1 blobs and 2 commitments"
+            ),
+            "unexpected error: {err:?}"
+        );
     }
 
     #[test]
