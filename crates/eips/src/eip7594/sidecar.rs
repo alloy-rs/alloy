@@ -928,6 +928,9 @@ impl BlobTransactionSidecarEip7594 {
 
     /// Returns the requested cells and proofs for the blob at `blob_index`, if it exists.
     ///
+    /// If the mask selects only data cells, they are copied from the blob with no KZG work, so a
+    /// blob that can't be extended is still served. A mask with any parity cell fails on it.
+    ///
     /// This uses the default KZG settings.
     #[cfg(feature = "kzg")]
     pub fn blob_cells_and_proofs(
@@ -945,6 +948,9 @@ impl BlobTransactionSidecarEip7594 {
     }
 
     /// Returns the requested cells and proofs for the blob at `blob_index`, if it exists.
+    ///
+    /// If the mask selects only data cells, they are copied from the blob with no KZG work, so a
+    /// blob that can't be extended is still served. A mask with any parity cell fails on it.
     #[cfg(feature = "kzg")]
     pub fn blob_cells_and_proofs_with_settings(
         &self,
@@ -1058,6 +1064,9 @@ impl BlobTransactionSidecarEip7594 {
     ///
     /// This is used for the `engine_getBlobsV4` RPC endpoint of the engine API.
     ///
+    /// If the mask selects only data cells, they are copied from the blobs with no KZG work, so a
+    /// blob that can't be extended is still served. A mask with any parity cell fails on it.
+    ///
     /// This uses the default KZG settings.
     #[cfg(feature = "kzg")]
     pub fn match_versioned_hashes_cells<'a>(
@@ -1080,6 +1089,9 @@ impl BlobTransactionSidecarEip7594 {
     /// Matches versioned hashes and returns (index, [`crate::eip4844::BlobCellsAndProofsV1`])
     /// pairs where index is the position in `versioned_hashes` that matched the versioned hash in
     /// the sidecar.
+    ///
+    /// If the mask selects only data cells, they are copied from the blobs with no KZG work, so a
+    /// blob that can't be extended is still served. A mask with any parity cell fails on it.
     #[cfg(feature = "kzg")]
     pub fn match_versioned_hashes_cells_with_settings<'a>(
         &'a self,
@@ -2148,6 +2160,23 @@ mod tests {
             .unwrap()
             .collect::<Vec<_>>();
         assert_eq!(matches, vec![(0, data_cells)]);
+    }
+
+    #[test]
+    #[cfg(feature = "kzg")]
+    fn blob_data_cells_match_computed_cells() {
+        let mut blob = Blob::ZERO;
+        for (i, element) in blob.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+            element[24..].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+        }
+
+        let computed = EnvKzgSettings::Default.get().compute_cells(blob.as_ckzg()).unwrap();
+        let data_cells = blob_data_cells(&blob);
+        assert_ne!(data_cells[0], data_cells[1]);
+        assert_eq!(data_cells.len(), CELLS_PER_EXT_BLOB / 2);
+        for (data_cell, computed_cell) in data_cells.iter().zip(computed.iter()) {
+            assert_eq!(data_cell, &computed_cell.to_bytes());
+        }
     }
 
     #[test]
