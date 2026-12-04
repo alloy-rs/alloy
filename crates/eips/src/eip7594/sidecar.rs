@@ -981,17 +981,9 @@ impl BlobTransactionSidecarEip7594 {
         cells: &[c_kzg::Cell],
         proofs: &[Bytes48],
     ) -> crate::eip4844::BlobCellsAndProofsV1 {
-        // The response needs two owned vectors, and `count()` exactly matches
-        // `selected_indices()`, so this avoids reallocations while staying simple.
-        let mut blob_cells = Vec::with_capacity(cell_mask.count());
-        let mut selected_proofs = Vec::with_capacity(cell_mask.count());
-        for cell_index in cell_mask.selected_indices() {
-            blob_cells
-                .push(cells.get(cell_index).map(|cell| crate::eip7594::Cell::new(cell.to_bytes())));
-            selected_proofs.push(proofs.get(cell_index).copied());
-        }
-
-        crate::eip4844::BlobCellsAndProofsV1 { blob_cells, proofs: selected_proofs }
+        Self::select_cells_and_proofs(cell_mask, proofs, |cell_index| {
+            cells.get(cell_index).map(|cell| crate::eip7594::Cell::new(cell.to_bytes()))
+        })
     }
 
     /// Returns the requested cells and proofs copied from `blob`, or `None` if `cell_mask` selects
@@ -1006,14 +998,28 @@ impl BlobTransactionSidecarEip7594 {
             return None;
         }
         let data_cells = blob_data_cells(blob);
+        Some(Self::select_cells_and_proofs(cell_mask, proofs, |cell_index| {
+            data_cells.get(cell_index).map(Cell::from)
+        }))
+    }
+
+    /// Returns the cells `cell` gives for the indices `cell_mask` selects, with their proofs.
+    #[cfg(feature = "kzg")]
+    fn select_cells_and_proofs(
+        cell_mask: BlobCellMask,
+        proofs: &[Bytes48],
+        cell: impl Fn(usize) -> Option<Cell>,
+    ) -> crate::eip4844::BlobCellsAndProofsV1 {
+        // The response needs two owned vectors, and `count()` exactly matches
+        // `selected_indices()`, so this avoids reallocations while staying simple.
         let mut blob_cells = Vec::with_capacity(cell_mask.count());
         let mut selected_proofs = Vec::with_capacity(cell_mask.count());
         for cell_index in cell_mask.selected_indices() {
-            blob_cells.push(data_cells.get(cell_index).map(Cell::from));
+            blob_cells.push(cell(cell_index));
             selected_proofs.push(proofs.get(cell_index).copied());
         }
 
-        Some(crate::eip4844::BlobCellsAndProofsV1 { blob_cells, proofs: selected_proofs })
+        crate::eip4844::BlobCellsAndProofsV1 { blob_cells, proofs: selected_proofs }
     }
 
     /// Matches versioned hashes and returns an iterator of (index, [`BlobAndProofV2`]) pairs
@@ -2129,10 +2135,19 @@ mod tests {
         // Data cells are copied from the blob, so even the one that can't be extended serves them.
         let data_columns = BlobCellMask::DATA_COLUMNS;
         let invalid_hash = sidecar.versioned_hashes().nth(1).unwrap();
-        assert!(sidecar.blob_cells_and_proofs_with_settings(1, data_columns, settings).is_ok());
-        assert!(sidecar
+        let data_cells = crate::eip4844::BlobCellsAndProofsV1 {
+            blob_cells: blob_data_cells(&sidecar.blobs[1]).iter().map(|c| Some(c.into())).collect(),
+            proofs: vec![Some(Bytes48::ZERO); CELLS_PER_EXT_BLOB / 2],
+        };
+        assert_eq!(
+            sidecar.blob_cells_and_proofs_with_settings(1, data_columns, settings).unwrap(),
+            Some(data_cells.clone())
+        );
+        let matches = sidecar
             .match_versioned_hashes_cells_with_settings(&[invalid_hash], data_columns, settings)
-            .is_ok());
+            .unwrap()
+            .collect::<Vec<_>>();
+        assert_eq!(matches, vec![(0, data_cells)]);
     }
 
     #[test]
