@@ -43,9 +43,10 @@
 //!
 //! The tracing wire format is still described by an
 //! [execution-apis proposal](https://github.com/ethereum/execution-apis/pull/852), which names the
-//! execution dimension `regularGasUsed`. Alloy serializes `executionGasUsed` and accepts both names
-//! when decoding. Support and historical responses depend on the node; these types decode
-//! responses, they do not enable EIPs.
+//! execution dimension `regularGasUsed` in call and opcode traces. These accept `executionGasUsed`
+//! when decoding. [`StateGasTrace`] retains `executionGasUsed` for its separate tracer response.
+//! Support and historical responses depend on the node; these types decode responses, they do not
+//! enable EIPs.
 
 use serde::{Deserialize, Serialize};
 
@@ -169,8 +170,8 @@ mod tests {
             .unwrap();
             assert_eq!(call.execution_gas_used, Some(alloy_primitives::U256::from(21_000)));
             let encoded = serde_json::to_value(call).unwrap();
-            assert_eq!(encoded["executionGasUsed"], "0x5208");
-            assert!(encoded.get("regularGasUsed").is_none());
+            assert_eq!(encoded["regularGasUsed"], "0x5208");
+            assert!(encoded.get("executionGasUsed").is_none());
 
             // The opcode tracer proposal uses JSON integers; accept quantities as well.
             for value in [serde_json::json!(21_000), serde_json::json!("0x5208")] {
@@ -184,9 +185,72 @@ mod tests {
                 .unwrap();
                 assert_eq!(frame.execution_gas_used, Some(21_000));
                 let encoded = serde_json::to_value(frame).unwrap();
-                assert_eq!(encoded["executionGasUsed"], "0x5208");
-                assert!(encoded.get("regularGasUsed").is_none());
+                assert_eq!(encoded["regularGasUsed"], 21_000);
+                assert!(encoded.get("executionGasUsed").is_none());
             }
+        }
+    }
+
+    #[test]
+    fn default_frame_gas_summary_roundtrip() {
+        for (regular, state, refund) in [(0, 0, 0), (21_000, 97_920, 4_200)] {
+            let expected = serde_json::json!({
+                "failed": false,
+                "gas": regular + state - refund,
+                "returnValue": "0x",
+                "structLogs": [],
+                "regularGasUsed": regular,
+                "stateGasUsed": state,
+                "gasRefund": refund
+            });
+            for quantities in [false, true] {
+                let mut input = expected.clone();
+                if quantities {
+                    for (name, value) in [
+                        ("regularGasUsed", regular),
+                        ("stateGasUsed", state),
+                        ("gasRefund", refund),
+                    ] {
+                        input[name] = serde_json::json!(format!("0x{value:x}"));
+                    }
+                }
+                let trace: GethTrace = serde_json::from_value(input).unwrap();
+                assert!(matches!(trace, GethTrace::Default(_)));
+                assert_eq!(serde_json::to_value(trace).unwrap(), expected);
+            }
+        }
+        assert_eq!(
+            serde_json::to_value(DefaultFrame::default()).unwrap(),
+            serde_json::json!({
+                "failed": false, "gas": 0, "returnValue": "0x", "structLogs": []
+            })
+        );
+    }
+
+    #[test]
+    fn call_frame_state_gas_reservoir_roundtrip() {
+        for reservoir in [None, Some("0x0"), Some("0x17e80")] {
+            let mut expected = serde_json::json!({
+                "type": "CALL",
+                "from": "0x0000000000000000000000000000000000000000",
+                "gas": "0x100000",
+                "gasUsed": "0x0",
+                "input": "0x",
+                "calls": [{
+                    "type": "CALL",
+                    "from": "0x0000000000000000000000000000000000000000",
+                    "gas": "0x10000",
+                    "gasUsed": "0x0",
+                    "input": "0x"
+                }]
+            });
+            if let Some(reservoir) = reservoir {
+                expected["stateGasReservoir"] = serde_json::json!(reservoir);
+                expected["calls"][0]["stateGasReservoir"] = serde_json::json!(reservoir);
+            }
+            let trace: GethTrace = serde_json::from_value(expected.clone()).unwrap();
+            assert!(matches!(trace, GethTrace::CallTracer(_)));
+            assert_eq!(serde_json::to_value(trace).unwrap(), expected);
         }
     }
 
