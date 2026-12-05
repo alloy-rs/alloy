@@ -25,6 +25,7 @@ workspace = true
 alloy-primitives = { workspace = true, features = ["rlp", "serde"] }
 alloy-rpc-types-eth = { workspace = true, features = ["std", "serde"] }
 alloy-serde.workspace = true
+alloy-trie = { workspace = true, optional = true }
 
 serde.workspace = true
 serde_json.workspace = true
@@ -34,3 +35,6 @@ thiserror.workspace = true
 alloy-primitives = { workspace = true, features = ["rlp", "serde"] }
 
 similar-asserts.workspace = true
+
+[features]
+account-ext = ["dep:alloy-trie", "alloy-trie/account-ext", "alloy-trie/serde", "alloy-trie/std"]

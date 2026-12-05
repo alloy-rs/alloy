@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.0](https://github.com/alloy-rs/alloy/releases/tag/v2.7.0) - 2026-12-01
+
+### Bug Fixes
+
+- [provider] Apply fetched chain ID before wallet signs ([#4611](https://github.com/alloy-rs/alloy/issues/4611))
+- [provider] Release CCIP Read batch data before fetching nested requests ([#4606](https://github.com/alloy-rs/alloy/issues/4606))
+- [provider] Reject EIP-1559 fees during explicit legacy gas filling ([#4590](https://github.com/alloy-rs/alloy/issues/4590))
+- [provider] Recheck receipt block hash before confirming watches ([#4603](https://github.com/alloy-rs/alloy/issues/4603))
+- [provider] Enforce minimum blob gas fee estimate ([#4599](https://github.com/alloy-rs/alloy/issues/4599))
+- [provider] Let heartbeat pause once pending tx watchers are dropped ([#4598](https://github.com/alloy-rs/alloy/issues/4598))
+- [provider] Handle multicall block number overflow ([#4591](https://github.com/alloy-rs/alloy/issues/4591))
+- [provider] Bound CCIP Read gateway error messages ([#4592](https://github.com/alloy-rs/alloy/issues/4592))
+- [pubsub] Keep shared subscriptions open until every holder unsubscribes ([#4597](https://github.com/alloy-rs/alloy/issues/4597))
+- [provider] Forward transaction methods in CallBatchProvider and AnvilProvider ([#4583](https://github.com/alloy-rs/alloy/issues/4583))
+- [provider] Return locally signed envelope from FillProvider::sign_transaction ([#4582](https://github.com/alloy-rs/alloy/issues/4582))
+- [provider] Drop heartbeat lookbehind while paused ([#4584](https://github.com/alloy-rs/alloy/issues/4584))
+
+### Documentation
+
+- [provider] Note CacheLayer is not reorg-aware ([#4629](https://github.com/alloy-rs/alloy/issues/4629))
+
 ## [2.6.1](https://github.com/alloy-rs/alloy/releases/tag/v2.6.1) - 2026-11-16
 
 ## [2.6.0](https://github.com/alloy-rs/alloy/releases/tag/v2.6.0) - 2026-11-16

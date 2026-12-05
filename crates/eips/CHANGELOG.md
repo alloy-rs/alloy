@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.0](https://github.com/alloy-rs/alloy/releases/tag/v2.7.0) - 2026-12-01
+
+### Bug Fixes
+
+- [eips] Prevent overflow in next-block excess blob gas ([#4589](https://github.com/alloy-rs/alloy/issues/4589))
+- Forward trie_hash for Extended and Either ([#4581](https://github.com/alloy-rs/alloy/issues/4581))
+
+### Features
+
+- [eips] Add `blob_from_data_cells` ([#4624](https://github.com/alloy-rs/alloy/issues/4624))
+- [eips] Add a cell sidecar for partially available blobs ([#4604](https://github.com/alloy-rs/alloy/issues/4604))
+- [eips] Add BlobCellMask helpers for eth/72 ([#4601](https://github.com/alloy-rs/alloy/issues/4601))
+
+### Performance
+
+- [eips] Fast-path the empty requests hash ([#4621](https://github.com/alloy-rs/alloy/issues/4621))
+
 ## [2.6.1](https://github.com/alloy-rs/alloy/releases/tag/v2.6.1) - 2026-11-16
 
 ## [2.6.0](https://github.com/alloy-rs/alloy/releases/tag/v2.6.0) - 2026-11-16
