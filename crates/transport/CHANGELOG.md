@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.0](https://github.com/alloy-rs/alloy/releases/tag/v2.7.0) - 2026-12-01
+
+### Bug Fixes
+
+- [transport] Mask URL userinfo in connection Debug output ([#4607](https://github.com/alloy-rs/alloy/issues/4607))
+- [transport] Poll inner transports ready in FallbackService ([#4605](https://github.com/alloy-rs/alloy/issues/4605))
+- [transport] Omit Authorization payload from Debug output ([#4596](https://github.com/alloy-rs/alloy/issues/4596))
+
 ## [2.6.1](https://github.com/alloy-rs/alloy/releases/tag/v2.6.1) - 2026-11-16
 
 ## [2.6.0](https://github.com/alloy-rs/alloy/releases/tag/v2.6.0) - 2026-11-16
