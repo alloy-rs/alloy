@@ -162,6 +162,10 @@ async fn unsubscribe_during_resubscribe_keeps_service_alive() {
     frontend.unsubscribe(local_id).unwrap();
     assert!(frontend.get_subscription(local_id).await.is_err());
     second.respond(resub["id"].clone(), json!("0xbbb"));
+    // The server subscription that the resubscription created is cancelled.
+    let unsubscribe = second.recv().await;
+    assert_eq!(unsubscribe["method"], "eth_unsubscribe");
+    assert_eq!(unsubscribe["params"], json!(["0xbbb"]));
 
     let resp = tokio::spawn(frontend.send(request("eth_blockNumber", 2, json!([]))));
     assert_eq!(second.recv().await["method"], "eth_blockNumber");
@@ -301,14 +305,67 @@ async fn identical_subscriptions_share_local_id() {
     let first = subscribe(&frontend, &mut backend, 1, json!(["newHeads"]), "0xaaa").await;
     let mut sub = frontend.get_subscription(first).await.unwrap();
     let second = subscribe(&frontend, &mut backend, 2, json!(["newHeads"]), "0xbbb").await;
+    // The server subscription that the second one replaces is cancelled.
+    let unsubscribe = backend.recv().await;
+    assert_eq!(unsubscribe["method"], "eth_unsubscribe");
+    assert_eq!(unsubscribe["params"], json!(["0xaaa"]));
+    // A response with the routed server ID replaces nothing, so the next request that the
+    // backend receives is a subscribe.
+    subscribe(&frontend, &mut backend, 3, json!(["newHeads"]), "0xbbb").await;
     let other =
-        subscribe(&frontend, &mut backend, 3, json!(["newPendingTransactions"]), "0xccc").await;
+        subscribe(&frontend, &mut backend, 4, json!(["newPendingTransactions"]), "0xccc").await;
     assert_eq!(first, second);
     assert_ne!(first, other);
 
     backend.notify("0xbbb", json!(1));
     assert_eq!(within(sub.recv()).await.unwrap().get(), "1");
     assert!(sub.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn abandoned_subscribe_does_not_cancel_routed_server_id() {
+    let (frontend, _, [mut backend]) = spawn_service().await;
+    let address = "0x00000000000000000000000000000000000000aa";
+    let params = json!(["logs", { "address": address }]);
+    let local_id = subscribe(&frontend, &mut backend, 1, params, "0xaaa").await;
+    let mut sub = frontend.get_subscription(local_id).await.unwrap();
+
+    // The same filter in another spelling has another local ID. Its caller stops waiting.
+    let params = json!(["logs", { "address": address.to_uppercase().replace('X', "x") }]);
+    let abandoned = tokio::spawn(frontend.send(request("eth_subscribe", 2, params)));
+    assert_eq!(backend.recv().await["id"], 2);
+    abandoned.abort();
+    assert!(within(abandoned).await.unwrap_err().is_cancelled());
+    // The backend merges the two filters and repeats the server ID of the live subscription.
+    backend.respond(2, json!("0xaaa"));
+
+    // The service does not cancel it: the next request that the backend receives is this one.
+    let resp = tokio::spawn(frontend.send(request("eth_blockNumber", 3, json!([]))));
+    assert_eq!(backend.recv().await["method"], "eth_blockNumber");
+    backend.respond(3, json!("0x10"));
+    within(resp).await.unwrap().unwrap();
+    backend.notify("0xaaa", json!(1));
+    assert_eq!(within(sub.recv()).await.unwrap().get(), "1");
+
+    // Two callers of one subscribe stop waiting, so the service cancels both server IDs, each
+    // with its own request id.
+    for id in [4, 5] {
+        let abandoned =
+            tokio::spawn(frontend.send(request("eth_subscribe", id, json!(["newHeads"]))));
+        assert_eq!(backend.recv().await["id"], id);
+        abandoned.abort();
+        assert!(within(abandoned).await.unwrap_err().is_cancelled());
+    }
+    backend.respond(4, json!("0xbbb"));
+    backend.respond(5, json!("0xccc"));
+    let mut ids = Vec::new();
+    for server_id in ["0xbbb", "0xccc"] {
+        let unsubscribe = backend.recv().await;
+        assert_eq!(unsubscribe["method"], "eth_unsubscribe");
+        assert_eq!(unsubscribe["params"], json!([server_id]));
+        ids.push(unsubscribe["id"].clone());
+    }
+    assert_ne!(ids[0], ids[1]);
 }
 
 #[tokio::test(start_paused = true)]
