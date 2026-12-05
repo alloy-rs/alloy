@@ -86,10 +86,11 @@ impl<T: PubSubConnect> PubSubService<T> {
                 && (req.is_subscription() || !req.tx.is_closed())
         });
         debug!(count = self.in_flights.len(), "Reissuing pending requests");
-        for (_, in_flight) in self.in_flights.iter() {
-            let msg = in_flight.request.serialized().to_owned();
-            self.dispatch_request(msg)?;
-        }
+        // Requests that exceeded their reissue limit are dropped instead.
+        let to_socket = &self.handle.to_socket;
+        self.in_flights.reissue_or_drain(|msg| {
+            to_socket.send(msg).map(drop).map_err(|_| TransportErrorKind::backend_gone())
+        })?;
 
         // Re-subscribe to all active subscriptions
         debug!(count = self.subs.len(), "Re-starting active subscriptions");
@@ -966,5 +967,69 @@ mod tests {
             let unsub = interface.from_frontend.try_recv().unwrap();
             assert!(unsub.get().contains(&format!(r#""params":["{server_id}"]"#)));
         }
+    }
+
+    /// Mock connector: every reconnect succeeds with a fresh backend, whose
+    /// interface is handed to the test.
+    #[derive(Clone, Debug)]
+    struct ReconnectToNewBackend(mpsc::UnboundedSender<ConnectionInterface>);
+
+    impl PubSubConnect for ReconnectToNewBackend {
+        fn is_local(&self) -> bool {
+            true
+        }
+
+        async fn connect(&self) -> TransportResult<ConnectionHandle> {
+            Err(TransportErrorKind::custom_str("connect is not used in this test"))
+        }
+
+        async fn try_reconnect(&self) -> TransportResult<ConnectionHandle> {
+            let (handle, interface) = ConnectionHandle::new();
+            self.0.send(interface).expect("test should still be running");
+            Ok(handle)
+        }
+    }
+
+    #[tokio::test]
+    async fn poisoned_request_is_drained_after_repeated_reconnects() {
+        let (interfaces_tx, mut interfaces) = mpsc::unbounded_channel();
+        let (handle, interface) = ConnectionHandle::new();
+        interfaces_tx.send(interface).unwrap();
+
+        let (tx, reqs) = mpsc::unbounded_channel();
+        let service = PubSubService {
+            handle,
+            connector: ReconnectToNewBackend(interfaces_tx),
+            reqs,
+            subs: SubscriptionManager::default(),
+            in_flights: RequestManager::default(),
+        };
+        service.spawn();
+
+        let req = Request::new("eth_getLogs", Id::Number(1), ()).serialize().unwrap();
+        let expected = req.serialized().get().to_owned();
+        let (in_flight, rx) = InFlight::new(req, 16);
+        tx.send(PubSubInstruction::Request(in_flight)).unwrap();
+
+        // The initial send plus 3 re-issues each reach a backend, which then dies.
+        for _ in 0..4 {
+            let mut interface = timeout(Duration::from_secs(1), interfaces.recv())
+                .await
+                .expect("service should reconnect")
+                .expect("connector is alive");
+            let dispatched = timeout(Duration::from_secs(1), interface.recv_from_frontend())
+                .await
+                .expect("request should be dispatched")
+                .expect("backend should receive the request");
+            assert_eq!(dispatched.get(), expected);
+            interface.close_with_error();
+        }
+
+        let err = timeout(Duration::from_secs(1), rx)
+            .await
+            .expect("request should resolve within timeout")
+            .expect("oneshot should receive a value, not be dropped")
+            .expect_err("drained request should receive an error");
+        assert!(err.as_transport_err().is_some_and(TransportErrorKind::is_backend_gone));
     }
 }
