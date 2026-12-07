@@ -28,7 +28,6 @@ use core::fmt;
 /// assert_eq!(pooled.hash_slow(), hash);
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TxEip8141WithSidecar<T> {
     /// The canonical EIP-8141 transaction.
     pub tx: TxEip8141,
@@ -41,8 +40,6 @@ pub struct TxEip8141WithSidecar<T> {
 /// Transactions without blob hashes are propagated in their canonical form. Transactions with
 /// blob hashes use the sidecar wrapper.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(untagged))]
 pub enum TxEip8141Variant<T> {
     /// A canonical EIP-8141 transaction without a sidecar.
     TxEip8141(TxEip8141),
@@ -130,6 +127,10 @@ impl<T: Encodable7594 + Send + Sync> Encodable2718 for TxEip8141Variant<T> {
     fn encode_2718(&self, out: &mut dyn BufMut) {
         out.put_u8(FRAME_TX_TYPE);
         self.encode(out);
+    }
+
+    fn trie_hash(&self) -> B256 {
+        self.tx().tx_hash()
     }
 }
 
@@ -221,6 +222,10 @@ impl<T: Encodable7594 + Send + Sync> Encodable2718 for TxEip8141WithSidecar<T> {
     fn encode_2718(&self, out: &mut dyn BufMut) {
         out.put_u8(FRAME_TX_TYPE);
         self.encode(out);
+    }
+
+    fn trie_hash(&self) -> B256 {
+        self.tx.tx_hash()
     }
 }
 

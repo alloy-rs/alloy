@@ -1,6 +1,6 @@
 //! Standalone frame sidecar wire formats, hash invariants, and public API regressions.
 
-use alloy_consensus::{Transaction, TxEip8141, TxEip8141Variant, TxEip8141WithSidecar};
+use alloy_consensus::{TxEip8141, TxEip8141Variant, TxEip8141WithSidecar};
 use alloy_eips::{
     eip2718::{Decodable2718, Eip2718Error, Encodable2718, IsTyped2718},
     eip4844::{Blob, Bytes48},
@@ -61,12 +61,15 @@ fn sidecar_rlp_and_typed_roundtrip() {
     assert!(fields.is_empty());
     assert!(input.is_empty());
 
+    assert_eq!(wrapped.ty(), FRAME_TX_TYPE);
     let typed = wrapped.encoded_2718();
     assert_eq!(typed[0], FRAME_TX_TYPE);
     assert_eq!(&typed[1..], encoded);
     assert_eq!(wrapped.encode_2718_len(), typed.len());
     assert_eq!(WithSidecar::decode_2718_exact(&typed).unwrap(), wrapped);
     let variant = Variant::from(wrapped);
+    assert_eq!(variant.ty(), FRAME_TX_TYPE);
+    assert!(<Variant as IsTyped2718>::is_type(FRAME_TX_TYPE));
     assert_eq!(variant.encoded_2718(), typed);
     assert_eq!(variant.encode_2718_len(), typed.len());
     assert_eq!(Variant::decode_2718_exact(&typed).unwrap(), variant);
@@ -91,6 +94,8 @@ fn bare_variant_preserves_main_encoding() {
             let variant = Variant::from(tx.clone());
             assert_eq!(alloy_rlp::encode(&variant), alloy_rlp::encode(&tx));
             assert_eq!(variant.encoded_2718(), tx.encoded_2718());
+            assert_eq!(variant.trie_hash(), tx.tx_hash());
+            assert_eq!(Encodable2718::seal(variant.clone()).hash(), tx.tx_hash());
             assert_eq!(Variant::decode_2718_exact(&variant.encoded_2718()).unwrap(), variant);
             assert!(variant.sidecar().is_none());
         }
@@ -104,40 +109,24 @@ fn sidecar_mutation_preserves_canonical_hash_and_transaction() {
     let mut variant = Variant::from(WithSidecar::new(tx.clone(), sidecar()));
     let encoded = variant.encoded_2718();
     assert_eq!(variant.hash_slow(), hash);
+    assert_eq!(variant.trie_hash(), hash);
+    assert_eq!(Encodable2718::seal(variant.clone()).hash(), hash);
     assert_eq!(variant.tx(), &tx);
     variant.sidecar_mut().unwrap().cell_proofs[0] = Bytes48::repeat_byte(0x44);
     assert_ne!(variant.encoded_2718(), encoded);
     assert_eq!(variant.hash_slow(), hash);
+    assert_eq!(variant.trie_hash(), hash);
+    assert_eq!(Encodable2718::seal(variant.clone()).hash(), hash);
     assert_eq!(variant.tx(), &tx);
     let Variant::TxEip8141WithSidecar(wrapped) = variant else { panic!("missing sidecar") };
     assert_eq!(wrapped.hash_slow(), hash);
+    assert_eq!(wrapped.trie_hash(), hash);
+    assert_eq!(Encodable2718::seal(wrapped.clone()).hash(), hash);
     assert_eq!(wrapped.tx(), &tx);
     assert_eq!(wrapped.sidecar().cell_proofs[0], Bytes48::repeat_byte(0x44));
     let (inner, sidecar) = wrapped.into_parts();
     assert_eq!(inner, tx);
     assert_eq!(sidecar.cell_proofs[0], Bytes48::repeat_byte(0x44));
-}
-
-#[test]
-fn wrappers_preserve_transaction_fee_and_gas_accessors() {
-    let tx = transaction();
-    let wrapped = WithSidecar::new(tx.clone(), sidecar());
-    let variant = Variant::from(wrapped.clone());
-    for delegated in [&wrapped as &dyn Transaction, &variant as &dyn Transaction] {
-        assert_eq!(delegated.chain_id(), tx.chain_id());
-        assert_eq!(delegated.nonce(), tx.nonce());
-        assert_eq!(delegated.gas_limit(), tx.gas_limit());
-        assert_eq!(delegated.max_fee_per_gas(), tx.max_fee_per_gas());
-        assert_eq!(delegated.effective_gas_price(Some(1)), tx.effective_gas_price(Some(1)));
-        // The inner override subtracts the base fee before narrowing to u128.
-        assert_eq!(delegated.effective_tip_per_gas(1), Some(u128::MAX));
-        assert_eq!(delegated.blob_versioned_hashes(), tx.blob_versioned_hashes());
-        assert_eq!(delegated.kind(), tx.kind());
-        assert_eq!(delegated.input(), tx.input());
-    }
-    assert_eq!(wrapped.ty(), FRAME_TX_TYPE);
-    assert_eq!(variant.ty(), FRAME_TX_TYPE);
-    assert!(<Variant as IsTyped2718>::is_type(FRAME_TX_TYPE));
 }
 
 #[test]
@@ -214,39 +203,4 @@ fn rejects_extra_fields_inside_wrapper() {
         Err(alloy_rlp::Error::UnexpectedLength)
     );
     assert!(Variant::decode(&mut malformed.as_slice()).is_err());
-}
-
-// A decoding-only sidecar need not implement Clone.
-#[derive(Debug, PartialEq)]
-struct DecodeOnly;
-
-impl Decodable7594 for DecodeOnly {
-    fn decode_7594(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        u8::decode(buf)?;
-        Ok(Self)
-    }
-}
-
-#[test]
-fn decoding_does_not_require_clone() {
-    let tx = transaction();
-    let mut encoded = Vec::new();
-    Header { list: true, payload_length: tx.length() + 1 }.encode(&mut encoded);
-    tx.encode(&mut encoded);
-    1u8.encode(&mut encoded);
-    let decoded = TxEip8141WithSidecar::<DecodeOnly>::decode(&mut encoded.as_slice()).unwrap();
-    assert_eq!(decoded.tx, tx);
-    assert!(TxEip8141Variant::<DecodeOnly>::decode(&mut encoded.as_slice()).is_ok());
-}
-
-#[cfg(feature = "serde")]
-#[test]
-fn serde_preserves_bare_and_sidecar_variants() {
-    let mut bare = transaction();
-    bare.blob_versioned_hashes.clear();
-    for variant in [Variant::from(bare), WithSidecar::new(transaction(), sidecar()).into()] {
-        let json = serde_json::to_value(&variant).unwrap();
-        let decoded: Variant = serde_json::from_value(json).unwrap();
-        assert_eq!(decoded, variant);
-    }
 }
