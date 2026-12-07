@@ -1,8 +1,10 @@
 //! Misc types related to the 4844
 
+#[cfg(any(feature = "serde", feature = "ssz"))]
+use crate::eip7594::CELLS_PER_EXT_BLOB;
 use crate::{
     eip4844::{Blob, Bytes48},
-    eip7594::{Cell, CELLS_PER_EXT_BLOB},
+    eip7594::Cell,
 };
 use alloc::{boxed::Box, vec::Vec};
 
@@ -71,7 +73,11 @@ pub struct BlobAndProofV2 {
 impl<'de> serde::Deserialize<'de> for BlobAndProofV2 {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase")]
+        #[serde(
+            rename = "BlobAndProofV2",
+            rename_all = "camelCase",
+            expecting = "struct BlobAndProofV2"
+        )]
         struct Helper {
             blob: Box<Blob>,
             proofs: Vec<Bytes48>,
@@ -152,6 +158,7 @@ pub struct BlobCellsAndProofsV1 {
 impl<'de> serde::Deserialize<'de> for BlobCellsAndProofsV1 {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(serde::Deserialize)]
+        #[serde(rename = "BlobCellsAndProofsV1", expecting = "struct BlobCellsAndProofsV1")]
         struct Helper {
             blob_cells: Vec<Option<Cell>>,
             proofs: Vec<Option<Bytes48>>,
@@ -391,14 +398,22 @@ mod serde_tests {
         let json = serde_json::to_string(&blob_cells_and_proofs).unwrap();
         assert!(json.contains("\"blob_cells\""));
         assert!(!json.contains("\"blobCells\""));
+        assert_eq!(
+            serde_json::from_str::<BlobCellsAndProofsV1>(&json).unwrap(),
+            blob_cells_and_proofs
+        );
     }
 
     #[test]
     fn blob_and_proof_v2_serde_rejects_too_many_proofs() {
-        let value = BlobAndProofV2 {
+        let mut value = BlobAndProofV2 {
             blob: Box::new(Blob::ZERO),
-            proofs: vec![Bytes48::ZERO; CELLS_PER_EXT_BLOB + 1],
+            proofs: vec![Bytes48::ZERO; CELLS_PER_EXT_BLOB],
         };
+        let json = serde_json::to_value(&value).unwrap();
+        assert_eq!(serde_json::from_value::<BlobAndProofV2>(json).unwrap(), value);
+
+        value.proofs.push(Bytes48::ZERO);
         let json = serde_json::to_value(&value).unwrap();
         let err = serde_json::from_value::<BlobAndProofV2>(json).unwrap_err();
         assert!(err.to_string().contains("BlobAndProofV2"));
@@ -406,10 +421,15 @@ mod serde_tests {
 
     #[test]
     fn blob_cells_and_proofs_v1_serde_rejects_too_many_cells() {
-        let value = BlobCellsAndProofsV1 {
-            blob_cells: vec![Some(Cell::ZERO); CELLS_PER_EXT_BLOB + 1],
-            proofs: vec![Some(Bytes48::ZERO); CELLS_PER_EXT_BLOB + 1],
+        let mut value = BlobCellsAndProofsV1 {
+            blob_cells: vec![Some(Cell::ZERO); CELLS_PER_EXT_BLOB],
+            proofs: vec![Some(Bytes48::ZERO); CELLS_PER_EXT_BLOB],
         };
+        let json = serde_json::to_value(&value).unwrap();
+        assert_eq!(serde_json::from_value::<BlobCellsAndProofsV1>(json).unwrap(), value);
+
+        value.blob_cells.push(Some(Cell::ZERO));
+        value.proofs.push(Some(Bytes48::ZERO));
         let json = serde_json::to_value(&value).unwrap();
         let err = serde_json::from_value::<BlobCellsAndProofsV1>(json).unwrap_err();
         assert!(err.to_string().contains("expected at most"));
