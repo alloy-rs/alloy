@@ -138,20 +138,18 @@ pub(super) fn deserialize<'de, D: Deserializer<'de>>(
 mod tests {
     use super::*;
     use crate::geth::GethTrace;
-    use serde_json::json;
 
     #[test]
-    fn reverted_creation_round_trips_and_parity_keeps_its_own_shape() {
-        let frame = json!({
-            "type":"create","action":{"from":Address::ZERO,"gas":"0x20","value":"0x0","init":"0x","creationMethod":"create2"},
-            "result":{"code":"0xab","gasUsed":"0x10"},"error":"execution reverted","subtraces":0,"traceAddress":[],
-            "blockNumber":1,"blockHash":null,"transactionHash":null,"transactionPosition":0
-        });
-        let value = json!([frame]);
-        let trace: GethTrace = serde_json::from_value(value.clone()).unwrap();
+    fn geth_flat_call_tracer_round_trips_reverted_create2_and_exceptional_halt() {
+        // Captured with debug_traceCall at go-ethereum 849a9dfaabc9875c506b10bde7d0c64a3bfa26af.
+        let captured = include_str!("../../test_data/flat_call_tracer/reverted_create2.json");
+        let trace: GethTrace = serde_json::from_str(captured).unwrap();
         let GethTrace::FlatCallTracer(frames) = &trace else { panic!("expected flatCallTracer") };
-        assert_eq!(serde_json::to_value(frames).unwrap()[0]["result"]["output"], "0xab");
-        assert_eq!(serde_json::to_value(trace).unwrap(), value);
+        assert!(frames[0].trace.result.is_none());
+        // Parity exposes the same reverted creation bytes as call output.
+        assert_eq!(serde_json::to_value(frames).unwrap()[1]["result"]["output"], "0xab");
+        let expected: serde_json::Value = serde_json::from_str(captured).unwrap();
+        assert_eq!(serde_json::to_value(trace).unwrap(), expected);
     }
 
     #[test]
