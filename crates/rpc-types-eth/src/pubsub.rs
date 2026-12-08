@@ -1,7 +1,7 @@
 //! Ethereum types for pub-sub
 
 use crate::{Filter, Header, Log, Transaction, TransactionReceipt};
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, string::String, vec::Vec};
 use alloy_primitives::B256;
 use alloy_serde::WithOtherFields;
 
@@ -218,22 +218,7 @@ impl Params {
     /// Creates a new [`Params`] from a [`serde_json::Value`].
     #[cfg(feature = "serde")]
     pub fn from_json_value(v: serde_json::Value) -> Result<Self, serde_json::Error> {
-        // `Params::None` serializes as `[]`
-        if v.is_null() || v.as_array().is_some_and(|params| params.is_empty()) {
-            return Ok(Self::None);
-        }
-
-        if let Some(val) = v.as_bool() {
-            return Ok(val.into());
-        }
-
-        let is_transaction_receipts =
-            v.as_object().is_some_and(|obj| obj.contains_key("transactionHashes"));
-        if is_transaction_receipts {
-            return serde_json::from_value::<TransactionReceiptsParams>(v).map(Into::into);
-        }
-
-        serde_json::from_value::<Filter>(v).map(Into::into)
+        <Self as serde::Deserialize>::deserialize(v)
     }
 }
 
@@ -276,8 +261,81 @@ impl<'a> serde::Deserialize<'a> for Params {
     where
         D: serde::Deserializer<'a>,
     {
-        let v = serde_json::Value::deserialize(deserializer)?;
-        Self::from_json_value(v).map_err(serde::de::Error::custom)
+        use crate::filter::FilterFields;
+        use serde::de::{Error, IgnoredAny, MapAccess, SeqAccess, Unexpected, Visitor};
+
+        struct ParamsVisitor;
+
+        impl<'a> Visitor<'a> for ParamsVisitor {
+            type Value = Params;
+
+            fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                formatter.write_str("a filter object, transaction receipts params, a bool or null")
+            }
+
+            fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
+                Ok(Params::None)
+            }
+
+            fn visit_none<E: Error>(self) -> Result<Self::Value, E> {
+                Ok(Params::None)
+            }
+
+            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: serde::Deserializer<'a>,
+            {
+                deserializer.deserialize_any(self)
+            }
+
+            fn visit_bool<E: Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(Params::Bool(value))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'a>,
+            {
+                // `Params::None` serializes as `[]`.
+                if seq.next_element::<IgnoredAny>()?.is_some() {
+                    return Err(Error::invalid_type(Unexpected::Seq, &self));
+                }
+                Ok(Params::None)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'a>,
+            {
+                // The object is transaction receipts params if it has `transactionHashes`, and a
+                // filter otherwise. The fields of both are read in one pass, because the key
+                // that decides it can come last.
+                let mut filter = FilterFields::default();
+                let mut transaction_hashes = None;
+                let mut unknown = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "transactionHashes" {
+                        if transaction_hashes.is_some() {
+                            return Err(Error::duplicate_field("transactionHashes"));
+                        }
+                        transaction_hashes = Some(map.next_value()?);
+                    } else if !filter.read_value(&key, &mut map)? {
+                        map.next_value::<IgnoredAny>()?;
+                        unknown.get_or_insert(key);
+                    }
+                }
+
+                if let Some(transaction_hashes) = transaction_hashes {
+                    return Ok(TransactionReceiptsParams { transaction_hashes }.into());
+                }
+                if let Some(key) = unknown {
+                    return Err(Error::unknown_field(&key, FilterFields::NAMES));
+                }
+                filter.build().map(Into::into)
+            }
+        }
+
+        deserializer.deserialize_any(ParamsVisitor)
     }
 }
 
@@ -287,6 +345,58 @@ mod tests {
     use alloy_primitives::hex;
     use core::str::FromStr;
     use similar_asserts::assert_eq;
+
+    #[test]
+    fn params_decode_in_one_pass() {
+        const HASH: &str = "0x00000000000000000000000000000000000000000000000000000000000000aa";
+        let hash = B256::from_str(HASH).unwrap();
+        let receipts = |hashes| {
+            Params::TransactionReceipts(TransactionReceiptsParams { transaction_hashes: hashes })
+        };
+
+        // The key that selects transaction receipts params can come first or last, and the other
+        // fields of such an object are ignored.
+        for (json, expected) in [
+            ("[]".to_string(), Params::None),
+            ("false".to_string(), Params::Bool(false)),
+            (r#"{"transactionHashes":null}"#.to_string(), receipts(None)),
+            (format!(r#"{{"transactionHashes":["{HASH}"]}}"#), receipts(Some(vec![hash]))),
+            (
+                format!(r#"{{"fromBlock":"0x1","other":[1],"transactionHashes":["{HASH}"]}}"#),
+                receipts(Some(vec![hash])),
+            ),
+            (
+                format!(r#"{{"transactionHashes":[],"topics":["{HASH}"],"other":{{}}}}"#),
+                receipts(Some(vec![])),
+            ),
+            (
+                format!(r#"{{"topics":[null,"{HASH}"]}}"#),
+                Params::Logs(Box::new(Filter::new().topic1(hash))),
+            ),
+            ("{}".to_string(), Params::Logs(Box::default())),
+        ] {
+            assert_eq!(serde_json::from_str::<Params>(&json).unwrap(), expected, "{json}");
+            let value = serde_json::from_str(&json).unwrap();
+            assert_eq!(Params::from_json_value(value).unwrap(), expected, "{json}");
+        }
+
+        for (json, message) in [
+            ("[1]", "invalid type: sequence"),
+            ("1", "invalid type: integer"),
+            (r#"{"other":1}"#, "unknown field `other`"),
+            (r#"{"other":1,"toBlock":"0x1"}"#, "unknown field `other`"),
+            (r#"{"toBlock":"0x1","toBlock":"0x1"}"#, "duplicate field `toBlock`"),
+            (r#"{"transactionHashes":[],"transactionHashes":[]}"#, "duplicate field"),
+            (r#"{"transactionHashes":[],"topics":1}"#, "invalid type: integer"),
+            (r#"{"blockHash":null,"transactionHashes":["0x12"]}"#, "invalid string length"),
+            // The input ends in the sixth topic criterion. Only a decoder that does not read
+            // the whole object first reports the number of topics.
+            (r#"{"topics":[[],[],[],[],[],["#, "exceeded maximum topics len"),
+        ] {
+            let err = serde_json::from_str::<Params>(json).unwrap_err().to_string();
+            assert!(err.contains(message), "{json}: {err}");
+        }
+    }
 
     #[test]
     fn params_serde() {
