@@ -1506,7 +1506,10 @@ pub trait Provider<N: Network = Ethereum>: Send + Sync {
     async fn sign_transaction(
         &self,
         tx: N::TransactionRequest,
-    ) -> TransportResult<SignTransaction<N::TransactionResponse>> {
+    ) -> TransportResult<SignTransaction<N::TxEnvelope>>
+    where
+        N::TxEnvelope: RpcRecv,
+    {
         self.client().request("eth_signTransaction", (tx,)).await
     }
 

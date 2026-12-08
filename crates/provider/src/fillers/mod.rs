@@ -816,7 +816,10 @@ where
     async fn sign_transaction(
         &self,
         tx: N::TransactionRequest,
-    ) -> TransportResult<SignTransaction<N::TransactionResponse>> {
+    ) -> TransportResult<SignTransaction<N::TxEnvelope>>
+    where
+        N::TxEnvelope: RpcRecv,
+    {
         let tx = self.fill(tx).await?;
         let tx = tx.try_into_request().map_err(TransportError::local_usage)?;
         self.inner.sign_transaction(tx).await

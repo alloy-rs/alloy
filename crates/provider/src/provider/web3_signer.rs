@@ -1,4 +1,5 @@
 use alloy_eips::Decodable2718;
+use alloy_json_rpc::RpcRecv;
 use alloy_network::{Ethereum, Network, TransactionBuilder};
 use alloy_primitives::{Address, Bytes};
 
@@ -50,7 +51,10 @@ impl<P: Provider<N> + Clone, N: Network> Web3Signer<P, N> {
     pub async fn sign_transaction(
         &self,
         mut tx: N::TransactionRequest,
-    ) -> alloy_signer::Result<Bytes> {
+    ) -> alloy_signer::Result<Bytes>
+    where
+        N::TxEnvelope: RpcRecv,
+    {
         // Always overrides the `from` field with the web3 signer's address.
         tx.set_from(self.address);
         self.provider
@@ -65,7 +69,10 @@ impl<P: Provider<N> + Clone, N: Network> Web3Signer<P, N> {
     pub async fn sign_and_decode(
         &self,
         tx: N::TransactionRequest,
-    ) -> alloy_signer::Result<N::TxEnvelope> {
+    ) -> alloy_signer::Result<N::TxEnvelope>
+    where
+        N::TxEnvelope: RpcRecv,
+    {
         let raw = self.sign_transaction(tx).await?;
         N::TxEnvelope::decode_2718(&mut raw.as_ref()).map_err(alloy_signer::Error::other)
     }

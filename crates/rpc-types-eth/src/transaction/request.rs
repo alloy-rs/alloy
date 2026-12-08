@@ -1764,10 +1764,10 @@ pub struct FillTransaction<T = TypedTransaction> {
 /// Response type for `eth_signTransaction`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct SignTransaction<T = Transaction> {
+pub struct SignTransaction<T = TxEnvelope> {
     /// EIP-2718 encoded signed transaction bytes.
     pub raw: Bytes,
-    /// Signed RPC transaction object.
+    /// Signed transaction.
     pub tx: T,
 }
 

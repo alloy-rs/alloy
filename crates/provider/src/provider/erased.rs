@@ -486,7 +486,10 @@ impl<N: Network> Provider<N> for DynProvider<N> {
     async fn sign_transaction(
         &self,
         tx: N::TransactionRequest,
-    ) -> TransportResult<SignTransaction<N::TransactionResponse>> {
+    ) -> TransportResult<SignTransaction<N::TxEnvelope>>
+    where
+        N::TxEnvelope: RpcRecv,
+    {
         self.0.sign_transaction(tx).await
     }
 
