@@ -1037,8 +1037,117 @@ impl<'de> serde::Deserialize<'de> for Filter {
     where
         D: serde::Deserializer<'de>,
     {
-        type RawAddressFilter = ValueOrArray<Option<Address>>;
-        type RawTopicsFilter = Vec<Option<ValueOrArray<Option<B256>>>>;
+        use core::marker::PhantomData;
+        use serde::de::{value::BytesDeserializer, IntoDeserializer};
+
+        /// The values of one address or topic criterion: one value or an array of values.
+        ///
+        /// The values go into the set as they are read. A repeated value or a `null` takes no
+        /// memory, so the size of the set stays within the size of the input.
+        struct Criterion<T: Eq + Hash>(FilterSet<T>);
+
+        impl<'de, T> serde::Deserialize<'de> for Criterion<T>
+        where
+            T: serde::Deserialize<'de> + Eq + Hash,
+        {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                deserializer.deserialize_any(CriterionVisitor(PhantomData))
+            }
+        }
+
+        struct CriterionVisitor<T>(PhantomData<T>);
+
+        impl<'de, T> serde::de::Visitor<'de> for CriterionVisitor<T>
+        where
+            T: serde::Deserialize<'de> + Eq + Hash,
+        {
+            type Value = Criterion<T>;
+
+            fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                formatter.write_str("a value or an array of values")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                T::deserialize(value.into_deserializer()).map(|value| Criterion(value.into()))
+            }
+
+            fn visit_bytes<E>(self, value: &[u8]) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                T::deserialize(BytesDeserializer::new(value)).map(|value| Criterion(value.into()))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut set = HashSet::default();
+                // A `null` in the array makes the criterion match every value.
+                let mut wildcard = false;
+                while let Some(value) = seq.next_element::<Option<T>>()? {
+                    match value {
+                        Some(value) if !wildcard => {
+                            set.insert(value);
+                        }
+                        Some(_) => {}
+                        None => {
+                            wildcard = true;
+                            set = HashSet::default();
+                        }
+                    }
+                }
+                Ok(Criterion(set.into()))
+            }
+        }
+
+        /// The topic criteria of a filter: an array of at most four criteria.
+        struct Topics([Topic; 4]);
+
+        impl<'de> serde::Deserialize<'de> for Topics {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                deserializer.deserialize_seq(TopicsVisitor)
+            }
+        }
+
+        struct TopicsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for TopicsVisitor {
+            type Value = Topics;
+
+            fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                formatter.write_str("an array of at most four topic criteria")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut topics: [Topic; 4] = Default::default();
+                for topic in &mut topics {
+                    match seq.next_element::<Option<Criterion<B256>>>()? {
+                        Some(criterion) => {
+                            *topic = criterion.map(|criterion| criterion.0).unwrap_or_default()
+                        }
+                        None => return Ok(Topics(topics)),
+                    }
+                }
+                // Reject a fifth criterion here, before the rest of the array is read.
+                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(serde::de::Error::custom("exceeded maximum topics len"));
+                }
+                Ok(Topics(topics))
+            }
+        }
 
         struct FilterVisitor;
 
@@ -1056,8 +1165,8 @@ impl<'de> serde::Deserialize<'de> for Filter {
                 let mut from_block: Option<Option<BlockNumberOrTag>> = None;
                 let mut to_block: Option<Option<BlockNumberOrTag>> = None;
                 let mut block_hash: Option<Option<B256>> = None;
-                let mut address: Option<Option<RawAddressFilter>> = None;
-                let mut topics: Option<Option<RawTopicsFilter>> = None;
+                let mut address: Option<Option<Criterion<Address>>> = None;
+                let mut topics: Option<Option<Topics>> = None;
 
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
@@ -1115,22 +1224,8 @@ impl<'de> serde::Deserialize<'de> for Filter {
                     (None, from_block.unwrap_or_default(), to_block.unwrap_or_default())
                 };
 
-                let address = address.flatten().map(|a| a.into()).unwrap_or_default();
-                let topics_vec = topics.flatten().unwrap_or_default();
-
-                // maximum allowed filter len
-                if topics_vec.len() > 4 {
-                    return Err(serde::de::Error::custom("exceeded maximum topics len"));
-                }
-                let mut topics: [Topic; 4] = [
-                    Default::default(),
-                    Default::default(),
-                    Default::default(),
-                    Default::default(),
-                ];
-                for (idx, topic) in topics_vec.into_iter().enumerate() {
-                    topics[idx] = topic.map(|t| t.into()).unwrap_or_default();
-                }
+                let address = address.flatten().map(|address| address.0).unwrap_or_default();
+                let topics = topics.flatten().map(|topics| topics.0).unwrap_or_default();
 
                 let block_option = block_hash
                     .map_or(FilterBlockOption::Range { from_block, to_block }, |block_hash| {
@@ -1917,6 +2012,94 @@ mod tests {
         }
         let null = serde_json::from_str::<ValueOrArray<Option<Address>>>("null").unwrap();
         assert_eq!(null, ValueOrArray::Array(vec![]));
+    }
+
+    #[test]
+    #[cfg(feature = "serde")]
+    fn filter_criteria_decode_like_value_or_array() {
+        const A: &str = r#""0x00000000000000000000000000000000000000aa""#;
+        const B: &str = r#""0x00000000000000000000000000000000000000bb""#;
+        const H: &str = r#""0x00000000000000000000000000000000000000000000000000000000000000aa""#;
+        const I: &str = r#""0x00000000000000000000000000000000000000000000000000000000000000bb""#;
+
+        fn check<T>(key: &str, criterion: &str, decoded: impl Fn(Filter) -> FilterSet<T>)
+        where
+            T: serde::de::DeserializeOwned + Eq + Hash + core::fmt::Debug,
+        {
+            let expected = serde_json::from_str::<ValueOrArray<Option<T>>>(criterion)
+                .map(FilterSet::from)
+                .ok();
+            let filter = match key {
+                "address" => format!(r#"{{"address":{criterion}}}"#),
+                _ => format!(r#"{{"topics":[null,{criterion}]}}"#),
+            };
+            let actual = serde_json::from_str::<Filter>(&filter).map(decoded).ok();
+            assert_eq!(actual, expected, "{filter}");
+        }
+
+        for (a, b) in [(A, B), (H, I)] {
+            let criteria = [
+                "null".to_string(),
+                a.to_string(),
+                "[]".to_string(),
+                "[null]".to_string(),
+                format!("[{a}]"),
+                format!("[{a},{b}]"),
+                format!("[{a},{b},{a},{a}]"),
+                format!("[{a},null,{b}]"),
+                format!("[null,{a},null]"),
+                // Values after a `null` are still checked.
+                format!("[null,{a},\"0x12\"]"),
+                format!("[null,{a},1]"),
+                format!("[{a},[{b}]]"),
+                format!("[[{a}]]"),
+                "\"0x12\"".to_string(),
+                "\"\"".to_string(),
+                "1".to_string(),
+                "true".to_string(),
+                "{}".to_string(),
+                "[1]".to_string(),
+                "[true]".to_string(),
+                "[{}]".to_string(),
+            ];
+            for criterion in &criteria {
+                check::<Address>("address", criterion, |filter| filter.address);
+                check::<B256>("topics", criterion, |filter| {
+                    assert!(filter.topics[0].is_empty());
+                    filter.topics[1].clone()
+                });
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "serde")]
+    fn filter_reads_arrays_as_lists_of_values() {
+        // An array of 20 integers is not one address, although an address decodes from one.
+        let bytes = serde_json::to_string(&[1u8; 20]).unwrap();
+        assert!(serde_json::from_str::<Filter>(&format!(r#"{{"address":{bytes}}}"#)).is_err());
+
+        let filter: Filter =
+            serde_json::from_str(&format!(r#"{{"address":[{bytes},{bytes}]}}"#)).unwrap();
+        assert_eq!(filter.address, FilterSet::from(Address::repeat_byte(1)));
+    }
+
+    #[test]
+    #[cfg(feature = "serde")]
+    fn filter_rejects_fifth_topic_before_reading_the_rest() {
+        let four = r#"{"topics":[[],null,[],null]}"#;
+        assert_eq!(serde_json::from_str::<Filter>(four).unwrap(), Filter::default());
+
+        // The input ends in the middle of the sixth criterion. Only a decoder that stops at the
+        // fifth one reports the number of topics.
+        let truncated = r#"{"topics":[[],null,[],null,[],["#;
+        let err = serde_json::from_str::<Filter>(truncated).unwrap_err();
+        assert!(err.to_string().contains("exceeded maximum topics len"), "{err}");
+
+        let five = r#"{"topics":[null,null,null,null,null]}"#;
+        let err =
+            serde_json::from_value::<Filter>(serde_json::from_str(five).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("exceeded maximum topics len"), "{err}");
     }
 
     #[test]
