@@ -23,6 +23,7 @@ pub use self::{
 
 pub mod call;
 pub mod erc7562;
+mod flat_wire;
 pub mod four_byte;
 pub mod mux;
 pub mod noop;
@@ -216,7 +217,7 @@ pub enum GethTrace {
     /// The response for call tracer
     CallTracer(CallFrame),
     /// The response for the flat call tracer
-    FlatCallTracer(FlatCallFrame),
+    FlatCallTracer(#[serde(with = "flat_wire")] FlatCallFrame),
     /// The response for four byte tracer
     FourByteTracer(FourByteFrame),
     /// The response for pre-state byte tracer
