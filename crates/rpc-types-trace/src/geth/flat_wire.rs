@@ -6,7 +6,7 @@ use crate::parity::{
 };
 use alloy_primitives::{Address, Bytes, B256};
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
-use std::borrow::Cow;
+use std::{borrow::Cow, fmt};
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -113,7 +113,25 @@ pub(super) fn serialize<S: Serializer>(
 pub(super) fn deserialize<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<FlatCallFrame, D::Error> {
-    Vec::<Frame<'_>>::deserialize(deserializer)?.into_iter().map(Frame::into_trace).collect()
+    struct Frames;
+
+    impl<'de> de::Visitor<'de> for Frames {
+        type Value = FlatCallFrame;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an array of flat call frames")
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut frames = Vec::new();
+            while let Some(frame) = seq.next_element::<Frame<'_>>()? {
+                frames.push(frame.into_trace()?);
+            }
+            Ok(frames)
+        }
+    }
+
+    deserializer.deserialize_seq(Frames)
 }
 
 #[cfg(test)]
