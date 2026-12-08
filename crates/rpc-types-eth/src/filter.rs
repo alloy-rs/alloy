@@ -1115,8 +1115,8 @@ mod de {
     ///
     /// The value is decoded from the input directly, so an array that the value decodes from
     /// reaches the value's visitor without being parsed first. The visitor of `FixedBytes` ignores
-    /// the error of its check for an extra byte, such as a trailing comma. [`StrictSeq`] returns
-    /// that error after all.
+    /// the error of its check for an extra byte, such as a trailing comma. [`StrictSeq`] makes the
+    /// value fail after all.
     struct Member<T>(T);
 
     impl<'de, T> serde::Deserialize<'de> for Member<T>
@@ -1161,22 +1161,34 @@ mod de {
         where
             A: SeqAccess<'de>,
         {
-            let mut seq = StrictSeq { seq, error: None };
+            let mut seq = StrictSeq { seq, failed: false };
             let value = T::deserialize(SeqAccessDeserializer::new(&mut seq));
-            match seq.error {
-                Some(error) => Err(error),
-                None => value.map(Member),
+            if seq.failed {
+                return Err(StrictSeq::<A>::error());
             }
+            value.map(Member)
         }
     }
 
-    /// Keeps the first error of the input, even if the visitor that reads the array ignores it.
-    struct StrictSeq<A, E> {
+    /// Records an error of the input, even if the visitor that reads the array ignores it.
+    ///
+    /// The error is replaced with a short one: the error of an element, such as a string where a
+    /// byte is expected, can contain all of the element.
+    struct StrictSeq<A> {
         seq: A,
-        error: Option<E>,
+        failed: bool,
     }
 
-    impl<'de, A> SeqAccess<'de> for StrictSeq<A, A::Error>
+    impl<'de, A> StrictSeq<A>
+    where
+        A: SeqAccess<'de>,
+    {
+        fn error() -> A::Error {
+            A::Error::custom("invalid byte array")
+        }
+    }
+
+    impl<'de, A> SeqAccess<'de> for StrictSeq<A>
     where
         A: SeqAccess<'de>,
     {
@@ -1186,10 +1198,9 @@ mod de {
         where
             S: DeserializeSeed<'de>,
         {
-            self.seq.next_element_seed(seed).map_err(|error| {
-                let copy = A::Error::custom(&error);
-                self.error.get_or_insert(error);
-                copy
+            self.seq.next_element_seed(seed).map_err(|_| {
+                self.failed = true;
+                Self::error()
             })
         }
 
@@ -2219,6 +2230,13 @@ mod tests {
         assert!(serde_json::from_str::<Filter>(&format!(r#"{{"address":[[{bytes},]]}}"#)).is_err());
         let bytes = ["0"; 32].join(",");
         assert!(serde_json::from_str::<Filter>(&format!(r#"{{"topics":[[[{bytes},]]]}}"#)).is_err());
+
+        // The error does not repeat a malformed byte.
+        let long = "a".repeat(4096);
+        let err = serde_json::from_str::<Filter>(&format!(r#"{{"address":[["{long}"]]}}"#))
+            .unwrap_err()
+            .to_string();
+        assert!(err.len() < 100, "{err}");
     }
 
     #[test]
