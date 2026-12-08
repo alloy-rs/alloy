@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -eo pipefail
 
+# The template only needs `[remote.github]` from `cliff.toml`, so skip fetching every PR from the
+# GitHub API: it adds ~15s per crate and exhausts the unauthenticated rate limit mid-release.
+export GIT_CLIFF_OFFLINE=true
+
 run_unless_dry_run() {
     if [ "$DRY_RUN" = "true" ]; then
         echo "skipping due to dry run: $*" >&2

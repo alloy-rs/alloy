@@ -15,6 +15,12 @@ use itertools::{
     Itertools,
 };
 
+#[cfg(feature = "std")]
+use std::sync::{Arc, OnceLock};
+
+#[cfg(feature = "std")]
+mod bloom;
+
 /// A set of values used to filter logs.
 ///
 /// Values in the set are ORed. An empty set is a wildcard and matches every value. When used in a
@@ -28,14 +34,19 @@ use itertools::{
 pub struct FilterSet<T: Eq + Hash> {
     set: HashSet<T>,
 
+    // Only callers requesting the individual 256-byte masks need this cache.
     #[cfg(feature = "std")]
     #[cfg_attr(feature = "serde", serde(skip, default))]
-    bloom_filter: std::sync::OnceLock<BloomFilter>,
+    bloom_filter: OnceLock<Arc<BloomFilter>>,
+
+    #[cfg(feature = "std")]
+    #[cfg_attr(feature = "serde", serde(skip, default))]
+    bloom_matcher: OnceLock<Arc<bloom::BloomMatcher>>,
 }
 
 impl<T: Eq + Hash> PartialEq for FilterSet<T> {
     fn eq(&self, other: &Self) -> bool {
-        // Ignore the lazily initialized `bloom_filter` cache
+        // Ignore the lazily initialized bloom caches.
         self.set == other.set
     }
 }
@@ -56,6 +67,8 @@ impl<T: Eq + Hash> Default for FilterSet<T> {
             set: Default::default(),
             #[cfg(feature = "std")]
             bloom_filter: Default::default(),
+            #[cfg(feature = "std")]
+            bloom_matcher: Default::default(),
         }
     }
 }
@@ -150,11 +163,14 @@ impl<T: Eq + Hash> FilterSet<T> {
         self.set.contains(value)
     }
 
-    /// Drop the bloom filter if it exists. This should be invoked by any
+    /// Drop the bloom caches if initialized. This should be invoked by any
     /// method taking `&mut self`.
     fn unseal(&mut self) {
         #[cfg(feature = "std")]
-        self.bloom_filter.take();
+        {
+            self.bloom_filter.take();
+            self.bloom_matcher.take();
+        }
     }
 
     /// Insert a value into the filter
@@ -178,7 +194,11 @@ impl<T: AsRef<[u8]> + Eq + Hash> FilterSet<T> {
     /// Get a reference to the BloomFilter.
     #[cfg(feature = "std")]
     pub fn bloom_filter_ref(&self) -> &BloomFilter {
-        self.bloom_filter.get_or_init(|| self.make_bloom_filter())
+        if self.is_empty() {
+            static EMPTY: BloomFilter = BloomFilter(Vec::new());
+            return &EMPTY;
+        }
+        self.bloom_filter.get_or_init(|| Arc::new(self.make_bloom_filter()))
     }
 
     /// Returns a list of Bloom (BloomFilter) corresponding to the filter's values
@@ -197,6 +217,23 @@ impl<T: AsRef<[u8]> + Eq + Hash> FilterSet<T> {
     /// Returns a list of Bloom (BloomFilter) corresponding to the filter's values
     fn make_bloom_filter(&self) -> BloomFilter {
         self.set.iter().map(|a| BloomInput::Raw(a.as_ref()).into()).collect::<Vec<Bloom>>().into()
+    }
+
+    /// Tests a nonzero header bloom. An empty set is a wildcard.
+    fn matches_bloom(&self, header: &Bloom) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        #[cfg(feature = "std")]
+        {
+            self.bloom_matcher
+                .get_or_init(|| Arc::new(bloom::BloomMatcher::new(self.iter())))
+                .matches(header)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            self.iter().any(|value| header.contains_input(BloomInput::Raw(value.as_ref())))
+        }
     }
 }
 
@@ -675,9 +712,13 @@ impl Filter {
 
     /// Check whether the provided bloom contains all topics and the address we
     /// wish to filter on.
+    #[inline]
     pub fn matches_bloom(&self, bloom: Bloom) -> bool {
-        self.address_bloom_filter().matches(bloom)
-            && self.topics_bloom_filter().iter().all(|topic_bloom| topic_bloom.matches(bloom))
+        if bloom == Bloom::ZERO {
+            return self.address.is_empty() && !self.has_topics();
+        }
+        self.address.matches_bloom(&bloom)
+            && self.topics.iter().all(|topic| topic.matches_bloom(&bloom))
     }
 
     /// Returns `true` if the filter matches the given topics.
@@ -767,6 +808,12 @@ impl Filter {
         self.matches_topics(log.topics())
     }
 
+    /// Prepares the address and topic constraints for matching many logs against this filter.
+    /// The matcher borrows the filter and allocates no memory.
+    pub fn matcher(&self) -> LogFilterMatcher<'_> {
+        self.into()
+    }
+
     /// Check if a [`crate::Log`] matches the filter. This will check topics,
     /// address, and block option.
     ///
@@ -850,13 +897,15 @@ impl Filter {
             return;
         }
 
+        let matcher = self.matcher();
+
         // Tracks the index of a log in the entire block
         let mut log_index: u64 = 0;
 
         // Iterate over receipts and append matching logs
         for (receipt_idx, (tx_hash, receipt)) in tx_hashes_and_receipts.into_iter().enumerate() {
             for log in receipt.logs() {
-                if self.matches(log) {
+                if matcher.matches(log) {
                     let log = crate::Log {
                         inner: log.clone(),
                         block_hash: Some(block_num_hash.hash),
@@ -932,7 +981,7 @@ impl Filter {
         R: alloy_consensus::TxReceipt<Log = alloy_primitives::Log>,
     {
         FilterReceiptsIter {
-            filter: self,
+            matcher: self.matcher(),
             blocks_iter: receipts.into_iter(),
             current_block: None,
             current_logs: None,
@@ -1171,20 +1220,14 @@ where
 }
 
 #[cfg(feature = "serde")]
-impl<'a, T> serde::Deserialize<'a> for ValueOrArray<T>
+impl<'de, T> serde::Deserialize<'de> for ValueOrArray<T>
 where
-    T: serde::de::DeserializeOwned,
+    T: serde::Deserialize<'de>,
 {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
-        D: serde::Deserializer<'a>,
+        D: serde::Deserializer<'de>,
     {
-        let value = serde_json::Value::deserialize(deserializer)?;
-
-        if value.is_null() {
-            return Ok(Self::Array(Vec::new()));
-        }
-
         #[derive(serde::Deserialize)]
         #[serde(untagged)]
         enum Variadic<T> {
@@ -1192,11 +1235,12 @@ where
             Array(Vec<T>),
         }
 
-        match serde_json::from_value::<Variadic<T>>(value).map_err(|err| {
+        match Option::<Variadic<T>>::deserialize(deserializer).map_err(|err| {
             serde::de::Error::custom(format!("Invalid variadic value or array type: {err}"))
         })? {
-            Variadic::Value(val) => Ok(Self::Value(val)),
-            Variadic::Array(arr) => Ok(Self::Array(arr)),
+            None => Ok(Self::Array(Vec::new())),
+            Some(Variadic::Value(val)) => Ok(Self::Value(val)),
+            Some(Variadic::Array(arr)) => Ok(Self::Array(arr)),
         }
     }
 }
@@ -1513,6 +1557,81 @@ impl FilteredParams {
     }
 }
 
+/// Borrowed address and topic constraints for repeated exact log matching.
+///
+/// Construct this once per receipt scan with [`Filter::matcher`]. Block constraints and bloom
+/// checks can be applied separately using the original [`Filter`].
+#[derive(Clone, Copy, Debug)]
+pub struct LogFilterMatcher<'a> {
+    filter: &'a Filter,
+    address: SetMatcher<'a, Address>,
+    topics: [SetMatcher<'a, B256>; 4],
+    required_topics: usize,
+}
+
+impl<'a> From<&'a Filter> for LogFilterMatcher<'a> {
+    fn from(filter: &'a Filter) -> Self {
+        Self {
+            filter,
+            address: SetMatcher::new(&filter.address),
+            topics: filter.topics.each_ref().map(SetMatcher::new),
+            required_topics: filter
+                .topics
+                .iter()
+                .rposition(|set| !set.is_empty())
+                .map_or(0, |i| i + 1),
+        }
+    }
+}
+
+impl<'a> LogFilterMatcher<'a> {
+    /// Returns the original filter, including its block constraints.
+    pub const fn filter(&self) -> &'a Filter {
+        self.filter
+    }
+
+    /// Returns the same result as [`Filter::matches`] for the log's address and topics.
+    #[inline]
+    pub fn matches(&self, log: &Log) -> bool {
+        let topics = log.topics();
+        self.address.matches(&log.address)
+            && topics.len() >= self.required_topics
+            && topics.len() <= self.topics.len()
+            && self.topics[..self.required_topics]
+                .iter()
+                .zip(topics)
+                .all(|(set, topic)| set.matches(topic))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SetMatcher<'a, T: Eq + Hash> {
+    Any,
+    One(&'a T),
+    Many(&'a FilterSet<T>),
+}
+
+impl<'a, T: Eq + Hash> SetMatcher<'a, T> {
+    fn new(set: &'a FilterSet<T>) -> Self {
+        if set.len() > 1 {
+            Self::Many(set)
+        } else if let Some(value) = set.iter().next() {
+            Self::One(value)
+        } else {
+            Self::Any
+        }
+    }
+
+    #[inline]
+    fn matches(&self, value: &T) -> bool {
+        match self {
+            Self::Any => true,
+            Self::One(single) => *single == value,
+            Self::Many(set) => set.contains(value),
+        }
+    }
+}
+
 /// Iterator that yields logs from receipts that match a filter.
 ///
 /// This iterator processes blocks of receipts, yielding all logs that match
@@ -1523,7 +1642,7 @@ where
     I::Item: IntoIterator<Item = R>,
     R: alloy_consensus::TxReceipt<Log = alloy_primitives::Log>,
 {
-    filter: &'a Filter,
+    matcher: LogFilterMatcher<'a>,
     blocks_iter: I,
     current_block: Option<<I::Item as IntoIterator>::IntoIter>,
     current_logs: Option<alloc::vec::IntoIter<alloy_primitives::Log>>,
@@ -1537,7 +1656,7 @@ where
 {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("FilterReceiptsIter")
-            .field("filter", &self.filter)
+            .field("filter", self.matcher.filter())
             .field("has_current_block", &self.current_block.is_some())
             .field("has_current_logs", &self.current_logs.is_some())
             .finish()
@@ -1557,7 +1676,7 @@ where
             // First, try to return a log from current logs iterator
             if let Some(ref mut logs) = self.current_logs {
                 if let Some(log) = logs.next() {
-                    if self.filter.matches(&log) {
+                    if self.matcher.matches(&log) {
                         return Some(log);
                     }
                     continue;
@@ -1590,6 +1709,34 @@ mod tests {
     #[cfg(feature = "serde")]
     use serde_json::json;
     use similar_asserts::assert_eq;
+
+    #[test]
+    fn prepared_matcher_agrees_with_filter() {
+        let a = B256::with_last_byte(1);
+        let b = B256::with_last_byte(2);
+        let other = B256::ZERO;
+        let addr = Address::with_last_byte(1);
+        let second = Address::with_last_byte(2);
+        for filter in [
+            Filter::new(),
+            Filter::new().address(addr).event_signature(a),
+            Filter::new().address(vec![addr, second]).event_signature(vec![a, b]),
+            Filter::new().topic2(vec![a, b]),
+            Filter::new().topic1(a).topic3(b),
+        ] {
+            let matcher = filter.matcher();
+            for address in [addr, second, Address::ZERO] {
+                for len in 0..=5 {
+                    for bits in 0..3usize.pow(len) {
+                        let topics =
+                            (0..len).map(|pos| [a, b, other][bits / 3usize.pow(pos) % 3]).collect();
+                        let log = Log::new_unchecked(address, topics, Bytes::new());
+                        assert_eq!(matcher.matches(&log), filter.matches(&log));
+                    }
+                }
+            }
+        }
+    }
 
     #[cfg(feature = "serde")]
     fn serialize<T: serde::Serialize>(t: &T) -> serde_json::Value {
@@ -1755,6 +1902,32 @@ mod tests {
         let json = serde_json::to_value(&item).unwrap();
         let deserialized: Item = serde_json::from_value(json).unwrap();
         assert_eq!(item, deserialized);
+    }
+
+    #[test]
+    #[cfg(feature = "serde")]
+    fn filter_rejects_object_valued_addresses_and_topics() {
+        for input in [
+            r#"{"address":{"unexpected":1}}"#,
+            r#"{"address":[{"unexpected":1}]}"#,
+            r#"{"topics":[{"unexpected":1}]}"#,
+            r#"{"topics":[[{"unexpected":1}]]}"#,
+        ] {
+            assert!(serde_json::from_str::<Filter>(input).is_err(), "{input}");
+        }
+        let null = serde_json::from_str::<ValueOrArray<Option<Address>>>("null").unwrap();
+        assert_eq!(null, ValueOrArray::Array(vec![]));
+    }
+
+    #[test]
+    #[cfg(feature = "serde")]
+    fn value_or_array_preserves_map_keys() {
+        use alloc::collections::BTreeMap;
+
+        let input = r#"{"$serde_json::private::RawValue":"metadata"}"#;
+        let expected = serde_json::from_str::<BTreeMap<String, String>>(input).unwrap();
+        let parsed = serde_json::from_str::<ValueOrArray<BTreeMap<String, String>>>(input).unwrap();
+        assert_eq!(parsed, ValueOrArray::Value(expected));
     }
 
     #[test]
@@ -2066,9 +2239,73 @@ mod tests {
         let clone = filter.clone();
 
         // Initializes the address bloom cache of `filter` only
-        let _ = filter.matches_bloom(Bloom::ZERO);
+        let _ = filter.matches_bloom(Bloom::from(BloomInput::Raw(Address::ZERO.as_slice())));
 
         assert_eq!(filter, clone);
+    }
+
+    #[test]
+    fn header_bloom_matches_full_masks() {
+        let address = Address::with_last_byte(42);
+        let address_bloom = Bloom::from(BloomInput::Raw(address.as_slice()));
+        let topics =
+            (0u32..1024).map(|i| B256::left_padding_from(&i.to_be_bytes())).collect::<Vec<_>>();
+        for count in [0, 1, 16, 255, 256, topics.len()] {
+            let filter = Filter::new().address(address).topic3(topics[..count].to_vec());
+            let addresses = filter.address_bloom_filter();
+            let masks = filter.topics_bloom_filter();
+            let reference =
+                |header| addresses.matches(header) && masks.iter().all(|m| m.matches(header));
+
+            for &topic in topics.iter().step_by(31).chain(topics.last()) {
+                let topic_bloom = Bloom::from(BloomInput::Raw(topic.as_slice()));
+                for header in [topic_bloom, topic_bloom | address_bloom] {
+                    assert_eq!(filter.matches_bloom(header), reference(header));
+                }
+            }
+            for header in
+                [Bloom::ZERO, address_bloom, Bloom::repeat_byte(0xff), Bloom::repeat_byte(0x55)]
+            {
+                assert_eq!(filter.matches_bloom(header), reference(header));
+            }
+        }
+        assert!(Filter::new().matches_bloom(Bloom::ZERO));
+        assert!(!Filter::new().topic3(topics[0]).matches_bloom(Bloom::ZERO));
+        assert!(BloomFilter::from(vec![Bloom::ZERO]).matches(Bloom::ZERO));
+    }
+
+    #[test]
+    fn cloned_filters_invalidate_their_own_bloom_caches() {
+        let first = B256::with_last_byte(1);
+        let second = B256::with_last_byte(2);
+        let first_bloom = Bloom::from(BloomInput::Raw(first.as_slice()));
+        let second_bloom = Bloom::from(BloomInput::Raw(second.as_slice()));
+        let original = Filter::new().topic1(first);
+        assert!(original.matches_bloom(first_bloom));
+        assert!(original.topics[1].bloom_filter().matches(first_bloom));
+        let mut changed = original.clone();
+        changed.topics[1].insert(second);
+        assert!(changed.matches_bloom(second_bloom));
+        assert!(changed.topics[1].bloom_filter().matches(second_bloom));
+        changed.topics[1].remove(&first);
+        assert!(!changed.matches_bloom(first_bloom));
+        assert!(!changed.topics[1].bloom_filter().matches(first_bloom));
+        let extended = original.clone().topic1(original.topics[1].clone().extend(second));
+        assert!(extended.matches_bloom(second_bloom));
+        assert!(original.matches_bloom(first_bloom));
+        assert!(!original.matches_bloom(second_bloom));
+    }
+
+    #[test]
+    #[cfg(feature = "std")]
+    fn rejected_headers_leave_unused_sets_uncompiled() {
+        let filter = Filter::new().event_signature(B256::ZERO).topic1(B256::with_last_byte(1));
+        assert!(!filter.matches_bloom(Bloom::ZERO));
+        assert!(filter.topics[0].bloom_matcher.get().is_none());
+        assert!(!filter.matches_bloom(Bloom::from(BloomInput::Raw(Address::ZERO.as_slice()))));
+        assert!(filter.topics[0].bloom_matcher.get().is_some());
+        assert!(filter.topics[1].bloom_matcher.get().is_none());
+        assert!(filter.topics[0].bloom_filter.get().is_none());
     }
 
     #[test]

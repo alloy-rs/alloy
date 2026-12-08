@@ -245,6 +245,9 @@ mod contract {
         /// No resolver found for the given name.
         #[error("ENS resolver not found for name {0:?}")]
         ResolverNotFound(String),
+        /// The name has a resolver, but it has no address record for the name.
+        #[error("ENS name {0:?} has no address record")]
+        AddressNotFound(String),
         /// The name resolves through an ENSIP-10 extended resolver or a parent/wildcard resolver,
         /// so calling `addr`/`text`/`name` on the resolver directly can return incorrect data.
         ///
@@ -357,6 +360,9 @@ mod provider {
         async fn get_reverse_registrar(&self) -> Result<ReverseRegistrarInstance<&P, N>, EnsError>;
 
         /// Performs a forward lookup of an ENS name to an Ethereum address.
+        ///
+        /// Returns [`EnsError::AddressNotFound`] when the resolver returns the zero address, which
+        /// means the name has no address record.
         async fn resolve_name(&self, name: &str) -> Result<Address, EnsError>;
 
         /// Like [`Self::resolve_name`], but follows CCIP Read redirects with `client`.
@@ -474,7 +480,11 @@ mod provider {
         ) -> Result<Address, EnsError> {
             let data = EnsResolver::addrCall { node: namehash(name) }.abi_encode();
             let ret = resolve(self, client, name, data, EnsError::Resolve).await?;
-            Address::abi_decode(&ret).map_err(|_| EnsError::InvalidResponse)
+            let address = Address::abi_decode(&ret).map_err(|_| EnsError::InvalidResponse)?;
+            if address == Address::ZERO {
+                return Err(EnsError::AddressNotFound(name.to_string()));
+            }
+            Ok(address)
         }
 
         async fn resolve_name_for_coin_type(
@@ -678,6 +688,24 @@ mod provider {
                 .await
                 .unwrap();
             assert_eq!(resolved, expected);
+        }
+
+        #[tokio::test]
+        async fn resolve_name_without_address_record_is_an_error() {
+            let output: Bytes = UniversalResolver::resolveCall::abi_encode_returns(
+                &UniversalResolver::resolveReturn {
+                    _0: Address::ZERO.abi_encode().into(),
+                    _1: address!("0x231b0Ee14048e9dCcD1d247744d114a4EB5E8E63"),
+                },
+            )
+            .into();
+
+            let asserter = Asserter::new();
+            asserter.push_success(&output);
+            let provider = ProviderBuilder::new().connect_mocked_client(asserter);
+
+            let err = provider.resolve_name("noaddr.eth").await.unwrap_err();
+            assert!(matches!(err, EnsError::AddressNotFound(name) if name == "noaddr.eth"));
         }
 
         #[test]

@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.0](https://github.com/alloy-rs/alloy/releases/tag/v2.8.0) - 2026-12-08
+
+## [2.7.0](https://github.com/alloy-rs/alloy/releases/tag/v2.7.0) - 2026-12-01
+
+### Bug Fixes
+
+- [engine] Validate V1 blob bundle lengths when decoding SSZ ([#4600](https://github.com/alloy-rs/alloy/issues/4600))
+- [rpc-types-engine] Enforce Cancun REST-SSZ build response bounds ([#4587](https://github.com/alloy-rs/alloy/issues/4587))
+- [rpc-types-engine] Check REST-SSZ list bounds before decoding ([#4586](https://github.com/alloy-rs/alloy/issues/4586))
+- [rpc-types-engine] Saturate JWT exp leeway addition ([#4568](https://github.com/alloy-rs/alloy/issues/4568))
+- [engine] Align SSZ witness types ([#4570](https://github.com/alloy-rs/alloy/issues/4570))
+- [engine] Preserve SSZ blob cell indices ([#4555](https://github.com/alloy-rs/alloy/issues/4555))
+
 ## [2.6.1](https://github.com/alloy-rs/alloy/releases/tag/v2.6.1) - 2026-11-16
 
 ## [2.6.0](https://github.com/alloy-rs/alloy/releases/tag/v2.6.0) - 2026-11-16

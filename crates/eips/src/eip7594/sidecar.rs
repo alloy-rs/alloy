@@ -3,7 +3,7 @@ use crate::{
         Blob, BlobAndProofV2, BlobTransactionSidecar, Bytes48, BYTES_PER_BLOB,
         BYTES_PER_COMMITMENT, BYTES_PER_PROOF,
     },
-    eip7594::{CELLS_PER_EXT_BLOB, EIP_7594_WRAPPER_VERSION},
+    eip7594::{Cell, BYTES_PER_CELL, CELLS_PER_EXT_BLOB, EIP_7594_WRAPPER_VERSION},
 };
 use alloc::vec::Vec;
 use alloy_primitives::{B128, B256};
@@ -601,7 +601,7 @@ impl BlobTransactionSidecarEip7594 {
         settings: &c_kzg::KzgSettings,
     ) -> Result<Self, BlobCellRecoveryError> {
         let cells_per_blob = cell_mask.count();
-        if !commitments.is_empty() && cells_per_blob < CELLS_PER_EXT_BLOB / 2 {
+        if !commitments.is_empty() && !cell_mask.is_recoverable() {
             return Err(BlobCellRecoveryError::InsufficientCells {
                 provided: cells_per_blob,
                 required: CELLS_PER_EXT_BLOB / 2,
@@ -637,7 +637,13 @@ impl BlobTransactionSidecarEip7594 {
             let ckzg_cells = crate::eip7594::Cell::slice_as_ckzg(blob_cells);
             let (recovered_cells, recovered_proofs) =
                 settings.recover_cells_and_kzg_proofs(&cell_indices, ckzg_cells)?;
-            let blob = reconstruct_blob(recovered_cells.as_ref());
+            let recovered = c_kzg::Cell::slice_as_alloy(recovered_cells.as_ref());
+            let blob = blob_from_data_cells(recovered).ok_or(
+                BlobCellRecoveryError::CellCountMismatch {
+                    provided: recovered.len(),
+                    expected: CELLS_PER_EXT_BLOB,
+                },
+            )?;
 
             let commitment = settings.blob_to_kzg_commitment(blob.as_ckzg())?;
             let commitment = Bytes48::from_ckzg(commitment.to_bytes());
@@ -856,7 +862,17 @@ impl BlobTransactionSidecarEip7594 {
             .into());
         }
 
+        // Ensure there is one blob per commitment, before computing any cell.
         let blobs_len = self.blobs.len();
+        if blobs_len != self.commitments.len() {
+            return Err(c_kzg::Error::MismatchLength(format!(
+                "There are {} blobs and {} commitments",
+                blobs_len,
+                self.commitments.len()
+            ))
+            .into());
+        }
+
         let expected_cell_proofs_len = blobs_len * CELLS_PER_EXT_BLOB;
         if self.cell_proofs.len() != expected_cell_proofs_len {
             return Err(c_kzg::Error::MismatchLength(format!(
@@ -922,6 +938,9 @@ impl BlobTransactionSidecarEip7594 {
 
     /// Returns the requested cells and proofs for the blob at `blob_index`, if it exists.
     ///
+    /// If the mask selects only data cells, they are copied from the blob with no KZG work, so a
+    /// blob that can't be extended is still served. A mask with any parity cell fails on it.
+    ///
     /// This uses the default KZG settings.
     #[cfg(feature = "kzg")]
     pub fn blob_cells_and_proofs(
@@ -939,6 +958,9 @@ impl BlobTransactionSidecarEip7594 {
     }
 
     /// Returns the requested cells and proofs for the blob at `blob_index`, if it exists.
+    ///
+    /// If the mask selects only data cells, they are copied from the blob with no KZG work, so a
+    /// blob that can't be extended is still served. A mask with any parity cell fails on it.
     #[cfg(feature = "kzg")]
     pub fn blob_cells_and_proofs_with_settings(
         &self,
@@ -957,6 +979,11 @@ impl BlobTransactionSidecarEip7594 {
         if cell_mask.count() == 0 {
             return Ok(Some(crate::eip4844::BlobCellsAndProofsV1::default()));
         }
+        if let Some(cells_and_proofs) =
+            Self::blob_cells_and_proofs_from_data_cells(cell_mask, blob, proofs)
+        {
+            return Ok(Some(cells_and_proofs));
+        }
 
         let cells = settings.compute_cells(blob.as_ckzg())?;
 
@@ -970,13 +997,41 @@ impl BlobTransactionSidecarEip7594 {
         cells: &[c_kzg::Cell],
         proofs: &[Bytes48],
     ) -> crate::eip4844::BlobCellsAndProofsV1 {
+        Self::select_cells_and_proofs(cell_mask, proofs, |cell_index| {
+            cells.get(cell_index).map(|cell| crate::eip7594::Cell::new(cell.to_bytes()))
+        })
+    }
+
+    /// Returns the requested cells and proofs copied from `blob`, or `None` if `cell_mask` selects
+    /// any parity cell. Data cells are the blob itself, so no KZG work is done.
+    #[cfg(feature = "kzg")]
+    fn blob_cells_and_proofs_from_data_cells(
+        cell_mask: BlobCellMask,
+        blob: &Blob,
+        proofs: &[Bytes48],
+    ) -> Option<crate::eip4844::BlobCellsAndProofsV1> {
+        if !cell_mask.is_subset_of(BlobCellMask::DATA_COLUMNS) {
+            return None;
+        }
+        let data_cells = blob_data_cells(blob);
+        Some(Self::select_cells_and_proofs(cell_mask, proofs, |cell_index| {
+            data_cells.get(cell_index).map(Cell::from)
+        }))
+    }
+
+    /// Returns the cells `cell` gives for the indices `cell_mask` selects, with their proofs.
+    #[cfg(feature = "kzg")]
+    fn select_cells_and_proofs(
+        cell_mask: BlobCellMask,
+        proofs: &[Bytes48],
+        cell: impl Fn(usize) -> Option<Cell>,
+    ) -> crate::eip4844::BlobCellsAndProofsV1 {
         // The response needs two owned vectors, and `count()` exactly matches
         // `selected_indices()`, so this avoids reallocations while staying simple.
         let mut blob_cells = Vec::with_capacity(cell_mask.count());
         let mut selected_proofs = Vec::with_capacity(cell_mask.count());
         for cell_index in cell_mask.selected_indices() {
-            blob_cells
-                .push(cells.get(cell_index).map(|cell| crate::eip7594::Cell::new(cell.to_bytes())));
+            blob_cells.push(cell(cell_index));
             selected_proofs.push(proofs.get(cell_index).copied());
         }
 
@@ -1019,6 +1074,9 @@ impl BlobTransactionSidecarEip7594 {
     ///
     /// This is used for the `engine_getBlobsV4` RPC endpoint of the engine API.
     ///
+    /// If the mask selects only data cells, they are copied from the blobs with no KZG work, so a
+    /// blob that can't be extended is still served. A mask with any parity cell fails on it.
+    ///
     /// This uses the default KZG settings.
     #[cfg(feature = "kzg")]
     pub fn match_versioned_hashes_cells<'a>(
@@ -1041,6 +1099,9 @@ impl BlobTransactionSidecarEip7594 {
     /// Matches versioned hashes and returns (index, [`crate::eip4844::BlobCellsAndProofsV1`])
     /// pairs where index is the position in `versioned_hashes` that matched the versioned hash in
     /// the sidecar.
+    ///
+    /// If the mask selects only data cells, they are copied from the blobs with no KZG work, so a
+    /// blob that can't be extended is still served. A mask with any parity cell fails on it.
     #[cfg(feature = "kzg")]
     pub fn match_versioned_hashes_cells_with_settings<'a>(
         &'a self,
@@ -1072,6 +1133,10 @@ impl BlobTransactionSidecarEip7594 {
 
                 let cells_and_proofs = if cell_mask.count() == 0 {
                     crate::eip4844::BlobCellsAndProofsV1::default()
+                } else if let Some(cells_and_proofs) =
+                    Self::blob_cells_and_proofs_from_data_cells(cell_mask, blob, proofs)
+                {
+                    cells_and_proofs
                 } else if let Some((_, cells_and_proofs)) =
                     cells_and_proofs_by_blob.iter().find(|(index, _)| *index == blob_index)
                 {
@@ -1211,19 +1276,25 @@ impl From<c_kzg::Error> for BlobCellRecoveryError {
     }
 }
 
-#[cfg(feature = "kzg")]
-fn reconstruct_blob(recovered_cells: &[c_kzg::Cell; CELLS_PER_EXT_BLOB]) -> Blob {
-    // `RecoverCells` returns cells in the canonical EIP-7594 order. The first half is the
-    // original blob data; the remaining cells are the extension used for sampling and proofs.
-    // The KZG backend performs the recovery, while this wrapper only materializes the original
-    // blob cells.
-    let mut blob = [0u8; BYTES_PER_BLOB];
-    for (cell_index, cell) in recovered_cells.iter().take(CELLS_PER_EXT_BLOB / 2).enumerate() {
-        let start = cell_index * crate::eip7594::BYTES_PER_CELL;
-        let end = start + crate::eip7594::BYTES_PER_CELL;
-        blob[start..end].copy_from_slice(cell.as_alloy().as_slice());
+/// Returns the data cells of a blob, the first [`CELLS_PER_EXT_BLOB`] / 2 cells of its extension,
+/// without copying them.
+///
+/// The reverse of [`blob_from_data_cells`]. No KZG work is done.
+pub fn blob_data_cells(blob: &Blob) -> &[[u8; BYTES_PER_CELL]] {
+    blob.as_chunks::<BYTES_PER_CELL>().0
+}
+
+/// Joins the first [`CELLS_PER_EXT_BLOB`] / 2 cells of an extended blob, which hold the blob
+/// itself.
+///
+/// Returns `None` if there are fewer cells. No KZG work is done, so the cells aren't checked.
+pub fn blob_from_data_cells(cells: &[Cell]) -> Option<Blob> {
+    let cells = cells.first_chunk::<{ CELLS_PER_EXT_BLOB / 2 }>()?;
+    let mut blob = Blob::ZERO;
+    for (chunk, cell) in blob.as_chunks_mut::<BYTES_PER_CELL>().0.iter_mut().zip(cells) {
+        chunk.copy_from_slice(cell.as_slice());
     }
-    Blob::new(blob)
+    Some(blob)
 }
 
 impl Encodable for BlobTransactionSidecarEip7594 {
@@ -1282,13 +1353,42 @@ impl Decodable7594 for BlobTransactionSidecarEip7594 {
     }
 }
 
-/// Cell indices requested by `engine_getBlobsV4`.
+/// A set of cell indices, one bit per column of an extended blob.
+///
+/// Used for the cells requested by `engine_getBlobsV4` and for the `cell_mask` of eth/72
+/// ([EIP-8070]) announcements, `GetCells` requests and `Cells` responses. Both encode it as a
+/// 16-byte, little-endian bitarray.
+///
+/// # Examples
+///
+/// ```
+/// use alloy_eips::eip7594::BlobCellMask;
+///
+/// let custody = BlobCellMask::from_bits(0b0110);
+/// let received = BlobCellMask::from_bits(0b0011);
+///
+/// assert_eq!(custody.difference(received).bits(), 0b0100);
+/// assert_eq!(custody.union(received).first(2).bits(), 0b0011);
+/// assert!(received.intersection(custody).is_subset_of(custody));
+/// assert!(!custody.is_recoverable());
+/// assert!(BlobCellMask::ALL.is_recoverable());
+/// assert_eq!(BlobCellMask::new(custody.to_b128()), custody);
+/// ```
+///
+/// [EIP-8070]: https://eips.ethereum.org/EIPS/eip-8070
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct BlobCellMask {
     value: u128,
 }
 
 impl BlobCellMask {
+    /// A mask that selects every cell.
+    pub const ALL: Self = Self { value: u128::MAX };
+
+    /// A mask that selects the data cells, the first half of an extended blob, which hold the blob
+    /// itself.
+    pub const DATA_COLUMNS: Self = Self::ALL.first(CELLS_PER_EXT_BLOB / 2);
+
     /// Creates a mask from the Engine API 16-byte, little-endian bitarray.
     /// Cell `i` is selected by bit `i % 8` of byte `i / 8`.
     #[inline]
@@ -1308,16 +1408,70 @@ impl BlobCellMask {
         self.value
     }
 
+    /// Returns the 16-byte, little-endian bitarray, the inverse of [`Self::new`].
+    #[inline]
+    pub const fn to_b128(self) -> B128 {
+        B128::new(self.value.to_le_bytes())
+    }
+
     /// Returns the number of selected cells.
     #[inline]
     pub const fn count(self) -> usize {
         self.value.count_ones() as usize
     }
 
+    /// Returns true if enough cells are selected to rebuild a blob, half of
+    /// [`CELLS_PER_EXT_BLOB`].
+    #[inline]
+    pub const fn is_recoverable(self) -> bool {
+        self.count() >= CELLS_PER_EXT_BLOB / 2
+    }
+
     /// Returns true if the given cell index is selected.
     #[inline]
     pub const fn contains(self, index: usize) -> bool {
         index < CELLS_PER_EXT_BLOB && self.value & (1u128 << index) != 0
+    }
+
+    /// Returns true if every cell selected by `self` is also selected by `other`.
+    #[inline]
+    pub const fn is_subset_of(self, other: Self) -> bool {
+        self.value & !other.value == 0
+    }
+
+    /// Returns the cells selected by `self` or `other`.
+    #[inline]
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self { value: self.value | other.value }
+    }
+
+    /// Returns the cells selected by both `self` and `other`.
+    #[inline]
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self { value: self.value & other.value }
+    }
+
+    /// Returns the cells selected by `self` but not by `other`.
+    #[inline]
+    #[must_use]
+    pub const fn difference(self, other: Self) -> Self {
+        Self { value: self.value & !other.value }
+    }
+
+    /// Returns the `n` lowest selected cells, or all of them if fewer are selected.
+    #[inline]
+    #[must_use]
+    pub const fn first(self, n: usize) -> Self {
+        // Clears the `n` lowest set bits, so `rest` holds the cells past the first `n`.
+        let mut rest = self.value;
+        let mut cleared = 0;
+        while cleared < n && rest != 0 {
+            rest &= rest - 1;
+            cleared += 1;
+        }
+        Self { value: self.value ^ rest }
     }
 
     /// Iterates selected cell indices in ascending order.
@@ -1669,6 +1823,60 @@ mod tests {
 
     #[test]
     #[cfg(feature = "kzg")]
+    fn validate_7594_sidecar_rejects_more_blobs_than_commitments() {
+        let settings = EnvKzgSettings::Default.get();
+        let mut sidecar = BlobTransactionSidecarEip7594::try_from_blobs_with_settings(
+            vec![Blob::repeat_byte(0x01)],
+            settings,
+        )
+        .unwrap();
+        let versioned_hashes = sidecar.versioned_hashes().collect::<Vec<_>>();
+
+        // A blob without a commitment, which also has no cells.
+        let invalid_blob = Blob::repeat_byte(0xff);
+        assert!(settings.compute_cells(invalid_blob.as_ckzg()).is_err());
+        sidecar.blobs.push(invalid_blob);
+        sidecar.cell_proofs.extend(core::iter::repeat_n(Bytes48::ZERO, CELLS_PER_EXT_BLOB));
+
+        let err = sidecar.validate(&versioned_hashes, settings).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                BlobTransactionValidationError::KZGError(c_kzg::Error::MismatchLength(ref msg))
+                    if msg == "There are 2 blobs and 1 commitments"
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "kzg")]
+    fn validate_7594_sidecar_rejects_fewer_blobs_than_commitments() {
+        let settings = EnvKzgSettings::Default.get();
+        let mut sidecar = BlobTransactionSidecarEip7594::try_from_blobs_with_settings(
+            vec![Blob::repeat_byte(0x01), Blob::repeat_byte(0x02)],
+            settings,
+        )
+        .unwrap();
+        let versioned_hashes = sidecar.versioned_hashes().collect::<Vec<_>>();
+
+        // Drop the second blob and its cell proofs, but keep its commitment.
+        sidecar.blobs.pop();
+        sidecar.cell_proofs.truncate(CELLS_PER_EXT_BLOB);
+
+        let err = sidecar.validate(&versioned_hashes, settings).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                BlobTransactionValidationError::KZGError(c_kzg::Error::MismatchLength(ref msg))
+                    if msg == "There are 1 blobs and 2 commitments"
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "kzg")]
     fn compute_cells_for_7594_sidecar() {
         let settings = EnvKzgSettings::Default.get();
         let sidecar = BlobTransactionSidecarEip7594::try_from_blobs_with_settings(
@@ -1982,7 +2190,8 @@ mod tests {
         )
         .unwrap();
         let versioned_hash = sidecar.versioned_hashes().next().unwrap();
-        let cell_mask = BlobCellMask::from_bits(1);
+        // A parity cell, so matched blobs are extended.
+        let cell_mask = BlobCellMask::from_bits(1 << (CELLS_PER_EXT_BLOB / 2));
 
         let invalid_blob = Blob::repeat_byte(0xff);
         assert!(settings.compute_cells(invalid_blob.as_ckzg()).is_err());
@@ -1998,6 +2207,40 @@ mod tests {
             .unwrap()
             .collect::<Vec<_>>();
         assert_eq!(matches, vec![(0, cells_and_proofs)]);
+
+        // Data cells are copied from the blob, so even the one that can't be extended serves them.
+        let data_columns = BlobCellMask::DATA_COLUMNS;
+        let invalid_hash = sidecar.versioned_hashes().nth(1).unwrap();
+        let data_cells = crate::eip4844::BlobCellsAndProofsV1 {
+            blob_cells: blob_data_cells(&sidecar.blobs[1]).iter().map(|c| Some(c.into())).collect(),
+            proofs: vec![Some(Bytes48::ZERO); CELLS_PER_EXT_BLOB / 2],
+        };
+        assert_eq!(
+            sidecar.blob_cells_and_proofs_with_settings(1, data_columns, settings).unwrap(),
+            Some(data_cells.clone())
+        );
+        let matches = sidecar
+            .match_versioned_hashes_cells_with_settings(&[invalid_hash], data_columns, settings)
+            .unwrap()
+            .collect::<Vec<_>>();
+        assert_eq!(matches, vec![(0, data_cells)]);
+    }
+
+    #[test]
+    #[cfg(feature = "kzg")]
+    fn blob_data_cells_match_computed_cells() {
+        let mut blob = Blob::ZERO;
+        for (i, element) in blob.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+            element[24..].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+        }
+
+        let computed = EnvKzgSettings::Default.get().compute_cells(blob.as_ckzg()).unwrap();
+        let data_cells = blob_data_cells(&blob);
+        assert_ne!(data_cells[0], data_cells[1]);
+        assert_eq!(data_cells.len(), CELLS_PER_EXT_BLOB / 2);
+        for (data_cell, computed_cell) in data_cells.iter().zip(computed.iter()) {
+            assert_eq!(data_cell, &computed_cell.to_bytes());
+        }
     }
 
     #[test]
@@ -2008,6 +2251,54 @@ mod tests {
             let mask = BlobCellMask::new(B128::new(bytes));
 
             assert_eq!(mask.selected_indices().collect::<Vec<_>>(), vec![index]);
+            assert_eq!(mask.to_b128(), B128::new(bytes));
         }
+    }
+
+    #[test]
+    fn blob_cell_mask_set_operations() {
+        let a = BlobCellMask::from_bits(0b1100);
+        let b = BlobCellMask::from_bits(0b1010);
+
+        assert_eq!(a.union(b).bits(), 0b1110);
+        assert_eq!(a.intersection(b).bits(), 0b1000);
+        assert_eq!(a.difference(b).bits(), 0b0100);
+        assert!(a.intersection(b).is_subset_of(a));
+        assert!(!a.is_subset_of(b));
+        assert!(BlobCellMask::default().is_subset_of(a));
+        assert!(a.is_subset_of(BlobCellMask::ALL));
+        assert_eq!(BlobCellMask::ALL.count(), CELLS_PER_EXT_BLOB);
+
+        assert_eq!(a.first(0), BlobCellMask::default());
+        assert_eq!(a.first(1).bits(), 0b0100);
+        assert_eq!(a.first(3), a);
+        let half = CELLS_PER_EXT_BLOB / 2;
+        assert_eq!(BlobCellMask::ALL.first(half).bits(), u128::MAX >> half);
+        assert!(BlobCellMask::DATA_COLUMNS.selected_indices().eq(0..half));
+        assert_eq!(BlobCellMask::ALL.first(CELLS_PER_EXT_BLOB), BlobCellMask::ALL);
+    }
+
+    #[test]
+    fn blob_cell_mask_is_recoverable_from_half_of_the_cells() {
+        let half = CELLS_PER_EXT_BLOB / 2;
+        assert!(BlobCellMask::ALL.is_recoverable());
+        assert!(BlobCellMask::ALL.first(half).is_recoverable());
+        assert!(!BlobCellMask::ALL.first(half - 1).is_recoverable());
+        assert!(!BlobCellMask::default().is_recoverable());
+    }
+
+    #[test]
+    fn blob_from_data_cells_joins_the_first_half() {
+        let blob = Blob::repeat_byte(0x11);
+        let mut cells = blob_data_cells(&blob).iter().map(Cell::from).collect::<Vec<_>>();
+        assert_eq!(cells.len(), CELLS_PER_EXT_BLOB / 2);
+        assert_eq!(blob_from_data_cells(&cells), Some(blob));
+        assert_eq!(blob_from_data_cells(&cells[..CELLS_PER_EXT_BLOB / 2 - 1]), None);
+
+        cells[1] = Cell::repeat_byte(0x22);
+        cells.resize(CELLS_PER_EXT_BLOB, Cell::repeat_byte(0x33));
+        let mut expected = blob;
+        expected[BYTES_PER_CELL..2 * BYTES_PER_CELL].fill(0x22);
+        assert_eq!(blob_from_data_cells(&cells), Some(expected));
     }
 }

@@ -1787,7 +1787,14 @@ pub trait Provider<N: Network = Ethereum>: Send + Sync {
         GetSubscription::new(self.weak_client(), rpc_call)
     }
 
-    /// Cancels a subscription given the subscription ID.
+    /// Releases one subscribe call's hold on a subscription.
+    ///
+    /// Identical subscribe requests, including the provider's internal `newHeads`
+    /// subscription, share one ID and one stream. The server subscription is cancelled
+    /// and the stream ends only after every subscribe call for that ID has unsubscribed,
+    /// so call this once per subscribe call and drop your own stream to stop receiving.
+    /// A subscribe call whose stream was dropped without unsubscribing, or that was
+    /// cancelled after the server responded, still counts as a holder.
     #[cfg(feature = "pubsub")]
     async fn unsubscribe(&self, id: B256) -> TransportResult<()> {
         self.root().unsubscribe(id)
@@ -1908,23 +1915,28 @@ impl<N: Network> Provider<N> for RootProvider<N> {
         &self,
         config: PendingTransactionConfig,
     ) -> Result<PendingTransaction, PendingTransactionError> {
-        let block_number =
+        let inclusion =
             if let Some(receipt) = self.get_transaction_receipt(*config.tx_hash()).await? {
                 // The transaction is already confirmed.
                 if config.required_confirmations() <= 1 {
                     return Ok(PendingTransaction::ready(*config.tx_hash()));
                 }
                 // Transaction has custom confirmations, so let the heart know about its block
-                // number and let it handle the situation.
-                receipt.block_number()
+                // number and let it handle the situation. The block hash is rechecked at the end.
+                receipt.block_hash_num()
             } else {
                 None
             };
 
-        self.get_heart()
-            .watch_tx(config, block_number)
+        let pending = self
+            .get_heart()
+            .watch_tx(config.clone(), inclusion.map(|inclusion| inclusion.number))
             .await
-            .map_err(|_| PendingTransactionError::FailedToRegister)
+            .map_err(|_| PendingTransactionError::FailedToRegister)?;
+        Ok(match inclusion {
+            Some(inclusion) => pending.recheck_inclusion(self.clone(), config, inclusion),
+            None => pending,
+        })
     }
 }
 
@@ -2718,7 +2730,8 @@ mod tests {
 
     #[tokio::test]
     async fn capture_anvil_logs() {
-        let mut anvil = Anvil::new().keep_stdout().spawn();
+        // Anvil only logs RPC method names with `-v` since foundry-rs/foundry#18968.
+        let mut anvil = Anvil::new().arg("-v").keep_stdout().spawn();
 
         let provider = ProviderBuilder::new().connect_http(anvil.endpoint_url());
 
