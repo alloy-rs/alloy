@@ -335,7 +335,7 @@ impl<T: Encodable2718> Encodable2718 for Sealed<T> {
     }
 
     fn trie_hash(&self) -> B256 {
-        self.hash()
+        self.inner().trie_hash()
     }
 }
 
