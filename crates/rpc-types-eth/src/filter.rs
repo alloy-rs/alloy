@@ -1031,123 +1031,130 @@ impl serde::Serialize for Filter {
     }
 }
 
+/// Decoding of the fields of a [`Filter`].
+#[cfg(feature = "serde")]
+mod de {
+    use super::*;
+    use core::marker::PhantomData;
+    use serde::de::{value::BytesDeserializer, IntoDeserializer};
+
+    /// The values of one address or topic criterion: one value or an array of values.
+    ///
+    /// The values go into the set as they are read. A repeated value or a `null` takes no
+    /// memory, so the size of the set stays within the size of the input.
+    pub(super) struct Criterion<T: Eq + Hash>(pub(super) FilterSet<T>);
+
+    impl<'de, T> serde::Deserialize<'de> for Criterion<T>
+    where
+        T: serde::Deserialize<'de> + Eq + Hash,
+    {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(CriterionVisitor(PhantomData))
+        }
+    }
+
+    struct CriterionVisitor<T>(PhantomData<T>);
+
+    impl<'de, T> serde::de::Visitor<'de> for CriterionVisitor<T>
+    where
+        T: serde::Deserialize<'de> + Eq + Hash,
+    {
+        type Value = Criterion<T>;
+
+        fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            formatter.write_str("a value or an array of values")
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            T::deserialize(value.into_deserializer()).map(|value| Criterion(value.into()))
+        }
+
+        fn visit_bytes<E>(self, value: &[u8]) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            T::deserialize(BytesDeserializer::new(value)).map(|value| Criterion(value.into()))
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut set = HashSet::default();
+            // A `null` in the array makes the criterion match every value.
+            let mut wildcard = false;
+            while let Some(value) = seq.next_element::<Option<T>>()? {
+                match value {
+                    Some(value) if !wildcard => {
+                        set.insert(value);
+                    }
+                    Some(_) => {}
+                    None => {
+                        wildcard = true;
+                        set = HashSet::default();
+                    }
+                }
+            }
+            Ok(Criterion(set.into()))
+        }
+    }
+
+    /// The topic criteria of a filter: an array of at most four criteria.
+    pub(super) struct Topics(pub(super) [Topic; 4]);
+
+    impl<'de> serde::Deserialize<'de> for Topics {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_seq(TopicsVisitor)
+        }
+    }
+
+    struct TopicsVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for TopicsVisitor {
+        type Value = Topics;
+
+        fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            formatter.write_str("an array of at most four topic criteria")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut topics: [Topic; 4] = Default::default();
+            for topic in &mut topics {
+                match seq.next_element::<Option<Criterion<B256>>>()? {
+                    Some(criterion) => {
+                        *topic = criterion.map(|criterion| criterion.0).unwrap_or_default()
+                    }
+                    None => return Ok(Topics(topics)),
+                }
+            }
+            // Reject a fifth criterion here, before the rest of the array is read.
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(serde::de::Error::custom("exceeded maximum topics len"));
+            }
+            Ok(Topics(topics))
+        }
+    }
+}
+
 #[cfg(feature = "serde")]
 impl<'de> serde::Deserialize<'de> for Filter {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        use core::marker::PhantomData;
-        use serde::de::{value::BytesDeserializer, IntoDeserializer};
-
-        /// The values of one address or topic criterion: one value or an array of values.
-        ///
-        /// The values go into the set as they are read. A repeated value or a `null` takes no
-        /// memory, so the size of the set stays within the size of the input.
-        struct Criterion<T: Eq + Hash>(FilterSet<T>);
-
-        impl<'de, T> serde::Deserialize<'de> for Criterion<T>
-        where
-            T: serde::Deserialize<'de> + Eq + Hash,
-        {
-            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-            where
-                D: serde::Deserializer<'de>,
-            {
-                deserializer.deserialize_any(CriterionVisitor(PhantomData))
-            }
-        }
-
-        struct CriterionVisitor<T>(PhantomData<T>);
-
-        impl<'de, T> serde::de::Visitor<'de> for CriterionVisitor<T>
-        where
-            T: serde::Deserialize<'de> + Eq + Hash,
-        {
-            type Value = Criterion<T>;
-
-            fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                formatter.write_str("a value or an array of values")
-            }
-
-            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                T::deserialize(value.into_deserializer()).map(|value| Criterion(value.into()))
-            }
-
-            fn visit_bytes<E>(self, value: &[u8]) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                T::deserialize(BytesDeserializer::new(value)).map(|value| Criterion(value.into()))
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-            where
-                A: serde::de::SeqAccess<'de>,
-            {
-                let mut set = HashSet::default();
-                // A `null` in the array makes the criterion match every value.
-                let mut wildcard = false;
-                while let Some(value) = seq.next_element::<Option<T>>()? {
-                    match value {
-                        Some(value) if !wildcard => {
-                            set.insert(value);
-                        }
-                        Some(_) => {}
-                        None => {
-                            wildcard = true;
-                            set = HashSet::default();
-                        }
-                    }
-                }
-                Ok(Criterion(set.into()))
-            }
-        }
-
-        /// The topic criteria of a filter: an array of at most four criteria.
-        struct Topics([Topic; 4]);
-
-        impl<'de> serde::Deserialize<'de> for Topics {
-            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-            where
-                D: serde::Deserializer<'de>,
-            {
-                deserializer.deserialize_seq(TopicsVisitor)
-            }
-        }
-
-        struct TopicsVisitor;
-
-        impl<'de> serde::de::Visitor<'de> for TopicsVisitor {
-            type Value = Topics;
-
-            fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                formatter.write_str("an array of at most four topic criteria")
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-            where
-                A: serde::de::SeqAccess<'de>,
-            {
-                let mut topics: [Topic; 4] = Default::default();
-                for topic in &mut topics {
-                    match seq.next_element::<Option<Criterion<B256>>>()? {
-                        Some(criterion) => {
-                            *topic = criterion.map(|criterion| criterion.0).unwrap_or_default()
-                        }
-                        None => return Ok(Topics(topics)),
-                    }
-                }
-                // Reject a fifth criterion here, before the rest of the array is read.
-                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
-                    return Err(serde::de::Error::custom("exceeded maximum topics len"));
-                }
-                Ok(Topics(topics))
-            }
-        }
+        use de::{Criterion, Topics};
 
         struct FilterVisitor;
 
