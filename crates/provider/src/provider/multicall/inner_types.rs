@@ -49,10 +49,11 @@ pub trait MulticallItem {
 pub struct CallItemBuilder;
 
 impl CallItemBuilder {
-    /// Create a new [`CallItem`] instance.
+    /// Create a new [`CallItem`] instance from a [`MulticallItem`], keeping its target, input
+    /// and value.
     #[expect(clippy::new_ret_no_self)]
     pub fn new<Item: MulticallItem>(item: Item) -> CallItem<Item::Decoder> {
-        CallItem::new(item.target(), item.input())
+        CallItem::<Item::Decoder>::from(item)
     }
 }
 
