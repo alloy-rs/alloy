@@ -2725,7 +2725,8 @@ mod tests {
 
     #[tokio::test]
     async fn capture_anvil_logs() {
-        let mut anvil = Anvil::new().keep_stdout().spawn();
+        // Anvil only logs RPC method names with `-v` since foundry-rs/foundry#18968.
+        let mut anvil = Anvil::new().arg("-v").keep_stdout().spawn();
 
         let provider = ProviderBuilder::new().connect_http(anvil.endpoint_url());
 

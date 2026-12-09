@@ -30,8 +30,8 @@ mod tests {
     use super::*;
     use alloy_primitives::{address, hex, U256};
     use alloy_provider::{
-        ext::AnvilApi, CallItem, Failure, MulticallBuilder, Provider, ProviderBuilder,
-        MULTICALL3_ADDRESS,
+        ext::AnvilApi, CallItem, CallItemBuilder, Failure, MulticallBuilder, Provider,
+        ProviderBuilder, MULTICALL3_ADDRESS,
     };
     use alloy_rpc_types_eth::BlockId;
     use alloy_sol_types::sol;
@@ -260,6 +260,22 @@ mod tests {
         assert_eq!(c1.unwrap(), U256::ZERO);
         assert!(inc.is_err_and(|failure| matches!(failure, Failure { idx: 1, return_data: _ })));
         assert_eq!(c2.unwrap(), U256::ZERO);
+
+        // `CallItemBuilder::new` keeps the value set on the call builder.
+        let increment_call =
+            CallItemBuilder::new(payable_counter.increment().value(U256::from(100)));
+
+        let multicall = provider
+            .multicall()
+            .add(payable_counter.counter())
+            .add_call(increment_call)
+            .add(payable_counter.counter());
+
+        let (c1, inc, c2) = multicall.aggregate3_value().await.unwrap();
+
+        assert_eq!(c1.unwrap(), U256::ZERO);
+        assert!(inc.is_ok());
+        assert_eq!(c2.unwrap(), U256::from(1));
     }
 
     #[tokio::test]
@@ -294,5 +310,142 @@ mod tests {
 
         assert_eq!(res.len(), 1);
         assert!(matches!(res[0].clone().unwrap_err(), Failure { idx: 0, return_data: _ }));
+    }
+
+    #[tokio::test]
+    async fn test_nested_dynamic_in_tuple() {
+        let (provider, token) = setup().await;
+        let token2 = *Token::deploy(&provider).await.unwrap().address();
+        let erc20 = Token::new(token, &provider);
+        let erc20_2 = Token::new(token2, &provider);
+        let owner = address!("d8dA6BF26964aF9D7eEd9e03E53415D37aA96045");
+
+        // Two dynamic multicalls nested inside a single tuple multicall, executed in one request.
+        let supplies_inner =
+            provider.multicall().dynamic().extend(vec![erc20.totalSupply(), erc20_2.totalSupply()]);
+        let balances_inner = provider
+            .multicall()
+            .dynamic()
+            .extend(vec![erc20.balanceOf(owner), erc20_2.balanceOf(owner)]);
+
+        let (supplies, balances) = provider
+            .multicall()
+            .add_nested(supplies_inner, false)
+            .add_nested(balances_inner, false)
+            .aggregate()
+            .await
+            .unwrap();
+
+        assert_eq!(supplies.len(), 2);
+        assert_eq!(balances.len(), 2);
+
+        // Cross-check against the equivalent separate dynamic multicalls.
+        let supplies_ref = provider
+            .multicall()
+            .dynamic()
+            .extend(vec![erc20.totalSupply(), erc20_2.totalSupply()])
+            .aggregate()
+            .await
+            .unwrap();
+        assert_eq!(supplies, supplies_ref);
+    }
+
+    #[tokio::test]
+    async fn test_nested_tuple_in_dynamic() {
+        let (provider, token) = setup().await;
+        let token2 = *Token::deploy(&provider).await.unwrap().address();
+        let erc20 = Token::new(token, &provider);
+        let erc20_2 = Token::new(token2, &provider);
+
+        // A tuple multicall nested inside a dynamic multicall: one (totalSupply, balanceOf) tuple
+        // per token, all fetched in a single request.
+        let owner = address!("d8dA6BF26964aF9D7eEd9e03E53415D37aA96045");
+        let tuple = provider.multicall().add(erc20.totalSupply()).add(erc20.balanceOf(owner));
+        let tuple_2 = provider.multicall().add(erc20_2.totalSupply()).add(erc20_2.balanceOf(owner));
+
+        let results = provider
+            .multicall()
+            .dynamic_nested()
+            .extend_nested_dynamic(vec![tuple, tuple_2], false)
+            .aggregate()
+            .await
+            .unwrap();
+
+        assert_eq!(results.len(), 2);
+        // Each entry is the inner tuple's success returns: (totalSupplyReturn, balanceReturn).
+        let (supply, balance) = &results[0];
+
+        // Cross-check the first tuple against a standalone tuple multicall.
+        let (supply_ref, balance_ref) = provider
+            .multicall()
+            .add(erc20.totalSupply())
+            .add(erc20.balanceOf(owner))
+            .aggregate()
+            .await
+            .unwrap();
+        assert_eq!(supply, &supply_ref);
+        assert_eq!(balance, &balance_ref);
+    }
+
+    #[tokio::test]
+    async fn test_nested_allow_failure_inner_index() {
+        let (provider, token) = setup().await;
+        let dummy = deploy_dummy(provider.clone()).await;
+        let erc20 = Token::new(token, &provider);
+
+        // Inner tuple multicall with a failing-but-allowed call at inner index 1.
+        let inner =
+            provider.multicall().add(erc20.totalSupply()).add_call(dummy.fail().into_call(true));
+
+        // Outer tuple multicall, nested, fallible aggregation.
+        let (nested_res,) =
+            provider.multicall().add_nested(inner, false).aggregate3().await.unwrap();
+
+        // The nested call itself succeeded (inner aggregate3 did not revert), so we get the inner
+        // results, with the failure indexed relative to the inner builder.
+        let (ts, fail) = nested_res.unwrap();
+        assert!(ts.is_ok());
+        assert!(matches!(fail.unwrap_err(), Failure { idx: 1, return_data: _ }));
+    }
+
+    #[tokio::test]
+    async fn test_nested_allow_failure_outer_index() {
+        let (provider, token) = setup().await;
+        let dummy = deploy_dummy(provider.clone()).await;
+        let erc20 = Token::new(token, &provider);
+
+        // The inner call does not allow failure, so the inner aggregate3 reverts.
+        let ok_inner = provider.multicall().add(erc20.totalSupply());
+        let failing_inner = provider.multicall().add(dummy.fail());
+
+        // The nested entry allows failure, so the outer batch still succeeds and reports the
+        // failure at the outer index.
+        let (ok, failed) = provider
+            .multicall()
+            .add_nested(ok_inner, false)
+            .add_nested(failing_inner, true)
+            .aggregate3()
+            .await
+            .unwrap();
+
+        assert!(ok.unwrap().0.is_ok());
+        assert!(matches!(failed.unwrap_err(), Failure { idx: 1, return_data: _ }));
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "nested multicall builders do not support payable/value calls")]
+    async fn test_nested_rejects_value() {
+        let provider = ProviderBuilder::new().connect_anvil();
+
+        let inner_with_value = provider.multicall().add_call(
+            CallItem::<PayableCounter::incrementCall>::new(
+                address!("d8dA6BF26964aF9D7eEd9e03E53415D37aA96045"),
+                PayableCounter::incrementCall {}.abi_encode().into(),
+            )
+            .value(U256::from(1)),
+        );
+
+        // Should panic: nested builders cannot carry value.
+        let _ = provider.multicall().add_nested(inner_with_value, false);
     }
 }

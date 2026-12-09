@@ -2,15 +2,41 @@
 
 use crate::geth::{GethDebugTracerConfig, GethDebugTracerType, GethTrace};
 use alloy_primitives::map::HashMap;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
 /// A `muxTracer` config that contains the configuration for running multiple tracers in one go.
+///
+/// Serializes tracers in ascending key order.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MuxConfig(pub HashMap<GethDebugTracerType, Option<GethDebugTracerConfig>>);
+pub struct MuxConfig(
+    #[serde(serialize_with = "serialize_sorted")]
+    pub  HashMap<GethDebugTracerType, Option<GethDebugTracerConfig>>,
+);
 
 /// A `muxTracer` frame response that contains the results of multiple tracers
+///
+/// Serializes tracer results in ascending key order, like geth.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MuxFrame(pub HashMap<GethDebugTracerType, GethTrace>);
+pub struct MuxFrame(
+    #[serde(serialize_with = "serialize_sorted")] pub HashMap<GethDebugTracerType, GethTrace>,
+);
+
+/// Serializes the map with keys sorted by their serialized name.
+///
+/// geth's JSON encoder sorts map keys, so this makes the output deterministic and identical to
+/// geth's, instead of following the randomized iteration order of the [`HashMap`].
+fn serialize_sorted<S, V>(
+    map: &HashMap<GethDebugTracerType, V>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+    V: Serialize,
+{
+    let mut entries = map.iter().collect::<Vec<_>>();
+    entries.sort_unstable_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+    serializer.collect_map(entries)
+}
 
 #[cfg(test)]
 mod tests {
@@ -79,6 +105,35 @@ mod tests {
             serde_json::to_string(&opts).unwrap(),
             r#"{"tracer":"muxTracer","tracerConfig":{"4byteTracer":null,"callTracer":{"onlyTopCall":true,"withLog":true},"prestateTracer":{"diffMode":true},"{ js_tracer_code }":null}}"#,
         );
+    }
+
+    #[test]
+    fn test_serialize_mux_frame_sorted() {
+        let keys = [
+            GethDebugTracerType::JsTracer("{ js_tracer_code }".into()),
+            GethDebugBuiltInTracerType::StateGasTracer.into(),
+            GethDebugBuiltInTracerType::PreStateTracer.into(),
+            GethDebugBuiltInTracerType::NoopTracer.into(),
+            GethDebugBuiltInTracerType::MuxTracer.into(),
+            GethDebugBuiltInTracerType::FlatCallTracer.into(),
+            GethDebugBuiltInTracerType::Erc7562Tracer.into(),
+            GethDebugBuiltInTracerType::CallTracer.into(),
+            GethDebugBuiltInTracerType::FourByteTracer.into(),
+            GethDebugTracerType::JsTracer("(js_tracer_code)".into()),
+        ];
+        let expected = r#"{"(js_tracer_code)":0,"4byteTracer":0,"callTracer":0,"erc7562Tracer":0,"flatCallTracer":0,"muxTracer":0,"noopTracer":0,"prestateTracer":0,"stateGasTracer":0,"{ js_tracer_code }":0}"#;
+
+        // Insertion order and the map's hasher must not affect the output.
+        for rotation in 0..keys.len() {
+            let mut keys = keys.clone();
+            keys.rotate_left(rotation);
+            let frame =
+                MuxFrame(keys.iter().cloned().map(|key| (key, GethTrace::JS(0.into()))).collect());
+            assert_eq!(serde_json::to_string(&frame).unwrap(), expected);
+
+            let config = MuxConfig(keys.into_iter().map(|key| (key, None)).collect());
+            assert_eq!(serde_json::to_string(&config).unwrap(), expected.replace('0', "null"));
+        }
     }
 
     #[test]

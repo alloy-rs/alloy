@@ -1031,14 +1031,311 @@ impl serde::Serialize for Filter {
     }
 }
 
+/// Decoding of the fields of a [`Filter`].
+#[cfg(feature = "serde")]
+mod de {
+    use super::*;
+    use core::marker::PhantomData;
+    use serde::de::{
+        value::{BytesDeserializer, SeqAccessDeserializer},
+        Deserialize as _, DeserializeSeed, Error as _, IntoDeserializer, SeqAccess, Unexpected,
+    };
+
+    /// The values of one address or topic criterion: one value or an array of values.
+    ///
+    /// The values go into the set as they are read. A repeated value or a `null` takes no
+    /// memory, so the size of the set stays within the size of the input.
+    pub(super) struct Criterion<T: Eq + Hash>(pub(super) FilterSet<T>);
+
+    impl<'de, T> serde::Deserialize<'de> for Criterion<T>
+    where
+        T: serde::Deserialize<'de> + Eq + Hash,
+    {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(CriterionVisitor(PhantomData))
+        }
+    }
+
+    struct CriterionVisitor<T>(PhantomData<T>);
+
+    impl<'de, T> serde::de::Visitor<'de> for CriterionVisitor<T>
+    where
+        T: serde::Deserialize<'de> + Eq + Hash,
+    {
+        type Value = Criterion<T>;
+
+        fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            formatter.write_str("a value or an array of values")
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            T::deserialize(value.into_deserializer()).map(|value| Criterion(value.into()))
+        }
+
+        fn visit_bytes<E>(self, value: &[u8]) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            T::deserialize(BytesDeserializer::new(value)).map(|value| Criterion(value.into()))
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut set = HashSet::default();
+            // A `null` in the array makes the criterion match every value.
+            let mut wildcard = false;
+            let mut first = true;
+            while let Some(member) = seq.next_element::<Option<Member<T>>>()? {
+                match member {
+                    // An array of integers is one value made of bytes, such as an address, as
+                    // `ValueOrArray` tries a single value first.
+                    Some(Member::Byte(byte)) if first => {
+                        let seq = Prepended { byte: Some(byte), seq };
+                        return StrictSeq::decode(seq).map(|value: T| Criterion(value.into()));
+                    }
+                    Some(Member::Byte(byte)) => {
+                        return Err(A::Error::invalid_type(
+                            Unexpected::Unsigned(byte.into()),
+                            &"a value or null",
+                        ));
+                    }
+                    Some(Member::Value(value)) if !wildcard => {
+                        set.insert(value);
+                    }
+                    Some(Member::Value(_)) => {}
+                    None => {
+                        wildcard = true;
+                        set = HashSet::default();
+                    }
+                }
+                first = false;
+            }
+            Ok(Criterion(set.into()))
+        }
+    }
+
+    /// One value in the array of a criterion.
+    ///
+    /// The value is decoded from the input directly, so an array that the value decodes from
+    /// reaches the value's visitor without being parsed first. The visitor of `FixedBytes` ignores
+    /// the error of its check for an extra byte, such as a trailing comma. [`StrictSeq`] makes the
+    /// value fail after all.
+    ///
+    /// An integer is a byte of an array that is one value.
+    enum Member<T> {
+        Value(T),
+        Byte(u8),
+    }
+
+    impl<'de, T> serde::Deserialize<'de> for Member<T>
+    where
+        T: serde::Deserialize<'de>,
+    {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(MemberVisitor(PhantomData))
+        }
+    }
+
+    struct MemberVisitor<T>(PhantomData<T>);
+
+    impl<'de, T> serde::de::Visitor<'de> for MemberVisitor<T>
+    where
+        T: serde::Deserialize<'de>,
+    {
+        type Value = Member<T>;
+
+        fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            formatter.write_str("a value")
+        }
+
+        fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            u8::deserialize(value.into_deserializer()).map(Member::Byte)
+        }
+
+        fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            u8::deserialize(value.into_deserializer()).map(Member::Byte)
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            T::deserialize(value.into_deserializer()).map(Member::Value)
+        }
+
+        fn visit_bytes<E>(self, value: &[u8]) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            T::deserialize(BytesDeserializer::new(value)).map(Member::Value)
+        }
+
+        fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            StrictSeq::decode(seq).map(Member::Value)
+        }
+    }
+
+    /// An array whose first element, a byte, has been read already.
+    struct Prepended<A> {
+        byte: Option<u8>,
+        seq: A,
+    }
+
+    impl<'de, A> SeqAccess<'de> for Prepended<A>
+    where
+        A: SeqAccess<'de>,
+    {
+        type Error = A::Error;
+
+        fn next_element_seed<S>(&mut self, seed: S) -> Result<Option<S::Value>, A::Error>
+        where
+            S: DeserializeSeed<'de>,
+        {
+            match self.byte.take() {
+                Some(byte) => seed.deserialize(byte.into_deserializer()).map(Some),
+                None => self.seq.next_element_seed(seed),
+            }
+        }
+
+        fn size_hint(&self) -> Option<usize> {
+            self.seq.size_hint().map(|len| len.saturating_add(self.byte.is_some().into()))
+        }
+    }
+
+    /// Records an error of the input, even if the visitor that reads the array ignores it.
+    ///
+    /// The error is replaced with a short one: the error of an element, such as a string where a
+    /// byte is expected, can contain all of the element.
+    struct StrictSeq<A> {
+        seq: A,
+        failed: bool,
+    }
+
+    impl<'de, A> StrictSeq<A>
+    where
+        A: SeqAccess<'de>,
+    {
+        fn error() -> A::Error {
+            A::Error::custom("invalid byte array")
+        }
+
+        /// Decodes a value from the array.
+        fn decode<T>(seq: A) -> Result<T, A::Error>
+        where
+            T: serde::Deserialize<'de>,
+        {
+            let mut seq = Self { seq, failed: false };
+            let value = T::deserialize(SeqAccessDeserializer::new(&mut seq));
+            if seq.failed {
+                return Err(Self::error());
+            }
+            value
+        }
+    }
+
+    impl<'de, A> SeqAccess<'de> for StrictSeq<A>
+    where
+        A: SeqAccess<'de>,
+    {
+        type Error = A::Error;
+
+        fn next_element_seed<S>(&mut self, seed: S) -> Result<Option<S::Value>, A::Error>
+        where
+            S: DeserializeSeed<'de>,
+        {
+            self.seq.next_element_seed(seed).map_err(|_| {
+                self.failed = true;
+                Self::error()
+            })
+        }
+
+        fn size_hint(&self) -> Option<usize> {
+            self.seq.size_hint()
+        }
+    }
+
+    /// The topic criteria of a filter: an array of at most four criteria.
+    pub(super) struct Topics(pub(super) [Topic; 4]);
+
+    impl<'de> serde::Deserialize<'de> for Topics {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_seq(TopicsVisitor)
+        }
+    }
+
+    struct TopicsVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for TopicsVisitor {
+        type Value = Topics;
+
+        fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            formatter.write_str("an array of at most four topic criteria")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut topics: [Topic; 4] = Default::default();
+            for topic in &mut topics {
+                match seq.next_element::<Option<Criterion<B256>>>()? {
+                    Some(criterion) => {
+                        *topic = criterion.map(|criterion| criterion.0).unwrap_or_default()
+                    }
+                    None => return Ok(Topics(topics)),
+                }
+            }
+            // Reject a fifth criterion where it starts, before any of it is read.
+            seq.next_element_seed(TooManyTopics)?;
+            Ok(Topics(topics))
+        }
+    }
+
+    /// Fails for any value without reading it.
+    struct TooManyTopics;
+
+    impl<'de> DeserializeSeed<'de> for TooManyTopics {
+        type Value = ();
+
+        fn deserialize<D>(self, _deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            Err(D::Error::custom("exceeded maximum topics len"))
+        }
+    }
+}
+
 #[cfg(feature = "serde")]
 impl<'de> serde::Deserialize<'de> for Filter {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        type RawAddressFilter = ValueOrArray<Option<Address>>;
-        type RawTopicsFilter = Vec<Option<ValueOrArray<Option<B256>>>>;
+        use de::{Criterion, Topics};
 
         struct FilterVisitor;
 
@@ -1056,8 +1353,8 @@ impl<'de> serde::Deserialize<'de> for Filter {
                 let mut from_block: Option<Option<BlockNumberOrTag>> = None;
                 let mut to_block: Option<Option<BlockNumberOrTag>> = None;
                 let mut block_hash: Option<Option<B256>> = None;
-                let mut address: Option<Option<RawAddressFilter>> = None;
-                let mut topics: Option<Option<RawTopicsFilter>> = None;
+                let mut address: Option<Option<Criterion<Address>>> = None;
+                let mut topics: Option<Option<Topics>> = None;
 
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
@@ -1115,22 +1412,8 @@ impl<'de> serde::Deserialize<'de> for Filter {
                     (None, from_block.unwrap_or_default(), to_block.unwrap_or_default())
                 };
 
-                let address = address.flatten().map(|a| a.into()).unwrap_or_default();
-                let topics_vec = topics.flatten().unwrap_or_default();
-
-                // maximum allowed filter len
-                if topics_vec.len() > 4 {
-                    return Err(serde::de::Error::custom("exceeded maximum topics len"));
-                }
-                let mut topics: [Topic; 4] = [
-                    Default::default(),
-                    Default::default(),
-                    Default::default(),
-                    Default::default(),
-                ];
-                for (idx, topic) in topics_vec.into_iter().enumerate() {
-                    topics[idx] = topic.map(|t| t.into()).unwrap_or_default();
-                }
+                let address = address.flatten().map(|address| address.0).unwrap_or_default();
+                let topics = topics.flatten().map(|topics| topics.0).unwrap_or_default();
 
                 let block_option = block_hash
                     .map_or(FilterBlockOption::Range { from_block, to_block }, |block_hash| {
@@ -1917,6 +2200,108 @@ mod tests {
         }
         let null = serde_json::from_str::<ValueOrArray<Option<Address>>>("null").unwrap();
         assert_eq!(null, ValueOrArray::Array(vec![]));
+    }
+
+    #[test]
+    #[cfg(feature = "serde")]
+    fn filter_criteria_decode_like_value_or_array() {
+        const A: &str = r#""0x00000000000000000000000000000000000000aa""#;
+        const B: &str = r#""0x00000000000000000000000000000000000000bb""#;
+        const H: &str = r#""0x00000000000000000000000000000000000000000000000000000000000000aa""#;
+        const I: &str = r#""0x00000000000000000000000000000000000000000000000000000000000000bb""#;
+
+        fn check<T>(key: &str, criterion: &str, decoded: impl Fn(Filter) -> FilterSet<T>)
+        where
+            T: serde::de::DeserializeOwned + Eq + Hash + core::fmt::Debug,
+        {
+            let expected = serde_json::from_str::<ValueOrArray<Option<T>>>(criterion)
+                .map(FilterSet::from)
+                .ok();
+            let filter = match key {
+                "address" => format!(r#"{{"address":{criterion}}}"#),
+                _ => format!(r#"{{"topics":[null,{criterion}]}}"#),
+            };
+            let actual = serde_json::from_str::<Filter>(&filter).map(decoded).ok();
+            assert_eq!(actual, expected, "{filter}");
+        }
+
+        for (a, b) in [(A, B), (H, I)] {
+            let criteria = [
+                "null".to_string(),
+                a.to_string(),
+                "[]".to_string(),
+                "[null]".to_string(),
+                format!("[{a}]"),
+                format!("[{a},{b}]"),
+                format!("[{a},{b},{a},{a}]"),
+                format!("[{a},null,{b}]"),
+                format!("[null,{a},null]"),
+                // Values after a `null` are still checked.
+                format!("[null,{a},\"0x12\"]"),
+                format!("[null,{a},1]"),
+                format!("[{a},[{b}]]"),
+                format!("[[{a}]]"),
+                "\"0x12\"".to_string(),
+                "\"\"".to_string(),
+                "1".to_string(),
+                "true".to_string(),
+                "{}".to_string(),
+                "[1]".to_string(),
+                "[true]".to_string(),
+                "[{}]".to_string(),
+            ];
+            for criterion in &criteria {
+                check::<Address>("address", criterion, |filter| filter.address);
+                check::<B256>("topics", criterion, |filter| {
+                    assert!(filter.topics[0].is_empty());
+                    filter.topics[1].clone()
+                });
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "serde")]
+    fn filter_decodes_arrays_of_bytes() {
+        // An array of 20 integers is one address, and an array of such arrays a list of addresses.
+        let bytes = serde_json::to_string(&[1u8; 20]).unwrap();
+        let filter: Filter = serde_json::from_str(&format!(r#"{{"address":{bytes}}}"#)).unwrap();
+        assert_eq!(filter.address, FilterSet::from(Address::repeat_byte(1)));
+
+        let filter: Filter =
+            serde_json::from_str(&format!(r#"{{"address":[{bytes},{bytes}]}}"#)).unwrap();
+        assert_eq!(filter.address, FilterSet::from(Address::repeat_byte(1)));
+
+        // A trailing comma inside such an array is still malformed JSON.
+        let bytes = ["0"; 20].join(",");
+        assert!(serde_json::from_str::<Filter>(&format!(r#"{{"address":[[{bytes},]]}}"#)).is_err());
+        let bytes = ["0"; 32].join(",");
+        assert!(serde_json::from_str::<Filter>(&format!(r#"{{"topics":[[[{bytes},]]]}}"#)).is_err());
+
+        // The error does not repeat a malformed byte.
+        let long = "a".repeat(4096);
+        let err = serde_json::from_str::<Filter>(&format!(r#"{{"address":[["{long}"]]}}"#))
+            .unwrap_err()
+            .to_string();
+        assert!(err.len() < 100, "{err}");
+    }
+
+    #[test]
+    #[cfg(feature = "serde")]
+    fn filter_rejects_fifth_topic_before_reading_the_rest() {
+        let four = r#"{"topics":[[],null,[],null]}"#;
+        assert_eq!(serde_json::from_str::<Filter>(four).unwrap(), Filter::default());
+
+        // The input ends in the middle of the fifth criterion. Only a decoder that stops where the
+        // fifth one starts reports the number of topics.
+        let truncated = r#"{"topics":[[],null,[],null,[[["#;
+        let err = serde_json::from_str::<Filter>(truncated).unwrap_err();
+        assert!(err.to_string().contains("exceeded maximum topics len"), "{err}");
+
+        let five = r#"{"topics":[null,null,null,null,null]}"#;
+        let err =
+            serde_json::from_value::<Filter>(serde_json::from_str(five).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("exceeded maximum topics len"), "{err}");
     }
 
     #[test]
