@@ -5,6 +5,59 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.0](https://github.com/alloy-rs/alloy/releases/tag/v2.8.0) - 2026-12-08
+
+### Bug Fixes
+
+- [rpc-types-trace] Serialize erc7562 maps sorted ([#4641](https://github.com/alloy-rs/alloy/issues/4641))
+- [rpc-types-trace] Serialize mux keys sorted ([#4638](https://github.com/alloy-rs/alloy/issues/4638))
+
+## [2.7.0](https://github.com/alloy-rs/alloy/releases/tag/v2.7.0) - 2026-12-01
+
+### Features
+
+- [rpc-types-trace] Add the account extension to prestate AccountState ([#4631](https://github.com/alloy-rs/alloy/issues/4631))
+
+## [2.6.1](https://github.com/alloy-rs/alloy/releases/tag/v2.6.1) - 2026-11-16
+
+## [2.6.0](https://github.com/alloy-rs/alloy/releases/tag/v2.6.0) - 2026-11-16
+
+### Bug Fixes
+
+- [rpc-types-trace] Accept SELFDESTRUCT erc7562 frames ([#4489](https://github.com/alloy-rs/alloy/issues/4489))
+- [rpc-types-trace] Convert {} trace to NoopFrame ([#4323](https://github.com/alloy-rs/alloy/issues/4323))
+- [rpc-types-trace] Treat null trace filter members as omitted ([#4257](https://github.com/alloy-rs/alloy/issues/4257))
+
+### Documentation
+
+- Correct two copy-pasted doc comments ([#4429](https://github.com/alloy-rs/alloy/issues/4429))
+
+### Features
+
+- [rpc-types-trace] Add includeEmpty to PreStateConfig ([#4467](https://github.com/alloy-rs/alloy/issues/4467))
+- [trace] Expose records_call_logs ([#4407](https://github.com/alloy-rs/alloy/issues/4407))
+- [rpc-types-trace] Add codeHash to prestate AccountState ([#4372](https://github.com/alloy-rs/alloy/issues/4372))
+- [rpc-types-trace] Add blockHash to TraceFilter ([#4274](https://github.com/alloy-rs/alloy/issues/4274))
+- [rpc-types-trace] Iterate VM storage writes ([#4248](https://github.com/alloy-rs/alloy/issues/4248))
+
+### Miscellaneous Tasks
+
+- Move function-local `use`s to module scope ([#4478](https://github.com/alloy-rs/alloy/issues/4478))
+- Remove redundant package homepages ([#4405](https://github.com/alloy-rs/alloy/issues/4405))
+- Remove dead code, no-op attributes and stale docs ([#4366](https://github.com/alloy-rs/alloy/issues/4366))
+
+### Performance
+
+- [rpc-types-trace] Deserialize TraceResult with a map visitor ([#4448](https://github.com/alloy-rs/alloy/issues/4448))
+
+### Refactor
+
+- [rpc-types-trace] Generate GethTrace accessors ([#4298](https://github.com/alloy-rs/alloy/issues/4298))
+
+### Testing
+
+- [rpc-types] Remove trivial tests and dedupe fixtures ([#4367](https://github.com/alloy-rs/alloy/issues/4367))
+
 ## [2.5.0](https://github.com/alloy-rs/alloy/releases/tag/v2.5.0) - 2026-09-23
 
 ### Bug Fixes

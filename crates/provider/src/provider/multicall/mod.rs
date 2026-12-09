@@ -23,12 +23,12 @@ use crate::provider::multicall::bindings::IMulticall3::{
 mod inner_types;
 pub use inner_types::{
     CallInfoTrait, CallItem, CallItemBuilder, Dynamic, Failure, MulticallError, MulticallItem,
-    Result,
+    Nested, Result,
 };
 
 mod tuple;
 use tuple::TuplePush;
-pub use tuple::{CallTuple, Empty};
+pub use tuple::{CallDecoder, CallTuple, Empty};
 
 /// Default address for the Multicall3 contract on most chains. See: <https://github.com/mds1/multicall>
 pub const MULTICALL3_ADDRESS: Address = address!("0xcA11bde05977b3631167028862bE2a173976CA11");
@@ -136,6 +136,41 @@ where
             _pd: Default::default(),
         }
     }
+
+    /// Converts an empty [`MulticallBuilder`] into a dynamic nested one.
+    ///
+    /// This is the "tuple nested inside a dynamic multicall" shape: each entry added via
+    /// [`add_nested_dynamic`](MulticallBuilder::add_nested_dynamic) is an inner builder sharing the
+    /// same [`CallTuple`] `Inner`, and [`aggregate`](MulticallBuilder::aggregate) returns a
+    /// `Vec<Inner::SuccessReturns>` (e.g. `Vec<(A, B)>`).
+    ///
+    /// ```ignore
+    /// let results: Vec<(totalSupplyReturn, balanceOfReturn)> = provider
+    ///     .multicall()
+    ///     .dynamic_nested()
+    ///     .extend_nested_dynamic(
+    ///         tokens.iter().map(|t| provider.multicall().add(t.totalSupply()).add(t.balanceOf(owner))),
+    ///         false,
+    ///     )
+    ///     .aggregate()
+    ///     .await?;
+    /// ```
+    ///
+    /// For the inverse shape (`(Vec<A>, Vec<B>)`), use
+    /// [`add_nested`](MulticallBuilder::add_nested).
+    pub fn dynamic_nested<Inner: CallTuple + 'static>(
+        self,
+    ) -> MulticallBuilder<Dynamic<Nested<Inner>>, P, N> {
+        MulticallBuilder {
+            calls: self.calls,
+            provider: self.provider,
+            block: self.block,
+            state_override: self.state_override,
+            address: self.address,
+            input_kind: self.input_kind,
+            _pd: Default::default(),
+        }
+    }
 }
 
 impl<D: SolCall + 'static, P, N> MulticallBuilder<Dynamic<D>, P, N>
@@ -233,6 +268,67 @@ where
     }
 }
 
+impl<Inner, P, N> MulticallBuilder<Dynamic<Nested<Inner>>, P, N>
+where
+    Inner: CallTuple + 'static,
+    P: Provider<N>,
+    N: Network,
+{
+    /// Add a nested multicall to the dynamic builder.
+    ///
+    /// The `inner` builder's calls are encoded as one `aggregate3` call targeting its `address`
+    /// (which must be a Multicall3-compatible contract). All entries must share the same `Inner`
+    /// tuple. The `inner` builder's `block` and `state_override` are ignored.
+    ///
+    /// ## Failures
+    ///
+    /// - An inner call that does not allow failure makes the inner `aggregate3` revert, so the
+    ///   whole nested call fails. On the outer [`aggregate3`](MulticallBuilder::aggregate3) and
+    ///   [`aggregate3_value`](MulticallBuilder::aggregate3_value) paths, `allow_failure` decides
+    ///   whether that reverts the whole outer multicall (`false`) or is reported as `Err(Failure {
+    ///   idx })` with this entry's outer index (`true`). The outer `aggregate` path always reverts,
+    ///   and `tryAggregate` uses its `require_success` instead.
+    /// - Inner calls that allow failure (e.g. `inner.add_call(call.into_call(true))`) do not revert
+    ///   the inner batch. On the outer `aggregate3` path they show up as [`Failure`]s with their
+    ///   inner index. On the outer [`aggregate`](MulticallBuilder::aggregate) path, any such
+    ///   failure makes the whole result [`MulticallError::CallFailed`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if any of the `inner` builder's calls carry a non-zero `value` (nested payable calls
+    /// are not supported).
+    pub fn add_nested_dynamic<IP: Provider<N>>(
+        mut self,
+        inner: MulticallBuilder<Inner, IP, N>,
+        allow_failure: bool,
+    ) -> Self {
+        assert!(
+            inner.calls.iter().all(|c| c.value.is_zero()),
+            "nested multicall builders do not support payable/value calls"
+        );
+        self.calls.push(Call3Value {
+            target: inner.address,
+            allowFailure: allow_failure,
+            value: U256::ZERO,
+            callData: inner.to_aggregate3_call().abi_encode().into(),
+        });
+        self
+    }
+
+    /// Extend the dynamic builder with a sequence of nested multicalls, each added with the given
+    /// `allow_failure`. See [`add_nested_dynamic`](MulticallBuilder::add_nested_dynamic).
+    pub fn extend_nested_dynamic<IP: Provider<N>>(
+        mut self,
+        inners: impl IntoIterator<Item = MulticallBuilder<Inner, IP, N>>,
+        allow_failure: bool,
+    ) -> Self {
+        for inner in inners {
+            self = self.add_nested_dynamic(inner, allow_failure);
+        }
+        self
+    }
+}
+
 impl<T, P, N> MulticallBuilder<T, &P, N>
 where
     T: CallTuple,
@@ -303,6 +399,64 @@ where
         <T as TuplePush<D>>::Pushed: CallTuple,
     {
         self.calls.push(call.to_call3_value());
+        MulticallBuilder {
+            calls: self.calls,
+            provider: self.provider,
+            block: self.block,
+            state_override: self.state_override,
+            address: self.address,
+            input_kind: self.input_kind,
+            _pd: Default::default(),
+        }
+    }
+
+    /// Appends a nested multicall to the stack.
+    ///
+    /// The `inner` builder's calls are encoded as one `aggregate3` call, so the nested result
+    /// becomes one entry of the outer tuple (e.g. nesting two dynamic multicalls yields
+    /// `(Vec<A>, Vec<B>)`).
+    ///
+    /// The `inner` builder's `block` and `state_override` are ignored; its `address` is used as the
+    /// nested call target and must be a Multicall3-compatible contract.
+    ///
+    /// ## Failures
+    ///
+    /// - An inner call that does not allow failure makes the inner `aggregate3` revert, so the
+    ///   whole nested call fails. On the outer [`aggregate3`](MulticallBuilder::aggregate3) and
+    ///   [`aggregate3_value`](MulticallBuilder::aggregate3_value) paths, `allow_failure` decides
+    ///   whether that reverts the whole outer multicall (`false`) or is reported as `Err(Failure {
+    ///   idx })` with this entry's outer index (`true`). The outer `aggregate` path always reverts,
+    ///   and `tryAggregate` uses its `require_success` instead.
+    /// - Inner calls that allow failure (e.g. `inner.add_call(call.into_call(true))`) do not revert
+    ///   the inner batch. On the outer `aggregate3` path they show up as [`Failure`]s with their
+    ///   inner index. On the outer [`aggregate`](MulticallBuilder::aggregate) path, any such
+    ///   failure makes the whole result [`MulticallError::CallFailed`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if any of the `inner` builder's calls carry a non-zero `value` (nested payable calls
+    /// are not supported).
+    pub fn add_nested<InnerT, IP>(
+        mut self,
+        inner: MulticallBuilder<InnerT, IP, N>,
+        allow_failure: bool,
+    ) -> MulticallBuilder<T::Pushed, P, N>
+    where
+        InnerT: CallTuple + 'static,
+        IP: Provider<N>,
+        T: TuplePush<Nested<InnerT>>,
+        <T as TuplePush<Nested<InnerT>>>::Pushed: CallTuple,
+    {
+        assert!(
+            inner.calls.iter().all(|c| c.value.is_zero()),
+            "nested multicall builders do not support payable/value calls"
+        );
+        self.calls.push(Call3Value {
+            target: inner.address,
+            allowFailure: allow_failure,
+            value: U256::ZERO,
+            callData: inner.to_aggregate3_call().abi_encode().into(),
+        });
         MulticallBuilder {
             calls: self.calls,
             provider: self.provider,
@@ -593,13 +747,15 @@ where
         T::decode_return_results(&output)
     }
 
-    /// Call the `blockAndAggregate` function
+    /// Call the `blockAndAggregate` function.
+    ///
+    /// Returns [`MulticallError::DecodeError`] if the block number does not fit in a `u64`.
     pub async fn block_and_aggregate(&self) -> Result<(u64, B256, T::SuccessReturns)> {
         let call = self.to_block_and_aggregate_call();
         let output = self.build_and_call(call, None).await?;
         let blockAndAggregateReturn { blockNumber, blockHash, returnData } = output;
         let result = T::decode_return_results(&returnData)?;
-        Ok((blockNumber.to::<u64>(), blockHash, T::try_into_success(result)?))
+        Ok((decode_block_number(blockNumber)?, blockHash, T::try_into_success(result)?))
     }
     /// Sends the `blockAndAggregate` function as a transaction
     pub async fn send_block_and_aggregate(&self) -> Result<PendingTransactionBuilder<N>> {
@@ -607,7 +763,9 @@ where
         self.build_and_send(call, None).await
     }
 
-    /// Call the `tryBlockAndAggregate` function
+    /// Call the `tryBlockAndAggregate` function.
+    ///
+    /// Returns [`MulticallError::DecodeError`] if the block number does not fit in a `u64`.
     pub async fn try_block_and_aggregate(
         &self,
         require_success: bool,
@@ -615,7 +773,7 @@ where
         let call = self.to_try_block_and_aggregate_call(require_success);
         let output = self.build_and_call(call, None).await?;
         let tryBlockAndAggregateReturn { blockNumber, blockHash, returnData } = output;
-        Ok((blockNumber.to::<u64>(), blockHash, T::decode_return_results(&returnData)?))
+        Ok((decode_block_number(blockNumber)?, blockHash, T::decode_return_results(&returnData)?))
     }
 
     /// Sends the `tryBlockAndAggregate` function as a transaction  
@@ -857,11 +1015,47 @@ where
     }
 }
 
+fn decode_block_number(number: U256) -> Result<u64> {
+    u64::try_from(number).map_err(|_| {
+        MulticallError::DecodeError(alloy_sol_types::Error::custom("block number exceeds u64::MAX"))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ProviderBuilder;
     use alloy_transport::mock::Asserter;
+
+    #[tokio::test]
+    async fn aggregate_methods_check_block_number() {
+        let asserter = Asserter::new();
+        let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
+        let multicall = provider.multicall();
+        let hash = B256::repeat_byte(0x11);
+        // Both Multicall3 methods return the same ABI tuple.
+        let encode = |number| {
+            Bytes::from(blockAndAggregateCall::abi_encode_returns(&blockAndAggregateReturn {
+                blockNumber: number,
+                blockHash: hash,
+                returnData: vec![],
+            }))
+        };
+
+        let max = encode(U256::from(u64::MAX));
+        asserter.push_success(&max);
+        assert_eq!(multicall.block_and_aggregate().await.unwrap(), (u64::MAX, hash, ()));
+        asserter.push_success(&max);
+        assert_eq!(multicall.try_block_and_aggregate(true).await.unwrap(), (u64::MAX, hash, ()));
+
+        let overflow = encode(U256::from(u64::MAX) + U256::ONE);
+        asserter.push_success(&overflow);
+        let err = multicall.block_and_aggregate().await.unwrap_err();
+        assert!(matches!(err, MulticallError::DecodeError(_)), "{err:?}");
+        asserter.push_success(&overflow);
+        let err = multicall.try_block_and_aggregate(true).await.unwrap_err();
+        assert!(matches!(err, MulticallError::DecodeError(_)), "{err:?}");
+    }
 
     #[tokio::test]
     async fn empty_call_output_is_not_deployed() {

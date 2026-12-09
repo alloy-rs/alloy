@@ -48,6 +48,14 @@ use std::{
 /// Clones of a [`CacheLayer`] and its [`SharedCache`] share the same storage, so use one cache
 /// per chain: layering the same cache onto providers for different chains, or loading a cache
 /// file saved on another chain, serves responses from the wrong chain.
+///
+/// After a reorg, cached responses for block numbers and numeric log ranges can still refer to
+/// the old chain. Use finalized heights for number-based queries. Cached transactions and receipts
+/// can likewise point to an orphaned block. Use an uncached provider to recheck inclusion.
+///
+/// A block hash identifies a specific block even if it leaves the canonical chain. For state
+/// queries that require the block to be canonical, use [`BlockId::hash_canonical`]. The layer
+/// forwards each such query to the node so it can check canonicality.
 #[derive(Debug, Clone)]
 pub struct CacheLayer {
     /// In-memory LRU cache, mapping requests to responses.
@@ -799,7 +807,8 @@ impl<Params: RpcSend> RequestType<Params> {
         self.params.clone()
     }
 
-    /// Returns true if the request can be safely served from cache.
+    /// Returns true for an explicit block number or a block hash without a canonicality
+    /// requirement.
     const fn should_cache(&self) -> bool {
         if let Some(block_id) = self.block_id {
             return match block_id {

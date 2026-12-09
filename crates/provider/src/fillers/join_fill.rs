@@ -124,6 +124,11 @@ where
         self.right.fill_sync(tx);
     }
 
+    fn fill_sync_after_prepare(&self, tx: &mut SendableTx<N>) {
+        self.left.fill_sync_after_prepare(tx);
+        self.right.fill_sync_after_prepare(tx);
+    }
+
     async fn prepare<P>(
         &self,
         provider: &P,

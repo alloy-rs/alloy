@@ -16,7 +16,7 @@ use alloy_transport_http::hyper::header;
 use reqwest::header;
 
 /// Connection string for built-in transports.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BuiltInConnectionString {
     /// HTTP transport.
@@ -28,6 +28,32 @@ pub enum BuiltInConnectionString {
     /// IPC transport.
     #[cfg(feature = "ipc")]
     Ipc(std::path::PathBuf),
+}
+
+impl std::fmt::Debug for BuiltInConnectionString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            #[cfg(any(feature = "reqwest", feature = "hyper"))]
+            Self::Http(url) => {
+                f.debug_tuple("Http").field(&alloy_transport::utils::redact_url(url)).finish()
+            }
+            #[cfg(feature = "ws-base")]
+            Self::Ws(url, auth) => f
+                .debug_tuple("Ws")
+                .field(&alloy_transport::utils::redact_url(url))
+                .field(auth)
+                .finish(),
+            #[cfg(feature = "ipc")]
+            Self::Ipc(path) => f.debug_tuple("Ipc").field(path).finish(),
+            #[cfg(not(any(
+                feature = "reqwest",
+                feature = "hyper",
+                feature = "ws-base",
+                feature = "ipc"
+            )))]
+            _ => unreachable!(),
+        }
+    }
 }
 
 impl TransportConnect for BuiltInConnectionString {
@@ -633,5 +659,21 @@ mod test {
             ConnectionConfig::new().with_auth(alloy_transport::Authorization::raw("t0k\nen"));
         let res = BuiltInConnectionString::connect_with("http://127.0.0.1:8545", config).await;
         assert!(res.is_err());
+    }
+
+    #[cfg(any(feature = "reqwest", feature = "hyper"))]
+    #[tokio::test]
+    async fn http_sends_url_credentials_unless_the_request_sets_them() {
+        for (header, expected) in
+            [(None, "Basic dXM6ZXI6cEBzcw=="), (Some("Bearer other"), "Bearer other")]
+        {
+            let (url, server) = serve_once().await;
+            let url = url.replacen("http://", "http://us%3Aer:p%40ss@", 1);
+            send(&url, ConnectionConfig::new(), header).await;
+            let request = server.await.unwrap();
+            let expected = format!("\r\nauthorization: {}\r\n", expected.to_lowercase());
+            assert!(request.contains(&expected), "{request}");
+            assert_eq!(request.matches("authorization:").count(), 1, "{request}");
+        }
     }
 }

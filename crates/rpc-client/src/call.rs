@@ -162,8 +162,9 @@ fn poll_response(
 ///
 /// A call can be cloned only while it is still prepared, normally before its
 /// first poll. Each clone keeps the same JSON-RPC ID, and polling multiple
-/// clones sends the request multiple times with that ID. Cloning after
-/// dispatch panics.
+/// clones sends the request multiple times with that ID. On pubsub transports,
+/// a clone polled before another clone's response has arrived fails with an
+/// error, because responses are matched by ID. Cloning after dispatch panics.
 ///
 /// Dropping an unpolled call leaves it unsent. Dropping a dispatched call stops
 /// waiting locally, but does not guarantee that the remote operation is
