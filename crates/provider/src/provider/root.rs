@@ -83,7 +83,14 @@ impl<N: Network> RootProvider<N> {
         self.pubsub_frontend()?.get_subscription(id).await.map(Subscription::from)
     }
 
-    /// Unsubscribes from the subscription corresponding to the given RPC subscription ID.
+    /// Releases one subscribe call's hold on a subscription.
+    ///
+    /// Identical subscribe requests, including the provider's internal `newHeads`
+    /// subscription, share one ID and one stream. The server subscription is cancelled
+    /// and the stream ends only after every subscribe call for that ID has unsubscribed,
+    /// so call this once per subscribe call and drop your own stream to stop receiving.
+    /// A subscribe call whose stream was dropped without unsubscribing, or that was
+    /// cancelled after the server responded, still counts as a holder.
     #[cfg(feature = "pubsub")]
     pub fn unsubscribe(&self, id: alloy_primitives::B256) -> alloy_transport::TransportResult<()> {
         self.pubsub_frontend()?.unsubscribe(id)
@@ -108,18 +115,11 @@ impl<N: Network> RootProvider<N> {
     }
 }
 
-/// The root provider manages the RPC client and the heartbeat. It is at the
-/// base of every provider stack.
+/// The shared state of a [`RootProvider`]: the RPC client and the lazily started heartbeat.
 pub(crate) struct RootProviderInner<N: Network = Ethereum> {
     client: RpcClient,
     heart: OnceLock<HeartbeatHandle>,
     _network: PhantomData<N>,
-}
-
-impl<N: Network> Clone for RootProviderInner<N> {
-    fn clone(&self) -> Self {
-        Self { client: self.client.clone(), heart: self.heart.clone(), _network: PhantomData }
-    }
 }
 
 impl<N: Network> RootProviderInner<N> {

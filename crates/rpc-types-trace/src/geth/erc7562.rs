@@ -1,11 +1,13 @@
 //! Geth ERC-7562 tracer types.
 
-use alloy_primitives::{map::HashMap, Address, Bytes, B256, U256};
-use serde::{Deserialize, Serialize};
+use alloy_primitives::{map::HashMap, Address, Bytes, B256, U256, U8};
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::geth::CallLogFrame;
 
 /// The response object for `debug_traceTransaction` with `"tracer": "erc7562Tracer"`.
+///
+/// Serializes map keys in the same sorted order as geth.
 ///
 /// <https://github.com/ethereum/go-ethereum/pull/31006>
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,9 +49,13 @@ pub struct Erc7562Frame {
     /// The ext code access info.
     pub ext_code_access_info: Vec<String>,
     /// The used opcodes and their counts.
-    #[serde(with = "alloy_serde::quantity::hashmap")]
+    #[serde(
+        serialize_with = "serialize_used_opcodes",
+        deserialize_with = "alloy_serde::quantity::hashmap::deserialize"
+    )]
     pub used_opcodes: HashMap<u8, u64>,
     /// The contract sizes.
+    #[serde(serialize_with = "serialize_sorted")]
     pub contract_size: HashMap<Address, ContractSize>,
     /// Whether the call ran out of gas.
     pub out_of_gas: bool,
@@ -76,12 +82,16 @@ impl Erc7562Frame {
 #[serde(rename_all = "camelCase")]
 pub struct AccessedSlots {
     /// The reads.
+    #[serde(serialize_with = "serialize_sorted")]
     pub reads: HashMap<B256, Vec<B256>>,
     /// The writes.
+    #[serde(serialize_with = "serialize_sorted")]
     pub writes: HashMap<B256, u64>,
     /// The transient reads.
+    #[serde(serialize_with = "serialize_sorted")]
     pub transient_reads: HashMap<B256, u64>,
     /// The transient writes.
+    #[serde(serialize_with = "serialize_sorted")]
     pub transient_writes: HashMap<B256, u64>,
 }
 
@@ -112,6 +122,8 @@ pub enum CallFrameType {
     Create,
     /// The create2 frame type.
     Create2,
+    /// The selfdestruct frame type.
+    SelfDestruct,
 }
 
 /// The configuration for the ERC-7562 tracer.
@@ -129,6 +141,36 @@ pub struct Erc7562Config {
     pub with_log: Option<bool>,
 }
 
+/// Serializes the map with keys in ascending order.
+///
+/// geth's JSON encoder sorts map keys by their encoded string. The address and hash keys here are
+/// fixed-length lowercase hex, so their [`Ord`] order is the same.
+fn serialize_sorted<K, V, S>(map: &HashMap<K, V>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    K: Ord + Serialize,
+    V: Serialize,
+    S: Serializer,
+{
+    let mut entries = map.iter().collect::<Vec<_>>();
+    entries.sort_unstable_by_key(|(key, _)| *key);
+    serializer.collect_map(entries)
+}
+
+/// Serializes the opcode counts with quantity keys in geth's order.
+///
+/// geth sorts the encoded keys as strings, so `"0x10"` comes before `"0x2"`. Comparing the first
+/// hex digit and then the optional second one gives that order without formatting each key.
+fn serialize_used_opcodes<S: Serializer>(
+    map: &HashMap<u8, u64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut entries = map.iter().collect::<Vec<_>>();
+    entries.sort_unstable_by_key(
+        |&(&op, _)| if op < 0x10 { (op, None) } else { (op >> 4, Some(op & 0xf)) },
+    );
+    serializer.collect_map(entries.into_iter().map(|(&op, count)| (U8::from(op), count)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,6 +184,45 @@ mod tests {
             Some(GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::Erc7562Tracer));
 
         assert_eq!(serde_json::to_string(&opts).unwrap(), r#"{"tracer":"erc7562Tracer"}"#);
+    }
+
+    #[test]
+    fn test_serialize_erc7562_frame_sorted() {
+        let opcodes = [0xf3, 0x5b, 0x2, 0x20, 0x10, 0x1, 0xa, 0x0];
+        let slots = [B256::with_last_byte(3), B256::with_last_byte(1), B256::with_last_byte(2)];
+        let addresses =
+            [Address::with_last_byte(2), Address::with_last_byte(3), Address::with_last_byte(1)];
+        let expected = r#"{"type":"CALL","from":"0x0000000000000000000000000000000000000000","gas":"0x0","gasUsed":"0x0","input":"0x","accessedSlots":{"reads":{"0x0000000000000000000000000000000000000000000000000000000000000001":[],"0x0000000000000000000000000000000000000000000000000000000000000002":[],"0x0000000000000000000000000000000000000000000000000000000000000003":[]},"writes":{"0x0000000000000000000000000000000000000000000000000000000000000001":1,"0x0000000000000000000000000000000000000000000000000000000000000002":1,"0x0000000000000000000000000000000000000000000000000000000000000003":1},"transientReads":{"0x0000000000000000000000000000000000000000000000000000000000000001":1,"0x0000000000000000000000000000000000000000000000000000000000000002":1,"0x0000000000000000000000000000000000000000000000000000000000000003":1},"transientWrites":{"0x0000000000000000000000000000000000000000000000000000000000000001":1,"0x0000000000000000000000000000000000000000000000000000000000000002":1,"0x0000000000000000000000000000000000000000000000000000000000000003":1}},"extCodeAccessInfo":[],"usedOpcodes":{"0x0":1,"0x1":1,"0x10":1,"0x2":1,"0x20":1,"0x5b":1,"0xa":1,"0xf3":1},"contractSize":{"0x0000000000000000000000000000000000000001":{"contractSize":0,"opcode":0},"0x0000000000000000000000000000000000000002":{"contractSize":0,"opcode":0},"0x0000000000000000000000000000000000000003":{"contractSize":0,"opcode":0}},"outOfGas":false}"#;
+
+        // Insertion order and the map's hasher must not affect the output.
+        for rotation in 0..opcodes.len() {
+            let mut opcodes = opcodes;
+            opcodes.rotate_left(rotation);
+            let mut slots = slots;
+            slots.rotate_left(rotation % 3);
+            let mut addresses = addresses;
+            addresses.rotate_left(rotation % 3);
+
+            let counts = slots.iter().map(|&slot| (slot, 1)).collect::<HashMap<_, _>>();
+            let frame = Erc7562Frame {
+                accessed_slots: AccessedSlots {
+                    reads: slots.iter().map(|&slot| (slot, Vec::new())).collect(),
+                    writes: counts.clone(),
+                    transient_reads: counts.clone(),
+                    transient_writes: counts,
+                },
+                used_opcodes: opcodes.iter().map(|&op| (op, 1)).collect(),
+                contract_size: addresses
+                    .iter()
+                    .map(|&address| (address, ContractSize::default()))
+                    .collect(),
+                ..Default::default()
+            };
+
+            let json = serde_json::to_string(&frame).unwrap();
+            assert_eq!(json, expected);
+            assert_eq!(serde_json::from_str::<Erc7562Frame>(&json).unwrap(), frame);
+        }
     }
 
     #[test]
@@ -355,5 +436,11 @@ mod tests {
         assert_eq!(trace.calls[1].calls.len(), 1);
 
         assert_eq!(trace.used_opcodes[&53], 43);
+    }
+
+    #[test]
+    fn test_deserialize_erc7562_selfdestruct_frame() {
+        let frame: CallFrameType = serde_json::from_str(r#""SELFDESTRUCT""#).unwrap();
+        assert_eq!(frame, CallFrameType::SelfDestruct);
     }
 }

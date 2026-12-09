@@ -1,12 +1,12 @@
 use crate::Error;
 use alloy_network::Ethereum;
-use alloy_primitives::{Address, LogData, B256};
+use alloy_primitives::{Address, B256};
 use alloy_provider::{FilterPollerBuilder, Network, Provider};
 use alloy_rpc_types_eth::{BlockNumberOrTag, Filter, FilterBlockOption, Log, Topic, ValueOrArray};
 use alloy_sol_types::SolEvent;
 use alloy_transport::{BoxFuture, RpcError, TransportResult};
 use futures::Stream;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use std::{fmt, marker::PhantomData};
 
 /// Helper for managing the event filter before querying or streaming its logs
@@ -202,7 +202,7 @@ impl<P: Clone, E, N> Event<&P, E, N> {
 /// Attempts the full block range optimistically first. If that fails, the range is split into
 /// `chunk_size`-block windows queried concurrently (bounded by `max_concurrent`). If an
 /// individual chunk still fails, each block in that chunk is queried individually.
-#[must_use = "ChunkedEvent does nothing unless you call `query` or `query_raw`"]
+#[must_use = "ChunkedEvent does nothing unless you call a query or stream method"]
 #[derive(Clone)]
 pub struct ChunkedEvent<P, E, N = Ethereum> {
     provider: P,
@@ -277,8 +277,8 @@ impl<P: Provider<N> + Clone, E: SolEvent, N: Network> ChunkedEvent<P, E, N> {
     /// # Errors
     ///
     /// If the initial request fails, this method returns a local usage error for block hash
-    /// filters, and [`RpcError::NullResp`] if the range uses a `safe` or `finalized` tag that the
-    /// node cannot resolve.
+    /// filters or reversed block ranges, and [`RpcError::NullResp`] if the range uses a `safe` or
+    /// `finalized` tag that the node cannot resolve.
     pub async fn query_raw(&self) -> TransportResult<Vec<Log>> {
         if let Ok(logs) = self.provider.get_logs(&self.filter).await {
             return Ok(logs);
@@ -286,40 +286,87 @@ impl<P: Provider<N> + Clone, E: SolEvent, N: Network> ChunkedEvent<P, E, N> {
         self.get_logs_chunked().await
     }
 
+    /// Streams matching event logs, fetching them in ordered chunks and decoding each log.
+    ///
+    /// Unlike [`query`](Self::query), this method does not attempt to query the full block range
+    /// first. It queries up to [`chunk_size`](Self::chunk_size) blocks per stream item, with at
+    /// most [`max_concurrent`](Self::concurrent) requests in flight. If an individual chunk
+    /// request fails, it falls back to querying each block in that chunk individually.
+    ///
+    /// # Errors
+    ///
+    /// Returns a local usage error for block hash filters or reversed block ranges, and
+    /// [`RpcError::NullResp`] if the range uses a `safe` or `finalized` tag that the node cannot
+    /// resolve. RPC and decoding errors that occur while querying chunks are yielded by the
+    /// returned stream.
+    pub async fn query_stream(
+        &self,
+    ) -> Result<impl Stream<Item = Result<(E, Log), Error>> + use<P, E, N>, Error> {
+        let stream = self.query_raw_stream().await?;
+        Ok(stream
+            .map(|result| result.map_err(Error::from).and_then(|log| Ok((decode_log(&log)?, log)))))
+    }
+
+    /// Streams matching raw event logs, fetching them in ordered chunks.
+    ///
+    /// Unlike [`query_raw`](Self::query_raw), this method does not attempt to query the full block
+    /// range first. It queries up to [`chunk_size`](Self::chunk_size) blocks per stream item, with
+    /// at most [`max_concurrent`](Self::concurrent) requests in flight. If an individual chunk
+    /// request fails, it falls back to querying each block in that chunk individually.
+    ///
+    /// # Errors
+    ///
+    /// Returns a local usage error for block hash filters or reversed block ranges, and
+    /// [`RpcError::NullResp`] if the range uses a `safe` or `finalized` tag that the node cannot
+    /// resolve. RPC errors that occur while querying chunks are yielded by the returned stream.
+    pub async fn query_raw_stream(
+        &self,
+    ) -> TransportResult<impl Stream<Item = TransportResult<Log>> + use<P, E, N>> {
+        let (from, to) = self.resolved_block_range().await?;
+        Ok(self
+            .chunk_stream(from, to)
+            .map_ok(|(_, logs)| futures::stream::iter(logs.into_iter().map(Ok)))
+            .try_flatten())
+    }
+
     /// Divides the block range into chunks and queries them concurrently, falling back to
     /// single-block queries for any chunk that fails.
     async fn get_logs_chunked(&self) -> TransportResult<Vec<Log>> {
+        let (from, to) = self.resolved_block_range().await?;
+
+        self.chunk_stream(from, to).map_ok(|(_, logs)| logs).try_concat().await
+    }
+
+    async fn resolved_block_range(&self) -> TransportResult<(u64, u64)> {
         let FilterBlockOption::Range { from_block, to_block } = self.filter.block_option else {
             return Err(RpcError::local_usage_str(
                 "chunked queries require a block range filter, not a block hash filter",
             ));
         };
 
-        let from =
-            resolve_block_tag(&self.provider, from_block.unwrap_or(BlockNumberOrTag::Earliest))
-                .await?;
-        let to =
-            resolve_block_tag(&self.provider, to_block.unwrap_or(BlockNumberOrTag::Latest)).await?;
+        let from_tag = from_block.unwrap_or(BlockNumberOrTag::Earliest);
+        let to_tag = to_block.unwrap_or(BlockNumberOrTag::Latest);
+        let from = resolve_block_tag(&self.provider, from_tag).await?;
+        // A moving block tag can resolve differently between RPC calls.
+        let to = if from_tag == to_tag {
+            from
+        } else {
+            resolve_block_tag(&self.provider, to_tag).await?
+        };
 
         if from > to {
-            return Ok(vec![]);
+            return Err(RpcError::local_usage_str(&format!(
+                "invalid block range: from block {from} is greater than to block {to}"
+            )));
         }
 
-        let all_results: Vec<TransportResult<(u64, Vec<Log>)>> =
-            self.chunk_stream(from, to).collect().await;
-
-        let mut resolved: Vec<(u64, Vec<Log>)> =
-            all_results.into_iter().collect::<TransportResult<Vec<_>>>()?;
-
-        resolved.sort_by_key(|(block_num, _)| *block_num);
-        Ok(resolved.into_iter().flat_map(|(_, logs)| logs).collect())
+        Ok((from, to))
     }
 
     /// Returns a stream of per-chunk results over `[from, to]`.
     ///
     /// Each item is the result of querying one `chunk_size`-block window, falling back to
-    /// single-block queries if the chunk request fails. Results may arrive out of order due to
-    /// concurrent dispatch; callers are responsible for sorting if order matters.
+    /// single-block queries if the chunk request fails. Results are yielded in block-range order.
     fn chunk_stream(
         &self,
         from: u64,
@@ -335,13 +382,13 @@ impl<P: Provider<N> + Clone, E: SolEvent, N: Network> ChunkedEvent<P, E, N> {
                 let provider = provider.clone();
                 async move { query_chunk(&provider, &chunk_filter, start_block, end_block).await }
             })
-            .buffer_unordered(max_concurrent)
+            .buffered(max_concurrent)
     }
 }
 
 /// Lazily generates `(start, end)` block pairs for each chunk to avoid OOM on huge ranges.
 fn chunk_ranges(from: u64, to: u64, chunk_size: u64) -> impl Iterator<Item = (u64, u64)> {
-    std::iter::successors(Some(from), move |&prev| {
+    std::iter::successors((from <= to).then_some(from), move |&prev| {
         let end = prev.saturating_add(chunk_size - 1).min(to);
         if end >= to {
             None
@@ -451,9 +498,7 @@ async fn resolve_block_tag<P: Provider<N>, N: Network>(
 }
 
 fn decode_log<E: SolEvent>(log: &Log) -> alloy_sol_types::Result<E> {
-    let log_data: &LogData = log.as_ref();
-
-    E::decode_raw_log(log_data.topics().iter().copied(), &log_data.data)
+    E::decode_log_data(log.as_ref())
 }
 
 #[cfg(feature = "pubsub")]
@@ -512,6 +557,7 @@ mod tests {
     use super::*;
     use alloy_network::EthereumWallet;
     use alloy_primitives::U256;
+    use alloy_provider::ext::AnvilApi;
     use alloy_rpc_types_eth::Header;
     use alloy_signer_local::PrivateKeySigner;
     use alloy_sol_types::sol;
@@ -754,12 +800,10 @@ mod tests {
         }
     }
 
-    /// Verifies that the chunked query algorithm collects the correct logs and preserves
-    /// block ordering when events are spread across a range requiring multiple chunks.
+    /// Verifies that the chunked query APIs collect and stream the correct logs in block order
+    /// when events are spread across a range requiring multiple chunks.
     #[tokio::test]
     async fn chunked_query_collects_and_orders_logs() {
-        use alloy_provider::ext::AnvilApi;
-
         let _ = tracing_subscriber::fmt::try_init();
 
         let anvil = alloy_node_bindings::Anvil::new().spawn();
@@ -785,11 +829,113 @@ mod tests {
         let event =
             contract.MyEvent_filter().from_block(0u64).to_block(100u64).chunked().chunk_size(7);
 
+        let streamed = event
+            .query_raw_stream()
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<TransportResult<Vec<_>>>()
+            .unwrap();
+
+        let decoded = event
+            .query_stream()
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, Error>>()
+            .unwrap();
+
         let chunked = event.get_logs_chunked().await.unwrap();
         let reference = event.query_raw().await.unwrap();
 
+        assert_eq!(streamed, reference, "streamed results should match full-range query");
+        assert_eq!(
+            decoded.into_iter().map(|(_, log)| log).collect::<Vec<_>>(),
+            reference,
+            "decoded stream should preserve raw logs"
+        );
         assert_eq!(chunked.len(), 3, "expected exactly 3 events across all chunks");
         assert_eq!(chunked, reference, "chunked result must match full-range query");
+    }
+
+    #[tokio::test]
+    async fn chunked_query_rejects_reversed_range() {
+        let asserter = Asserter::new();
+        asserter.push_failure_msg("upstream unavailable");
+        let provider =
+            alloy_provider::ProviderBuilder::new().connect_mocked_client(asserter.clone());
+        let event: Event<_, MyContract::MyEvent, _> = Event::new(&provider, Filter::new());
+        let chunked = event.from_block(10u64).to_block(5u64).chunked();
+
+        let err = chunked.query_raw().await.unwrap_err();
+        assert!(err.is_local_usage_error(), "expected a local usage error, got: {err}");
+        assert!(asserter.read_q().is_empty(), "expected the initial request to reach the RPC");
+    }
+
+    #[tokio::test]
+    async fn chunked_query_stream_resolves_identical_block_tags_once() {
+        let asserter = Asserter::new();
+        asserter.push_success(&10_u64);
+        let log = Log { block_number: Some(10), ..Default::default() };
+        asserter.push_success(&[&log]);
+        let provider =
+            alloy_provider::ProviderBuilder::new().connect_mocked_client(asserter.clone());
+        let event: Event<_, MyContract::MyEvent, _> = Event::new(&provider, Filter::new());
+        let chunked =
+            event.from_block(BlockNumberOrTag::Latest).to_block(BlockNumberOrTag::Latest).chunked();
+
+        let logs = chunked.query_raw_stream().await.unwrap().try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(logs, [log]);
+
+        let requests = asserter.take_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method(), "eth_blockNumber");
+        assert_eq!(requests[1].method(), "eth_getLogs");
+        let (filter,): (Filter,) =
+            serde_json::from_str(requests[1].params().unwrap().get()).unwrap();
+        assert_eq!(filter.block_option, Filter::new().from_block(10).to_block(10).block_option);
+    }
+
+    #[tokio::test]
+    async fn chunked_query_stream_rejects_reversed_range() {
+        let asserter = Asserter::new();
+        asserter.push_success(&5_u64);
+        let provider = alloy_provider::ProviderBuilder::new().connect_mocked_client(asserter);
+        let event: Event<_, MyContract::MyEvent, _> = Event::new(&provider, Filter::new());
+        let chunked = event.from_block(10u64).to_block(BlockNumberOrTag::Latest).chunked();
+
+        let Err(err) = chunked.query_raw_stream().await else {
+            panic!("expected an error for a reversed block range");
+        };
+        assert!(err.is_local_usage_error(), "expected a local usage error, got: {err}");
+    }
+
+    /// Verifies that a chunked query stops sending requests once a chunk's fallback fails
+    #[tokio::test]
+    async fn chunked_query_stops_querying_after_first_error() {
+        let asserter = Asserter::new();
+        let provider =
+            alloy_provider::ProviderBuilder::new().connect_mocked_client(asserter.clone());
+
+        let queued = 250;
+        for _ in 0..queued {
+            asserter.push_failure_msg("rate limit exceeded");
+        }
+
+        let event: Event<_, MyContract::MyEvent, _> = Event::new(&provider, Filter::new());
+        let chunked =
+            event.from_block(0u64).to_block(999u64).chunked().chunk_size(10).concurrent(5);
+
+        let err = chunked.get_logs_chunked().await.unwrap_err();
+        assert!(err.is_error_resp(), "expected the queued RPC error, got: {err}");
+
+        let requests = queued - asserter.read_q().len();
+        // A failing chunk costs two requests: the chunk query, then the first block of its fallback
+        assert_eq!(requests, 2, "only the first failing chunk should've been queried");
     }
 
     /// Verifies that `safe` and `finalized` fail with `NullResp` when the node has no such block
@@ -828,8 +974,6 @@ mod tests {
     /// Verifies that a chunked query resolves `finalized`, `safe`, and `latest` separately
     #[tokio::test]
     async fn chunked_query_resolves_block_tags() {
-        use alloy_provider::ext::AnvilApi;
-
         let anvil = alloy_node_bindings::Anvil::new().spawn();
 
         let pk: PrivateKeySigner =

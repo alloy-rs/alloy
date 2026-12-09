@@ -19,9 +19,24 @@ impl RequestManager {
         self.reqs.iter()
     }
 
+    /// Retain the requests selected for replay on a new connection.
+    pub(crate) fn retain(&mut self, keep: impl FnMut(&Id, &mut InFlight) -> bool) {
+        self.reqs.retain(keep);
+    }
+
+    /// Returns `true` if a request with this ID is in flight.
+    pub(crate) fn contains(&self, id: &Id) -> bool {
+        self.reqs.contains_key(id)
+    }
+
     /// Insert a new in-flight request.
     pub(crate) fn insert(&mut self, in_flight: InFlight) {
         self.reqs.insert(in_flight.request.id().clone(), in_flight);
+    }
+
+    /// Drain all pending requests when the service terminates.
+    pub(crate) fn drain(&mut self) -> impl Iterator<Item = InFlight> + '_ {
+        self.reqs.drain().map(|(_, request)| request)
     }
 
     /// Handle a response by sending the payload to the waiter.
