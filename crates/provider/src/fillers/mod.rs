@@ -35,9 +35,7 @@ mod wallet;
 pub use wallet::WalletFiller;
 
 mod nonce;
-pub use nonce::{
-    CachedNonceManager, NonceFiller, NonceManager, NonceReservation, SimpleNonceManager,
-};
+pub use nonce::{CachedNonceManager, NonceFiller, NonceManager, SimpleNonceManager};
 
 mod gas;
 pub use gas::{
@@ -236,10 +234,15 @@ pub trait TxFiller<N: Network = Ethereum>: Clone + Send + Sync + std::fmt::Debug
         tx: SendableTx<N>,
     ) -> impl_future!(<Output = TransportResult<SendableTx<N>>>);
 
-    /// Called with a prepared fillable that won't be filled because preparing another filler
-    /// failed, so that fillers that reserved state in [`TxFiller::prepare`] can release it.
-    fn release(&self, fillable: Self::Fillable) -> impl_future!(<Output = ()>) {
-        drop(fillable);
+    /// Called with a value prepared for `tx` that won't be filled in, because preparing or filling
+    /// another filler in the same round failed, so that fillers that reserved state in
+    /// [`TxFiller::prepare`] can release it.
+    fn release(
+        &self,
+        fillable: Self::Fillable,
+        tx: &N::TransactionRequest,
+    ) -> impl_future!(<Output = ()>) {
+        let _ = (fillable, tx);
         // This is a no-op by default
         futures::future::ready(())
     }
@@ -302,18 +305,15 @@ pub trait TxFiller<N: Network = Ethereum>: Clone + Send + Sync + std::fmt::Debug
         Ok(())
     }
 
-    /// Called after sending a transaction fails, or filling it fails after its nonce was filled in
-    /// (e.g. when signing fails), with its sender and the nonce the fillers filled in, so that
-    /// fillers that reserved state for it can release it.
+    /// Called with the sender and the nonce the fillers filled in when the transaction won't be
+    /// sent, because filling it failed after the nonce was filled in (e.g. when signing fails), or
+    /// it failed the checks before sending, so that fillers that reserved the nonce can release
+    /// it.
     ///
-    /// This is not called if the caller supplied the nonce.
-    fn on_send_failure(
-        &self,
-        from: Address,
-        nonce: u64,
-        error: &TransportError,
-    ) -> impl_future!(<Output = ()>) {
-        let _ = (from, nonce, error);
+    /// This is not called for a nonce the caller set, or for a transaction that
+    /// [`FillProvider::fill`] returns.
+    fn release_nonce(&self, from: Address, nonce: u64) -> impl_future!(<Output = ()>) {
+        let _ = (from, nonce);
         // This is a no-op by default
         futures::future::ready(())
     }
@@ -383,33 +383,38 @@ where
 
     /// Runs the fillers on the transaction until they are finished.
     ///
-    /// Also returns the sender, read from the request while filling, since a signed envelope no
-    /// longer carries it.
+    /// Also returns the sender and the nonce if the fillers, rather than the caller, filled in the
+    /// nonce. They are read in the round that filled in the nonce, so they are the ones the nonce
+    /// filler reserved even if a later round changes them, and the sender is known even after the
+    /// transaction is signed.
     async fn fill_inner(
         &self,
         mut tx: SendableTx<N>,
-    ) -> TransportResult<(SendableTx<N>, Option<Address>)> {
-        // Only nonces the fillers choose are reported, a caller's nonce is theirs to manage.
-        let fills_nonce = tx.as_builder().is_some_and(|tx| tx.nonce().is_none());
-        let mut from = None;
-        let mut filled_nonce = None;
+    ) -> TransportResult<(SendableTx<N>, Option<(Address, u64)>)> {
+        let mut filled = None;
         let mut count = 0;
 
         while self.filler.continue_filling(&tx) {
             self.filler.fill_sync(&mut tx);
-            from = tx.as_builder().and_then(|tx| tx.from()).or(from);
+            let unfilled_from = tx
+                .as_builder()
+                .filter(|tx| filled.is_none() && tx.nonce().is_none())
+                .and_then(|tx| tx.from());
             tx = match self.filler.prepare_and_fill(&self.inner, tx).await {
                 Ok(tx) => tx,
                 Err(err) => {
-                    // A nonce filled in an earlier round, e.g. before signing failed, is unused.
-                    if let Some((from, nonce)) = from.zip(filled_nonce) {
-                        self.filler.on_send_failure(from, nonce, &err).await;
-                    }
+                    // The nonce filled in an earlier round, e.g. before signing failed, is unused.
+                    self.release_filled_nonce(filled).await;
                     return Err(err);
                 }
             };
-            if fills_nonce {
-                filled_nonce = tx.as_builder().and_then(|tx| tx.nonce()).or(filled_nonce);
+            if let Some(from) = unfilled_from {
+                filled = match &tx {
+                    SendableTx::Builder(tx) => Some(tx.from().unwrap_or(from)).zip(tx.nonce()),
+                    SendableTx::Envelope(tx) => {
+                        Some((from, alloy_consensus::Transaction::nonce(tx)))
+                    }
+                };
             }
 
             count += 1;
@@ -419,44 +424,19 @@ where
                     ?tx, ?self.filler, loop_iterations = count,
                     ERROR
                 );
-                let err = TransportError::local_usage_str(ERROR);
-                return self.report_send_result(Err(err), from.zip(filled_nonce)).await;
+                self.release_filled_nonce(filled).await;
+                return Err(TransportError::local_usage_str(ERROR));
             }
         }
-        Ok((tx, from))
+        Ok((tx, filled))
     }
 
-    /// Fills a transaction that is about to be sent or signed.
-    ///
-    /// Also returns its sender and nonce if the fillers filled in the nonce, rather than the
-    /// caller, so that a failed send can be reported to [`TxFiller::on_send_failure`].
-    async fn fill_for_send(
-        &self,
-        tx: SendableTx<N>,
-    ) -> TransportResult<(SendableTx<N>, Option<(Address, u64)>)> {
-        let caller_nonce = tx.as_builder().is_none_or(|tx| tx.nonce().is_some());
-        let (tx, from) = self.fill_inner(tx).await?;
-        if caller_nonce {
-            return Ok((tx, None));
+    /// Passes the sender and nonce the fillers filled in, if any, to [`TxFiller::release_nonce`],
+    /// since the transaction won't be sent.
+    async fn release_filled_nonce(&self, filled: Option<(Address, u64)>) {
+        if let Some((from, nonce)) = filled {
+            self.filler.release_nonce(from, nonce).await;
         }
-
-        let nonce = match &tx {
-            SendableTx::Builder(tx) => tx.nonce(),
-            SendableTx::Envelope(tx) => Some(alloy_consensus::Transaction::nonce(tx)),
-        };
-        Ok((tx, from.zip(nonce)))
-    }
-
-    /// Reports a failed send to the fillers if they filled in the nonce, then returns the result.
-    async fn report_send_result<T>(
-        &self,
-        result: TransportResult<T>,
-        filled: Option<(Address, u64)>,
-    ) -> TransportResult<T> {
-        if let (Err(err), Some((from, nonce))) = (&result, filled) {
-            self.filler.on_send_failure(from, nonce, err).await;
-        }
-        result
     }
 
     /// Fills the transaction request, using the configured fillers
@@ -871,44 +851,42 @@ where
         &self,
         tx: SendableTx<N>,
     ) -> TransportResult<PendingTransactionBuilder<N>> {
-        let (tx, filled) = self.fill_for_send(tx).await?;
+        let (tx, filled) = self.fill_inner(tx).await?;
 
         if let Some(builder) = tx.as_builder() {
             if let FillerControlFlow::Missing(missing) = self.filler.status(builder) {
                 // TODO: improve this.
                 // blocked by #431
                 let message = format!("missing properties: {missing:?}");
-                let err = RpcError::local_usage_str(&message);
-                return self.report_send_result(Err(err), filled).await;
+                self.release_filled_nonce(filled).await;
+                return Err(RpcError::local_usage_str(&message));
             }
         }
 
         // Errors in tx building happen further down the stack.
-        let result = self.inner.send_transaction_internal(tx).await;
-        self.report_send_result(result, filled).await
+        self.inner.send_transaction_internal(tx).await
     }
 
     async fn send_transaction_sync_internal(
         &self,
         tx: SendableTx<N>,
     ) -> TransportResult<N::ReceiptResponse> {
-        let (tx, filled) = self.fill_for_send(tx).await?;
+        let (tx, filled) = self.fill_inner(tx).await?;
 
         if let Some(builder) = tx.as_builder() {
             if let FillerControlFlow::Missing(missing) = self.filler.status(builder) {
                 let message = format!("missing properties: {missing:?}");
-                let err = RpcError::local_usage_str(&message);
-                return self.report_send_result(Err(err), filled).await;
+                self.release_filled_nonce(filled).await;
+                return Err(RpcError::local_usage_str(&message));
             }
         }
 
         // Errors in tx building happen further down the stack.
-        let result = self.inner.send_transaction_sync_internal(tx).await;
-        self.report_send_result(result, filled).await
+        self.inner.send_transaction_sync_internal(tx).await
     }
 
     async fn sign_transaction(&self, tx: N::TransactionRequest) -> TransportResult<Bytes> {
-        let (tx, filled) = self.fill_for_send(SendableTx::Builder(tx)).await?;
+        let (tx, filled) = self.fill_inner(SendableTx::Builder(tx)).await?;
         let result = match tx {
             // A local signer (e.g. `WalletFiller`) already produced the signed envelope.
             SendableTx::Envelope(envelope) => Ok(envelope.encoded_2718().into()),
@@ -921,7 +899,10 @@ where
                 }
             }
         };
-        self.report_send_result(result, filled).await
+        if result.is_err() {
+            self.release_filled_nonce(filled).await;
+        }
+        result
     }
 
     async fn fill_transaction(
@@ -938,7 +919,7 @@ where
         &self,
         tx: N::TransactionRequest,
     ) -> TransportResult<N::TxEnvelope> {
-        let (tx, filled) = self.fill_for_send(SendableTx::Builder(tx)).await?;
+        let (tx, filled) = self.fill_inner(SendableTx::Builder(tx)).await?;
         let result = match tx {
             SendableTx::Envelope(envelope) => Ok(envelope),
             SendableTx::Builder(tx) => {
@@ -952,7 +933,10 @@ where
                 }
             }
         };
-        self.report_send_result(result, filled).await
+        if result.is_err() {
+            self.release_filled_nonce(filled).await;
+        }
+        result
     }
 
     #[cfg(feature = "pubsub")]
@@ -1270,6 +1254,93 @@ mod tests {
         assert!(err.to_string().contains("missing properties"), "{err}");
 
         // The nonce never left the process, so it's handed out again without a refetch.
+        let manager = provider.filler().left().nonce_manager();
+        assert_eq!(manager.get_next_nonce(provider.inner(), from).await.unwrap(), 5);
+        assert_eq!(asserter.requests().len(), 1);
+    }
+
+    /// A filler that, once the nonce is set, moves it by `delta` and sets the gas limit.
+    #[derive(Clone, Debug)]
+    struct NonceRewriter(i64);
+
+    impl TxFiller for NonceRewriter {
+        type Fillable = ();
+
+        fn status(&self, tx: &TransactionRequest) -> FillerControlFlow {
+            if tx.nonce.is_some() && tx.gas.is_none() {
+                FillerControlFlow::Ready
+            } else {
+                FillerControlFlow::Finished
+            }
+        }
+
+        fn fill_sync(&self, _tx: &mut SendableTx<Ethereum>) {}
+
+        async fn prepare<P: Provider>(
+            &self,
+            _provider: &P,
+            _tx: &TransactionRequest,
+        ) -> TransportResult<()> {
+            Ok(())
+        }
+
+        async fn fill(
+            &self,
+            (): (),
+            mut tx: SendableTx<Ethereum>,
+        ) -> TransportResult<SendableTx<Ethereum>> {
+            let builder = tx.as_mut_builder().unwrap();
+            builder.nonce = builder.nonce.map(|nonce| nonce.checked_add_signed(self.0).unwrap());
+            builder.gas = Some(21_000);
+            Ok(tx)
+        }
+    }
+
+    #[tokio::test]
+    async fn releases_reserved_nonce_after_later_rewrite() {
+        for delta in [100, -1] {
+            let asserter = alloy_transport::mock::Asserter::new();
+            let inner = RootProvider::<Ethereum>::new(alloy_rpc_client::RpcClient::mocked(
+                asserter.clone(),
+            ));
+            let manager = CachedNonceManager::default();
+            let filler = JoinFill::new(
+                NonceFiller::new(manager.clone()),
+                JoinFill::new(NonceRewriter(delta), MissingFiller),
+            );
+            let provider = FillProvider::new(inner, filler);
+            let from = Address::with_last_byte(1);
+            asserter.push_success(&U64::from(5));
+            // Another transaction holds 5, so this one reserves 6.
+            assert_eq!(manager.get_next_nonce(provider.inner(), from).await.unwrap(), 5);
+
+            let err = provider.send_transaction(TransactionRequest::default().with_from(from));
+            let err = err.await.unwrap_err();
+            assert!(err.to_string().contains("missing properties"), "{err}");
+
+            // 6 is released, not the nonce the transaction ended up with.
+            let next = manager.get_next_nonce(provider.inner(), from).await.unwrap();
+            assert_eq!(next, 6, "delta {delta}");
+            assert_eq!(manager.get_next_nonce(provider.inner(), from).await.unwrap(), 7);
+            assert_eq!(asserter.requests().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn filler_loop_releases_filled_nonce() {
+        let asserter = alloy_transport::mock::Asserter::new();
+        let inner =
+            RootProvider::<Ethereum>::new(alloy_rpc_client::RpcClient::mocked(asserter.clone()));
+        let filler =
+            JoinFill::new(NonceFiller::<CachedNonceManager>::default(), LoopingFiller::default());
+        let provider = FillProvider::new(inner, filler);
+        let from = Address::with_last_byte(1);
+        asserter.push_success(&U64::from(5));
+
+        let err = provider.send_transaction(TransactionRequest::default().with_from(from)).await;
+        let err = err.unwrap_err();
+        assert!(err.to_string().contains("Tx filler loop detected"), "{err}");
+
         let manager = provider.filler().left().nonce_manager();
         assert_eq!(manager.get_next_nonce(provider.inner(), from).await.unwrap(), 5);
         assert_eq!(asserter.requests().len(), 1);

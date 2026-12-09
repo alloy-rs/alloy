@@ -3,9 +3,9 @@ use crate::{
     provider::SendableTx,
     Provider, ProviderLayer,
 };
-use alloy_network::Network;
+use alloy_network::{Network, TransactionBuilder};
 use alloy_primitives::Address;
-use alloy_transport::{TransportError, TransportResult};
+use alloy_transport::TransportResult;
 use futures::join;
 
 /// A filler that can fill in a [`TransactionRequest`] with additional information by joining two
@@ -16,7 +16,9 @@ use futures::join;
 /// Ready fillers run [`TxFiller::prepare`] concurrently on the same transaction request.
 /// Their prepared values are then applied by [`TxFiller::fill`] from left to right.
 /// Both preparations finish before either [`TxFiller::fill`] is called. If only one of them fails,
-/// the other's prepared value is passed to [`TxFiller::release`].
+/// the other's prepared value is passed to [`TxFiller::release`]. If the left [`TxFiller::fill`]
+/// fails, the right prepared value is released, and if the right one fails after the left one
+/// filled in the nonce, that nonce is passed to [`TxFiller::release_nonce`].
 /// [`TxFiller::fill_sync`] also runs from left to right.
 ///
 /// [`TransactionRequest`]: alloy_rpc_types_eth::TransactionRequest
@@ -143,13 +145,13 @@ where
             (Ok(left), Ok(right)) => Ok((left, right)),
             (Ok(left), Err(err)) => {
                 if let Some(left) = left {
-                    self.left.release(left).await;
+                    self.left.release(left, tx).await;
                 }
                 Err(err)
             }
             (Err(err), Ok(right)) => {
                 if let Some(right) = right {
-                    self.right.release(right).await;
+                    self.right.release(right, tx).await;
                 }
                 Err(err)
             }
@@ -159,24 +161,46 @@ where
 
     async fn fill(
         &self,
-        to_fill: Self::Fillable,
+        (left, right): Self::Fillable,
         mut tx: SendableTx<N>,
     ) -> TransportResult<SendableTx<N>> {
-        if let Some(to_fill) = to_fill.0 {
-            tx = self.left.fill(to_fill, tx).await?;
-        };
-        if let Some(to_fill) = to_fill.1 {
-            tx = self.right.fill(to_fill, tx).await?;
-        };
+        let unfilled_nonce = tx.as_builder().is_some_and(|tx| tx.nonce().is_none());
+        if let Some(left) = left {
+            // The request is needed to release the right value if the left fill fails.
+            let request = right.as_ref().and_then(|_| tx.as_builder().cloned());
+            tx = match self.left.fill(left, tx).await {
+                Ok(tx) => tx,
+                Err(err) => {
+                    if let Some((right, request)) = right.zip(request) {
+                        self.right.release(right, &request).await;
+                    }
+                    return Err(err);
+                }
+            };
+        }
+        if let Some(right) = right {
+            // A nonce the left side filled in this round is unused if the right fill fails.
+            let left_nonce =
+                tx.as_builder().filter(|_| unfilled_nonce).and_then(|tx| tx.from().zip(tx.nonce()));
+            tx = match self.right.fill(right, tx).await {
+                Ok(tx) => tx,
+                Err(err) => {
+                    if let Some((from, nonce)) = left_nonce {
+                        self.left.release_nonce(from, nonce).await;
+                    }
+                    return Err(err);
+                }
+            };
+        }
         Ok(tx)
     }
 
-    async fn release(&self, fillable: Self::Fillable) {
-        if let Some(left) = fillable.0 {
-            self.left.release(left).await;
+    async fn release(&self, (left, right): Self::Fillable, tx: &N::TransactionRequest) {
+        if let Some(left) = left {
+            self.left.release(left, tx).await;
         }
-        if let Some(right) = fillable.1 {
-            self.right.release(right).await;
+        if let Some(right) = right {
+            self.right.release(right, tx).await;
         }
     }
 
@@ -198,9 +222,9 @@ where
         Ok(())
     }
 
-    async fn on_send_failure(&self, from: Address, nonce: u64, error: &TransportError) {
-        self.left.on_send_failure(from, nonce, error).await;
-        self.right.on_send_failure(from, nonce, error).await;
+    async fn release_nonce(&self, from: Address, nonce: u64) {
+        self.left.release_nonce(from, nonce).await;
+        self.right.release_nonce(from, nonce).await;
     }
 }
 
@@ -221,8 +245,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RootProvider;
+    use crate::{
+        fillers::{CachedNonceManager, NonceFiller, NonceManager},
+        RootProvider,
+    };
     use alloy_network::Ethereum;
+    use alloy_primitives::U64;
     use alloy_rpc_client::RpcClient;
     use alloy_rpc_types_eth::TransactionRequest;
     use alloy_transport::{mock::Asserter, TransportErrorKind};
@@ -264,7 +292,7 @@ mod tests {
             Ok(tx)
         }
 
-        async fn release(&self, id: u64) {
+        async fn release(&self, id: u64, _tx: &TransactionRequest) {
             self.released.lock().unwrap().push(id);
         }
     }
@@ -308,9 +336,72 @@ mod tests {
         assert!(take_released().is_empty());
 
         let join = JoinFill::new(filler(1, false), filler(2, false));
-        join.release((Some(1), Some(2))).await;
+        join.release((Some(1), Some(2)), &tx).await;
         assert_eq!(take_released(), [1, 2]);
-        join.release((None, Some(2))).await;
+        join.release((None, Some(2)), &tx).await;
         assert_eq!(take_released(), [2]);
+    }
+
+    /// A filler that is ready while the nonce is unset and whose fill fails.
+    #[derive(Clone, Debug)]
+    struct FailingFill;
+
+    impl TxFiller for FailingFill {
+        type Fillable = ();
+
+        fn status(&self, tx: &TransactionRequest) -> FillerControlFlow {
+            if tx.nonce.is_none() {
+                FillerControlFlow::Ready
+            } else {
+                FillerControlFlow::Finished
+            }
+        }
+
+        fn fill_sync(&self, _tx: &mut SendableTx<Ethereum>) {}
+
+        async fn prepare<P: Provider>(
+            &self,
+            _provider: &P,
+            _tx: &TransactionRequest,
+        ) -> TransportResult<()> {
+            Ok(())
+        }
+
+        async fn fill(
+            &self,
+            (): (),
+            _tx: SendableTx<Ethereum>,
+        ) -> TransportResult<SendableTx<Ethereum>> {
+            Err(TransportErrorKind::custom_str("fill failed"))
+        }
+    }
+
+    #[tokio::test]
+    async fn releases_nonce_if_sibling_fill_fails() {
+        let tx = TransactionRequest::default().from(Address::ZERO);
+        let nonce_filler = NonceFiller::<CachedNonceManager>::default;
+
+        // The nonce is either filled in before the sibling fails, or never filled in.
+        for nonce_on_left in [true, false] {
+            let asserter = Asserter::new();
+            let provider = RootProvider::<Ethereum>::new(RpcClient::mocked(asserter.clone()));
+            asserter.push_success(&U64::from(5));
+            let nonces = nonce_filler();
+            let err = if nonce_on_left {
+                JoinFill::new(nonces.clone(), FailingFill)
+                    .prepare_and_fill(&provider, SendableTx::Builder(tx.clone()))
+                    .await
+            } else {
+                JoinFill::new(FailingFill, nonces.clone())
+                    .prepare_and_fill(&provider, SendableTx::Builder(tx.clone()))
+                    .await
+            }
+            .unwrap_err();
+            assert!(err.to_string().contains("fill failed"), "{err}");
+
+            let next = nonces.nonce_manager().get_next_nonce(&provider, Address::ZERO).await;
+            assert_eq!(next.unwrap(), 5, "nonce on left: {nonce_on_left}");
+            assert_eq!(asserter.requests().len(), 1);
+        }
     }
 }
