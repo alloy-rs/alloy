@@ -1038,7 +1038,7 @@ mod de {
     use core::marker::PhantomData;
     use serde::de::{
         value::{BytesDeserializer, SeqAccessDeserializer},
-        DeserializeSeed, Error as _, IntoDeserializer, SeqAccess,
+        Deserialize as _, DeserializeSeed, Error as _, IntoDeserializer, SeqAccess, Unexpected,
     };
 
     /// The values of one address or topic criterion: one value or an array of values.
@@ -1092,17 +1092,31 @@ mod de {
             let mut set = HashSet::default();
             // A `null` in the array makes the criterion match every value.
             let mut wildcard = false;
-            while let Some(value) = seq.next_element::<Option<Member<T>>>()? {
-                match value.map(|member| member.0) {
-                    Some(value) if !wildcard => {
+            let mut first = true;
+            while let Some(member) = seq.next_element::<Option<Member<T>>>()? {
+                match member {
+                    // An array of integers is one value made of bytes, such as an address, as
+                    // `ValueOrArray` tries a single value first.
+                    Some(Member::Byte(byte)) if first => {
+                        let seq = Prepended { byte: Some(byte), seq };
+                        return StrictSeq::decode(seq).map(|value: T| Criterion(value.into()));
+                    }
+                    Some(Member::Byte(byte)) => {
+                        return Err(A::Error::invalid_type(
+                            Unexpected::Unsigned(byte.into()),
+                            &"a value or null",
+                        ));
+                    }
+                    Some(Member::Value(value)) if !wildcard => {
                         set.insert(value);
                     }
-                    Some(_) => {}
+                    Some(Member::Value(_)) => {}
                     None => {
                         wildcard = true;
                         set = HashSet::default();
                     }
                 }
+                first = false;
             }
             Ok(Criterion(set.into()))
         }
@@ -1114,7 +1128,12 @@ mod de {
     /// reaches the value's visitor without being parsed first. The visitor of `FixedBytes` ignores
     /// the error of its check for an extra byte, such as a trailing comma. [`StrictSeq`] makes the
     /// value fail after all.
-    struct Member<T>(T);
+    ///
+    /// An integer is a byte of an array that is one value.
+    enum Member<T> {
+        Value(T),
+        Byte(u8),
+    }
 
     impl<'de, T> serde::Deserialize<'de> for Member<T>
     where
@@ -1140,30 +1159,66 @@ mod de {
             formatter.write_str("a value")
         }
 
+        fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            u8::deserialize(value.into_deserializer()).map(Member::Byte)
+        }
+
+        fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            u8::deserialize(value.into_deserializer()).map(Member::Byte)
+        }
+
         fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
         where
             E: serde::de::Error,
         {
-            T::deserialize(value.into_deserializer()).map(Member)
+            T::deserialize(value.into_deserializer()).map(Member::Value)
         }
 
         fn visit_bytes<E>(self, value: &[u8]) -> Result<Self::Value, E>
         where
             E: serde::de::Error,
         {
-            T::deserialize(BytesDeserializer::new(value)).map(Member)
+            T::deserialize(BytesDeserializer::new(value)).map(Member::Value)
         }
 
         fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
         where
             A: SeqAccess<'de>,
         {
-            let mut seq = StrictSeq { seq, failed: false };
-            let value = T::deserialize(SeqAccessDeserializer::new(&mut seq));
-            if seq.failed {
-                return Err(StrictSeq::<A>::error());
+            StrictSeq::decode(seq).map(Member::Value)
+        }
+    }
+
+    /// An array whose first element, a byte, has been read already.
+    struct Prepended<A> {
+        byte: Option<u8>,
+        seq: A,
+    }
+
+    impl<'de, A> SeqAccess<'de> for Prepended<A>
+    where
+        A: SeqAccess<'de>,
+    {
+        type Error = A::Error;
+
+        fn next_element_seed<S>(&mut self, seed: S) -> Result<Option<S::Value>, A::Error>
+        where
+            S: DeserializeSeed<'de>,
+        {
+            match self.byte.take() {
+                Some(byte) => seed.deserialize(byte.into_deserializer()).map(Some),
+                None => self.seq.next_element_seed(seed),
             }
-            value.map(Member)
+        }
+
+        fn size_hint(&self) -> Option<usize> {
+            self.seq.size_hint().map(|len| len.saturating_add(self.byte.is_some().into()))
         }
     }
 
@@ -1182,6 +1237,19 @@ mod de {
     {
         fn error() -> A::Error {
             A::Error::custom("invalid byte array")
+        }
+
+        /// Decodes a value from the array.
+        fn decode<T>(seq: A) -> Result<T, A::Error>
+        where
+            T: serde::Deserialize<'de>,
+        {
+            let mut seq = Self { seq, failed: false };
+            let value = T::deserialize(SeqAccessDeserializer::new(&mut seq));
+            if seq.failed {
+                return Err(Self::error());
+            }
+            value
         }
     }
 
@@ -2194,10 +2262,11 @@ mod tests {
 
     #[test]
     #[cfg(feature = "serde")]
-    fn filter_reads_arrays_as_lists_of_values() {
-        // An array of 20 integers is not one address, although an address decodes from one.
+    fn filter_decodes_arrays_of_bytes() {
+        // An array of 20 integers is one address, and an array of such arrays a list of addresses.
         let bytes = serde_json::to_string(&[1u8; 20]).unwrap();
-        assert!(serde_json::from_str::<Filter>(&format!(r#"{{"address":{bytes}}}"#)).is_err());
+        let filter: Filter = serde_json::from_str(&format!(r#"{{"address":{bytes}}}"#)).unwrap();
+        assert_eq!(filter.address, FilterSet::from(Address::repeat_byte(1)));
 
         let filter: Filter =
             serde_json::from_str(&format!(r#"{{"address":[{bytes},{bytes}]}}"#)).unwrap();
