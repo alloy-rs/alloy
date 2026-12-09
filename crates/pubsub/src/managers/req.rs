@@ -11,7 +11,8 @@ const MAX_REQUEST_REISSUES: u32 = 3;
 /// Manages in-flight requests.
 #[derive(Debug, Default)]
 pub(crate) struct RequestManager {
-    reqs: HashMap<Id, InFlight>,
+    /// In-flight requests, with the number of times each was re-issued across reconnects.
+    reqs: HashMap<Id, (InFlight, u32)>,
 }
 
 impl RequestManager {
@@ -21,8 +22,8 @@ impl RequestManager {
     }
 
     /// Retain the requests selected for replay on a new connection.
-    pub(crate) fn retain(&mut self, keep: impl FnMut(&Id, &mut InFlight) -> bool) {
-        self.reqs.retain(keep);
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Id, &mut InFlight) -> bool) {
+        self.reqs.retain(|id, (in_flight, _)| keep(id, in_flight));
     }
 
     /// Returns `true` if a request with this ID is in flight.
@@ -32,12 +33,12 @@ impl RequestManager {
 
     /// Insert a new in-flight request.
     pub(crate) fn insert(&mut self, in_flight: InFlight) {
-        self.reqs.insert(in_flight.request.id().clone(), in_flight);
+        self.reqs.insert(in_flight.request.id().clone(), (in_flight, 0));
     }
 
     /// Drain all pending requests when the service terminates.
     pub(crate) fn drain(&mut self) -> impl Iterator<Item = InFlight> + '_ {
-        self.reqs.drain().map(|(_, request)| request)
+        self.reqs.drain().map(|(_, (request, _))| request)
     }
 
     /// Handle a response by sending the payload to the waiter.
@@ -46,7 +47,7 @@ impl RequestManager {
     /// subscription ID and the in-flight request for conversion to an
     /// `ActiveSubscription`.
     pub(crate) fn handle_response(&mut self, resp: Response) -> Option<(SubId, InFlight)> {
-        if let Some(in_flight) = self.reqs.remove(&resp.id) {
+        if let Some((in_flight, _)) = self.reqs.remove(&resp.id) {
             return in_flight.fulfill(resp);
         }
         None
@@ -66,11 +67,11 @@ impl RequestManager {
         let reqs = std::mem::take(&mut self.reqs);
         let mut result = Ok(());
 
-        for (id, mut in_flight) in reqs {
-            if in_flight.reconnect_count >= MAX_REQUEST_REISSUES {
+        for (id, (in_flight, mut reconnect_count)) in reqs {
+            if reconnect_count >= MAX_REQUEST_REISSUES {
                 warn!(
                     id = %id,
-                    reconnect_count = in_flight.reconnect_count,
+                    reconnect_count,
                     "Dropping in-flight request after too many reconnects"
                 );
                 let _ = in_flight.tx.send(Err(TransportErrorKind::backend_gone()));
@@ -80,10 +81,10 @@ impl RequestManager {
             if result.is_ok() {
                 result = dispatch(in_flight.request.serialized().to_owned());
                 if result.is_ok() {
-                    in_flight.reconnect_count += 1;
+                    reconnect_count += 1;
                 }
             }
-            self.reqs.insert(id, in_flight);
+            self.reqs.insert(id, (in_flight, reconnect_count));
         }
 
         result
