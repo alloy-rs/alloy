@@ -61,28 +61,22 @@ impl<T: PubSubConnect> PubSubService<T> {
         Ok(PubSubFrontend::new(tx))
     }
 
-    /// Reconnect by dropping the backend and creating a new one.
-    async fn get_new_backend(&mut self) -> TransportResult<ConnectionHandle> {
-        let mut handle = self.connector.try_reconnect().await?;
-        std::mem::swap(&mut self.handle, &mut handle);
-        Ok(handle)
-    }
-
     /// Reconnect the backend, re-issue pending requests, and re-start active
     /// subscriptions.
     async fn reconnect(&mut self) -> TransportResult<()> {
         debug!("Reconnecting pubsub service backend");
 
-        let mut old_handle = self.get_new_backend().await?;
+        let handle = self.connector.try_reconnect().await?;
 
         debug!("Draining old backend to_handle");
 
-        // Drain the old backend
-        while let Ok(item) = old_handle.from_socket.try_recv() {
+        // Drain the old backend while it is still the current one, so that an unsubscribe for a
+        // server ID it issued does not reach the new backend.
+        while let Ok(item) = self.handle.from_socket.try_recv() {
             self.handle_item(item)?;
         }
 
-        old_handle.shutdown();
+        std::mem::replace(&mut self.handle, handle).shutdown();
 
         // Re-issue pending requests.
         self.in_flights.retain(|id, req| {
@@ -178,17 +172,23 @@ impl<T: PubSubConnect> PubSubService<T> {
             return Ok(());
         }
         if let Some(server_id) = self.subs.server_id_for(&local_id) {
-            // A string id keeps the reply from matching a request issued by `RpcClient`,
-            // which allocates numeric ids. It is not tracked in `in_flights`, so the reply is
-            // dropped on arrival.
-            let id = Id::String(format!("{UNSUBSCRIBE_PREFIX}{local_id}"));
-            let req = Request::new("eth_unsubscribe", id, [server_id]);
-            let brv = req.serialize().expect("no ser error").take_request();
-
-            self.dispatch_request(brv)?;
+            self.dispatch_unsubscribe(local_id, server_id)?;
         }
         self.subs.remove_sub(local_id);
         Ok(())
+    }
+
+    /// Ask the server to cancel its subscription `server_id`, known locally as `local_id`.
+    fn dispatch_unsubscribe(&self, local_id: B256, server_id: &SubId) -> TransportResult<()> {
+        // A string id keeps the reply from matching a request issued by `RpcClient`,
+        // which allocates numeric ids. It is not tracked in `in_flights`, so the reply is
+        // dropped on arrival. The server ID keeps the ids of two cancels for one local ID
+        // apart.
+        let id = Id::String(format!("{UNSUBSCRIBE_PREFIX}{local_id}-{server_id:?}"));
+        let req = Request::new("eth_unsubscribe", id, [server_id]);
+        let brv = req.serialize().expect("no ser error").take_request();
+
+        self.dispatch_request(brv)
     }
 
     /// Service an instruction
@@ -226,15 +226,27 @@ impl<T: PubSubConnect> PubSubService<T> {
     ) -> TransportResult<()> {
         let request = in_flight.request;
         let id = request.id().clone();
+        let local_id = request.params_hash();
 
         // Nobody waits for the response and the subscription is gone, e.g. it was unsubscribed
-        // while being re-issued after a reconnect. Don't re-create it without a consumer.
-        if in_flight.tx.is_closed() && !self.subs.contains(&request.params_hash()) {
+        // while being re-issued after a reconnect. Don't re-create it without a consumer, and
+        // cancel it on the server, which otherwise keeps sending its notifications. A server
+        // that merges subscriptions can repeat a server ID that another subscription routes:
+        // that one is live, so it is not cancelled.
+        if in_flight.tx.is_closed() && !self.subs.contains(&local_id) {
+            if self.subs.local_id_for(&server_id).is_none() {
+                // A failed dispatch means that the backend is gone, and the subscription with it.
+                let _ = self.dispatch_unsubscribe(local_id, &server_id);
+            }
             return Ok(());
         }
 
-        let sub = self.subs.upsert(request, server_id, in_flight.channel_size);
-        let local_id = *sub.local_id();
+        // A request with the params of an active subscription takes over its routing. Cancel
+        // the server ID that it replaces, as its notifications are no longer routed.
+        if let Some(replaced) = self.subs.server_id_for(&local_id).filter(|id| **id != server_id) {
+            let _ = self.dispatch_unsubscribe(local_id, replaced);
+        }
+        self.subs.upsert(request, server_id, in_flight.channel_size);
 
         // Serialized B256 is always a valid serialized U256 too.
         let ser_alias = to_json_raw_value(&local_id)?;
@@ -608,7 +620,7 @@ mod tests {
             Request::new("eth_subscribe", Id::Number(3), ["newHeads"]).serialize().unwrap();
         let expected = request.serialized().get().to_owned();
         // A pending caller subscription keeps its wire ID until it is acknowledged.
-        let (pending, response) = InFlight::new(request, 16);
+        let (pending, response) = InFlight::new(request.clone(), 16);
         drop(response);
         service.in_flights.insert(pending);
 
@@ -620,6 +632,43 @@ mod tests {
             Err(mpsc::error::TryRecvError::Empty)
         ));
         assert_eq!(service.in_flights.len(), 1);
+
+        // The backend acknowledges the subscription, then it is replaced before the service
+        // reads the acknowledgement. Nobody waits for the subscription, so the service cancels
+        // it on the backend that issued the server ID, not on the next one.
+        let (next, mut next_interface) = ConnectionHandle::new();
+        *service.connector.0.lock().unwrap() = Some(next);
+        let ack = r#"{"jsonrpc":"2.0","id":3,"result":"0x1"}"#;
+        replacement_interface.send_to_frontend(serde_json::from_str(ack).unwrap()).unwrap();
+
+        service.reconnect().await.unwrap();
+
+        let unsub = replacement_interface.from_frontend.try_recv().unwrap();
+        assert!(unsub.get().contains(r#""method":"eth_unsubscribe","params":["0x1"]"#));
+        assert!(matches!(
+            next_interface.from_frontend.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(service.in_flights.len(), 0);
+        assert_eq!(service.subs.len(), 0);
+
+        // A backend that is gone takes its subscriptions with it, so a failed cancel is not an
+        // error, neither for an abandoned response nor for a replaced server ID.
+        drop(next_interface);
+        let (pending, response) = InFlight::new(request.clone(), 16);
+        drop(response);
+        service.in_flights.insert(pending);
+        service.handle_item(serde_json::from_str(ack).unwrap()).unwrap();
+        assert_eq!(service.subs.len(), 0);
+
+        let (live, _response) = InFlight::new(request.clone(), 16);
+        service.in_flights.insert(live);
+        service.handle_item(serde_json::from_str(ack).unwrap()).unwrap();
+        let (live, _response) = InFlight::new(request, 16);
+        service.in_flights.insert(live);
+        let ack = r#"{"jsonrpc":"2.0","id":3,"result":"0x2"}"#;
+        service.handle_item(serde_json::from_str(ack).unwrap()).unwrap();
+        assert_eq!(service.subs.len(), 1);
     }
 
     #[tokio::test]
