@@ -30,8 +30,8 @@ mod tests {
     use super::*;
     use alloy_primitives::{address, hex, U256};
     use alloy_provider::{
-        ext::AnvilApi, CallItem, Failure, MulticallBuilder, Provider, ProviderBuilder,
-        MULTICALL3_ADDRESS,
+        ext::AnvilApi, CallItem, CallItemBuilder, Failure, MulticallBuilder, Provider,
+        ProviderBuilder, MULTICALL3_ADDRESS,
     };
     use alloy_rpc_types_eth::BlockId;
     use alloy_sol_types::sol;
@@ -260,6 +260,22 @@ mod tests {
         assert_eq!(c1.unwrap(), U256::ZERO);
         assert!(inc.is_err_and(|failure| matches!(failure, Failure { idx: 1, return_data: _ })));
         assert_eq!(c2.unwrap(), U256::ZERO);
+
+        // `CallItemBuilder::new` keeps the value set on the call builder.
+        let increment_call =
+            CallItemBuilder::new(payable_counter.increment().value(U256::from(100)));
+
+        let multicall = provider
+            .multicall()
+            .add(payable_counter.counter())
+            .add_call(increment_call)
+            .add(payable_counter.counter());
+
+        let (c1, inc, c2) = multicall.aggregate3_value().await.unwrap();
+
+        assert_eq!(c1.unwrap(), U256::ZERO);
+        assert!(inc.is_ok());
+        assert_eq!(c2.unwrap(), U256::from(1));
     }
 
     #[tokio::test]
