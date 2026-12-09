@@ -12,7 +12,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tower::{Layer, Service};
+use tower::{Layer, Service, ServiceExt};
 use tracing::trace;
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -352,6 +352,7 @@ where
                     );
 
                     sleep(total_backoff).await;
+                    inner.ready().await?;
                 } else {
                     // An error payload is returned as received, so the other responses of a
                     // batch still reach their callers.
@@ -616,5 +617,92 @@ mod tests {
 
         drop(future);
         assert_eq!(Arc::strong_count(&state), 2);
+    }
+
+    /// A service that must be polled ready before each call, like
+    /// `tower::limit::ConcurrencyLimit`. A clone starts unready.
+    struct ReadinessGated {
+        calls: Arc<AtomicU32>,
+        polls: Arc<AtomicU32>,
+        fail_retry_ready: bool,
+        ready: bool,
+    }
+
+    impl ReadinessGated {
+        fn new(fail_retry_ready: bool) -> Self {
+            Self { calls: Arc::default(), polls: Arc::default(), fail_retry_ready, ready: false }
+        }
+    }
+
+    impl Clone for ReadinessGated {
+        fn clone(&self) -> Self {
+            Self {
+                calls: self.calls.clone(),
+                polls: self.polls.clone(),
+                fail_retry_ready: self.fail_retry_ready,
+                ready: false,
+            }
+        }
+    }
+
+    impl Service<RequestPacket> for ReadinessGated {
+        type Response = ResponsePacket;
+        type Error = TransportError;
+        type Future = TransportFut<'static>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_retry_ready && self.calls.load(Ordering::SeqCst) > 0 {
+                return Poll::Ready(Err(TransportErrorKind::http_error(
+                    503,
+                    "unavailable".to_owned(),
+                )));
+            }
+            self.ready = true;
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _req: RequestPacket) -> Self::Future {
+            assert!(std::mem::take(&mut self.ready), "poll_ready must be called first");
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(TransportErrorKind::http_error(429, "rate limited".to_owned())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn inner_is_polled_ready_before_each_retry() {
+        for max_retries in [0, 1] {
+            let inner = ReadinessGated::new(false);
+            let (calls, polls) = (inner.calls.clone(), inner.polls.clone());
+            let service = RetryBackoffLayer::new(max_retries, 0, 10).layer(inner);
+            let request = RequestPacket::Single(
+                alloy_json_rpc::Request::new("test", alloy_json_rpc::Id::Number(1), ())
+                    .serialize()
+                    .unwrap(),
+            );
+
+            let err = service.oneshot(request).await.unwrap_err();
+            assert!(err.as_transport_err().unwrap().as_custom().is_some());
+            assert_eq!(calls.load(Ordering::SeqCst), max_retries + 1);
+            assert_eq!(polls.load(Ordering::SeqCst), max_retries + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_returns_inner_readiness_error() {
+        // 503 is retryable, but a service that failed `poll_ready` should be discarded.
+        let inner = ReadinessGated::new(true);
+        let (calls, polls) = (inner.calls.clone(), inner.polls.clone());
+        let service = RetryBackoffLayer::new(3, 0, 10).layer(inner);
+        let request = RequestPacket::Single(
+            alloy_json_rpc::Request::new("test", alloy_json_rpc::Id::Number(1), ())
+                .serialize()
+                .unwrap(),
+        );
+
+        let err = service.oneshot(request).await.unwrap_err();
+        assert_eq!(err.as_transport_err().unwrap().as_http_error().unwrap().status, 503);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
     }
 }
