@@ -38,7 +38,8 @@ pub struct TxEip8141WithSidecar<T> {
 /// The EIP-8141 network representation, with an optional blob sidecar.
 ///
 /// Transactions without blob hashes are propagated in their canonical form. Transactions with
-/// blob hashes use the sidecar wrapper.
+/// blob hashes use the sidecar wrapper. Decoding rejects a form that does not match the
+/// transaction's blob hashes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TxEip8141Variant<T> {
     /// A canonical EIP-8141 transaction without a sidecar.
@@ -141,7 +142,13 @@ impl<T: Decodable7594> Decodable for TxEip8141Variant<T> {
         let mut remaining = *buf;
         let fields = Header::decode_bytes(&mut remaining, true)?;
         if fields.first().is_some_and(|byte| *byte >= 0xc0) {
-            return TxEip8141WithSidecar::decode(buf).map(Self::TxEip8141WithSidecar);
+            let tx = TxEip8141WithSidecar::decode(buf)?;
+            if tx.tx.blob_versioned_hashes.is_empty() {
+                return Err(alloy_rlp::Error::Custom(
+                    "pooled frame transaction without blobs must not carry a sidecar",
+                ));
+            }
+            return Ok(Self::TxEip8141WithSidecar(tx));
         }
         let tx = TxEip8141::decode(buf)?;
         if !tx.blob_versioned_hashes.is_empty() {
