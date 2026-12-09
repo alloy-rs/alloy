@@ -234,8 +234,8 @@ pub trait TxFiller<N: Network = Ethereum>: Clone + Send + Sync + std::fmt::Debug
         tx: SendableTx<N>,
     ) -> impl_future!(<Output = TransportResult<SendableTx<N>>>);
 
-    /// Called with a value prepared for `tx` that won't be filled in, because preparing or filling
-    /// another filler in the same round failed, so that fillers that reserved state in
+    /// Called with a value prepared for `tx` that won't be filled in, because preparing another
+    /// filler in the same round failed, so that fillers that reserved state in
     /// [`TxFiller::prepare`] can release it.
     fn release(
         &self,
@@ -311,7 +311,8 @@ pub trait TxFiller<N: Network = Ethereum>: Clone + Send + Sync + std::fmt::Debug
     /// it.
     ///
     /// This is not called for a nonce the caller set, or for a transaction that
-    /// [`FillProvider::fill`] returns.
+    /// [`FillProvider::fill`] returns. The nonce is read at the end of the round that filled it
+    /// in, so fillers must not overwrite it in that same round.
     fn release_nonce(&self, from: Address, nonce: u64) -> impl_future!(<Output = ()>) {
         let _ = (from, nonce);
         // This is a no-op by default
@@ -410,7 +411,7 @@ where
             };
             if let Some(from) = unfilled_from {
                 filled = match &tx {
-                    SendableTx::Builder(tx) => Some(tx.from().unwrap_or(from)).zip(tx.nonce()),
+                    SendableTx::Builder(tx) => tx.nonce().map(|nonce| (from, nonce)),
                     SendableTx::Envelope(tx) => {
                         Some((from, alloy_consensus::Transaction::nonce(tx)))
                     }
@@ -1253,10 +1254,11 @@ mod tests {
         let err = err.unwrap_err();
         assert!(err.to_string().contains("missing properties"), "{err}");
 
-        // The nonce never left the process, so it's handed out again without a refetch.
+        // The nonce was never sent, so it's handed out again while the node doesn't have it.
+        asserter.push_success(&U64::from(5));
         let manager = provider.filler().left().nonce_manager();
         assert_eq!(manager.get_next_nonce(provider.inner(), from).await.unwrap(), 5);
-        assert_eq!(asserter.requests().len(), 1);
+        assert_eq!(asserter.requests().len(), 2);
     }
 
     /// A filler that, once the nonce is set, moves it by `delta` and sets the gas limit.
@@ -1319,10 +1321,11 @@ mod tests {
             assert!(err.to_string().contains("missing properties"), "{err}");
 
             // 6 is released, not the nonce the transaction ended up with.
+            asserter.push_success(&U64::from(5));
             let next = manager.get_next_nonce(provider.inner(), from).await.unwrap();
             assert_eq!(next, 6, "delta {delta}");
             assert_eq!(manager.get_next_nonce(provider.inner(), from).await.unwrap(), 7);
-            assert_eq!(asserter.requests().len(), 1);
+            assert_eq!(asserter.requests().len(), 2);
         }
     }
 
@@ -1341,9 +1344,10 @@ mod tests {
         let err = err.unwrap_err();
         assert!(err.to_string().contains("Tx filler loop detected"), "{err}");
 
+        asserter.push_success(&U64::from(5));
         let manager = provider.filler().left().nonce_manager();
         assert_eq!(manager.get_next_nonce(provider.inner(), from).await.unwrap(), 5);
-        assert_eq!(asserter.requests().len(), 1);
+        assert_eq!(asserter.requests().len(), 2);
     }
 
     #[tokio::test]

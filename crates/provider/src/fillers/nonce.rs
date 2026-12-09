@@ -56,11 +56,12 @@ impl NonceManager for SimpleNonceManager {
 /// then reserves subsequent nonces locally as transactions are filled. Clones share the same
 /// per-address state, so they can allocate distinct nonces to concurrent requests.
 ///
-/// The local nonce advances before broadcast. If a transaction is never sent, because filling it
-/// failed or it failed the checks before sending, its nonce is released ([`NonceManager::release`])
-/// and handed out again, lowest first. A transaction the node rejects, a chain reorganization, or a
-/// transaction sent through another manager can still leave it out of sync with the node; it does
-/// not resynchronize automatically.
+/// The local nonce advances before broadcast. If filling a transaction fails, or it fails the
+/// checks before sending, its nonce is released ([`NonceManager::release`]) and handed out again,
+/// lowest first, unless the node's pending nonce, fetched before a released nonce is reused, shows
+/// it was used in the meantime. A transaction the node rejects, a send that is dropped before it
+/// completes, a chain reorganization, or a transaction sent through another manager can still leave
+/// it out of sync with the node; it does not resynchronize automatically.
 ///
 /// There is also an alternative implementation [`SimpleNonceManager`] that does not store the
 /// transaction count locally.
@@ -94,9 +95,17 @@ impl NonceManager for CachedNonceManager {
         };
 
         let mut account = account.lock().await;
-        if let Some(nonce) = account.released.pop_first() {
-            trace!(%address, nonce, "reusing released nonce");
-            return Ok(nonce);
+        if !account.released.is_empty() {
+            // A released nonce may have been used since, e.g. by a transaction the caller sent with
+            // an explicit nonce, so released nonces below the node's pending nonce are dropped.
+            let pending = provider.get_transaction_count(address).pending().await?;
+            account.released = account.released.split_off(&pending);
+            // Every nonce handed out is below `next`, so none is outstanding above `pending`.
+            account.next = account.next.map(|next| next.max(pending));
+            if let Some(nonce) = account.released.pop_first() {
+                trace!(%address, nonce, "reusing released nonce");
+                return Ok(nonce);
+            }
         }
 
         let nonce = match account.next {
@@ -409,10 +418,31 @@ mod tests {
             manager.release(Address::ZERO, nonce).await;
         }
 
-        for nonce in [1, 2, 3, 5] {
+        // The pending nonce is fetched before each reuse, and the node hasn't seen 1 to 4 yet.
+        for nonce in [1, 2, 3] {
+            asserter.push_success(&U64::from(1));
             assert_eq!(next_nonce(&manager, &provider).await, nonce);
         }
-        assert_eq!(asserter.requests().len(), 1);
+        assert_eq!(next_nonce(&manager, &provider).await, 5);
+        assert_eq!(asserter.requests().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn drops_released_nonce_the_node_has() {
+        let (provider, asserter) = mocked_provider();
+        let manager = CachedNonceManager::default();
+        asserter.push_success(&U64::from(0));
+        for nonce in 0..3 {
+            assert_eq!(next_nonce(&manager, &provider).await, nonce);
+        }
+        manager.release(Address::ZERO, 1).await;
+
+        // Another sender filled the gap with an explicit nonce and sent more, so 1 isn't handed
+        // out again and the local nonce catches up.
+        asserter.push_success(&U64::from(5));
+        assert_eq!(next_nonce(&manager, &provider).await, 5);
+        assert_eq!(next_nonce(&manager, &provider).await, 6);
+        assert_eq!(asserter.requests().len(), 2);
     }
 
     #[tokio::test]

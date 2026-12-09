@@ -16,9 +16,10 @@ use futures::join;
 /// Ready fillers run [`TxFiller::prepare`] concurrently on the same transaction request.
 /// Their prepared values are then applied by [`TxFiller::fill`] from left to right.
 /// Both preparations finish before either [`TxFiller::fill`] is called. If only one of them fails,
-/// the other's prepared value is passed to [`TxFiller::release`]. If the left [`TxFiller::fill`]
-/// fails, the right prepared value is released, and if the right one fails after the left one
-/// filled in the nonce, that nonce is passed to [`TxFiller::release_nonce`].
+/// the other's prepared value is passed to [`TxFiller::release`]. If the right [`TxFiller::fill`]
+/// fails after the left one filled in the nonce, that nonce is passed to
+/// [`TxFiller::release_nonce`]. A value prepared on the right is not released if the left `fill`
+/// fails, since `fill` doesn't return the request on failure.
 /// [`TxFiller::fill_sync`] also runs from left to right.
 ///
 /// [`TransactionRequest`]: alloy_rpc_types_eth::TransactionRequest
@@ -166,17 +167,7 @@ where
     ) -> TransportResult<SendableTx<N>> {
         let unfilled_nonce = tx.as_builder().is_some_and(|tx| tx.nonce().is_none());
         if let Some(left) = left {
-            // The request is needed to release the right value if the left fill fails.
-            let request = right.as_ref().and_then(|_| tx.as_builder().cloned());
-            tx = match self.left.fill(left, tx).await {
-                Ok(tx) => tx,
-                Err(err) => {
-                    if let Some((right, request)) = right.zip(request) {
-                        self.right.release(right, &request).await;
-                    }
-                    return Err(err);
-                }
-            };
+            tx = self.left.fill(left, tx).await?;
         }
         if let Some(right) = right {
             // A nonce the left side filled in this round is unused if the right fill fails.
@@ -378,30 +369,23 @@ mod tests {
 
     #[tokio::test]
     async fn releases_nonce_if_sibling_fill_fails() {
+        let asserter = Asserter::new();
+        let provider = RootProvider::<Ethereum>::new(RpcClient::mocked(asserter.clone()));
+        asserter.push_success(&U64::from(5));
+        let nonces = NonceFiller::<CachedNonceManager>::default();
         let tx = TransactionRequest::default().from(Address::ZERO);
-        let nonce_filler = NonceFiller::<CachedNonceManager>::default;
 
-        // The nonce is either filled in before the sibling fails, or never filled in.
-        for nonce_on_left in [true, false] {
-            let asserter = Asserter::new();
-            let provider = RootProvider::<Ethereum>::new(RpcClient::mocked(asserter.clone()));
-            asserter.push_success(&U64::from(5));
-            let nonces = nonce_filler();
-            let err = if nonce_on_left {
-                JoinFill::new(nonces.clone(), FailingFill)
-                    .prepare_and_fill(&provider, SendableTx::Builder(tx.clone()))
-                    .await
-            } else {
-                JoinFill::new(FailingFill, nonces.clone())
-                    .prepare_and_fill(&provider, SendableTx::Builder(tx.clone()))
-                    .await
-            }
+        // The nonce is filled in before the sibling on its right fails.
+        let err = JoinFill::new(nonces.clone(), FailingFill)
+            .prepare_and_fill(&provider, SendableTx::Builder(tx))
+            .await
             .unwrap_err();
-            assert!(err.to_string().contains("fill failed"), "{err}");
+        assert!(err.to_string().contains("fill failed"), "{err}");
 
-            let next = nonces.nonce_manager().get_next_nonce(&provider, Address::ZERO).await;
-            assert_eq!(next.unwrap(), 5, "nonce on left: {nonce_on_left}");
-            assert_eq!(asserter.requests().len(), 1);
-        }
+        // The node still reports 5 as pending before the released nonce is reused.
+        asserter.push_success(&U64::from(5));
+        let next = nonces.nonce_manager().get_next_nonce(&provider, Address::ZERO).await;
+        assert_eq!(next.unwrap(), 5);
+        assert_eq!(asserter.requests().len(), 2);
     }
 }
