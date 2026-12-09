@@ -94,21 +94,26 @@ impl NonceManager for CachedNonceManager {
             Arc::clone(rm.value())
         };
 
-        let mut account = account.lock().await;
-        if !account.released.is_empty() {
+        let mut state = account.lock().await;
+        if !state.released.is_empty() {
             // A released nonce may have been used since, e.g. by a transaction the caller sent with
             // an explicit nonce, so released nonces below the node's pending nonce are dropped.
+            // The lock isn't held while fetching, so that releasing a nonce never waits on the
+            // node. Nonces the node had when it answered are still used, so dropping them after
+            // other tasks took or released nonces in the meantime is safe.
+            drop(state);
             let pending = provider.get_transaction_count(address).pending().await?;
-            account.released = account.released.split_off(&pending);
+            state = account.lock().await;
+            state.released = state.released.split_off(&pending);
             // Every nonce handed out is below `next`, so none is outstanding above `pending`.
-            account.next = account.next.map(|next| next.max(pending));
-            if let Some(nonce) = account.released.pop_first() {
+            state.next = state.next.map(|next| next.max(pending));
+            if let Some(nonce) = state.released.pop_first() {
                 trace!(%address, nonce, "reusing released nonce");
                 return Ok(nonce);
             }
         }
 
-        let nonce = match account.next {
+        let nonce = match state.next {
             Some(nonce) => nonce,
             None => {
                 // Initialize the nonce if we haven't seen this account before.
@@ -118,7 +123,7 @@ impl NonceManager for CachedNonceManager {
         };
         trace!(%address, nonce, "incrementing nonce");
         // No nonce follows `u64::MAX`, so it's fetched again instead.
-        account.next = nonce.checked_add(1);
+        state.next = nonce.checked_add(1);
         Ok(nonce)
     }
 
@@ -443,6 +448,39 @@ mod tests {
         assert_eq!(next_nonce(&manager, &provider).await, 5);
         assert_eq!(next_nonce(&manager, &provider).await, 6);
         assert_eq!(asserter.requests().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn release_does_not_wait_on_pending_nonce_fetch() {
+        let (provider, asserter) = mocked_provider();
+        let manager = CachedNonceManager::default();
+        asserter.push_success(&U64::from(0));
+        for nonce in 0..3 {
+            assert_eq!(next_nonce(&manager, &provider).await, nonce);
+        }
+        manager.release(Address::ZERO, 0).await;
+
+        // Reusing the released nonce fetches the pending nonce from a node that never answers.
+        let stalled = RootProvider::<alloy_network::Ethereum>::new(RpcClient::new(
+            tower::service_fn(|_| -> alloy_transport::TransportFut<'static> {
+                Box::pin(std::future::pending())
+            }),
+            true,
+        ));
+        let fetch = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.get_next_nonce(&stalled, Address::ZERO).await }
+        });
+        tokio::task::yield_now().await;
+
+        let release = manager.release(Address::ZERO, 1);
+        tokio::time::timeout(std::time::Duration::from_secs(1), release).await.unwrap();
+        fetch.abort();
+
+        asserter.push_success(&U64::from(0));
+        assert_eq!(next_nonce(&manager, &provider).await, 0);
+        asserter.push_success(&U64::from(0));
+        assert_eq!(next_nonce(&manager, &provider).await, 1);
     }
 
     #[tokio::test]
