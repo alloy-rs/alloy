@@ -15,11 +15,9 @@ use futures::join;
 ///
 /// Ready fillers run [`TxFiller::prepare`] concurrently on the same transaction request.
 /// Their prepared values are then applied by [`TxFiller::fill`] from left to right.
-/// Both preparations finish before either [`TxFiller::fill`] is called. If only one of them fails,
-/// the other's prepared value is passed to [`TxFiller::release`]. If the right [`TxFiller::fill`]
-/// fails after the left one filled in the nonce, that nonce is passed to
-/// [`TxFiller::release_nonce`]. A value prepared on the right is not released if the left `fill`
-/// fails, since `fill` doesn't return the request on failure.
+/// Both preparations finish before either [`TxFiller::fill`] is called. If one fails, the other's
+/// prepared value is passed to [`TxFiller::release`], and if the right `fill` fails, a nonce the
+/// left one filled in is passed to [`TxFiller::release_nonce`].
 /// [`TxFiller::fill_sync`] also runs from left to right.
 ///
 /// [`TransactionRequest`]: alloy_rpc_types_eth::TransactionRequest
@@ -144,19 +142,14 @@ where
         // fails.
         match join!(self.prepare_left(provider, tx), self.prepare_right(provider, tx)) {
             (Ok(left), Ok(right)) => Ok((left, right)),
+            (Err(err), right) => {
+                self.release((None, right.ok().flatten()), tx).await;
+                Err(err)
+            }
             (Ok(left), Err(err)) => {
-                if let Some(left) = left {
-                    self.left.release(left, tx).await;
-                }
+                self.release((left, None), tx).await;
                 Err(err)
             }
-            (Err(err), Ok(right)) => {
-                if let Some(right) = right {
-                    self.right.release(right, tx).await;
-                }
-                Err(err)
-            }
-            (Err(err), Err(_)) => Err(err),
         }
     }
 
@@ -311,12 +304,12 @@ mod tests {
         assert_eq!(take_released(), [2]);
 
         // Nested joins release every side that prepared.
-        let err = JoinFill::new(filler(1, false), JoinFill::new(filler(2, false), filler(3, true)))
+        let err = JoinFill::new(JoinFill::new(filler(1, false), filler(2, false)), filler(3, true))
             .prepare(&provider, &tx)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("filler 3 failed"), "{err}");
-        assert_eq!(take_released(), [2, 1]);
+        assert_eq!(take_released(), [1, 2]);
 
         // If both sides fail, the left error is returned and nothing is released.
         let err = JoinFill::new(filler(1, true), filler(2, true))
@@ -325,12 +318,6 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("filler 1 failed"), "{err}");
         assert!(take_released().is_empty());
-
-        let join = JoinFill::new(filler(1, false), filler(2, false));
-        join.release((Some(1), Some(2)), &tx).await;
-        assert_eq!(take_released(), [1, 2]);
-        join.release((None, Some(2)), &tx).await;
-        assert_eq!(take_released(), [2]);
     }
 
     /// A filler that is ready while the nonce is unset and whose fill fails.

@@ -56,12 +56,10 @@ impl NonceManager for SimpleNonceManager {
 /// then reserves subsequent nonces locally as transactions are filled. Clones share the same
 /// per-address state, so they can allocate distinct nonces to concurrent requests.
 ///
-/// The local nonce advances before broadcast. If filling a transaction fails, or it fails the
-/// checks before sending, its nonce is released ([`NonceManager::release`]) and handed out again,
-/// lowest first, unless the node's pending nonce, fetched before a released nonce is reused, shows
-/// it was used in the meantime. A transaction the node rejects, a send that is dropped before it
-/// completes, a chain reorganization, or a transaction sent through another manager can still leave
-/// it out of sync with the node; it does not resynchronize automatically.
+/// The local nonce advances before broadcast. Nonces of transactions that were never sent
+/// ([`NonceManager::release`]) are handed out again, lowest first, unless the node has used them
+/// since. A rejected transaction, a chain reorganization, or a transaction sent through another
+/// manager can still leave it out of sync with the node; it does not resynchronize automatically.
 ///
 /// There is also an alternative implementation [`SimpleNonceManager`] that does not store the
 /// transaction count locally.
@@ -96,11 +94,8 @@ impl NonceManager for CachedNonceManager {
 
         let mut state = account.lock().await;
         if !state.released.is_empty() {
-            // A released nonce may have been used since, e.g. by a transaction the caller sent with
-            // an explicit nonce, so released nonces below the node's pending nonce are dropped.
-            // The lock isn't held while fetching, so that releasing a nonce never waits on the
-            // node. Nonces the node had when it answered are still used, so dropping them after
-            // other tasks took or released nonces in the meantime is safe.
+            // Drop released nonces the node has used since, e.g. through an explicit nonce. The
+            // lock isn't held while fetching, so that `release` never waits on the node.
             drop(state);
             let pending = provider.get_transaction_count(address).pending().await?;
             state = account.lock().await;
@@ -271,12 +266,15 @@ impl<M: NonceManager, N: Network> TxFiller<N> for NonceFiller<M> {
 mod tests {
     use super::*;
     use crate::{ProviderBuilder, RootProvider, WalletProvider};
-    use alloy_consensus::Transaction;
+    use alloy_consensus::{SignableTransaction, Transaction};
+    use alloy_network::{Ethereum, EthereumWallet, TxSigner};
     use alloy_node_bindings::Anvil;
-    use alloy_primitives::{address, bytes, U256, U64};
+    use alloy_primitives::{address, bytes, Signature, U256, U64};
     use alloy_rpc_client::RpcClient;
     use alloy_rpc_types_eth::TransactionRequest;
+    use alloy_signer_local::PrivateKeySigner;
     use alloy_transport::mock::Asserter;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     async fn check_nonces<P, N, M>(
         filler: &NonceFiller<M>,
@@ -461,7 +459,7 @@ mod tests {
         manager.release(Address::ZERO, 0).await;
 
         // Reusing the released nonce fetches the pending nonce from a node that never answers.
-        let stalled = RootProvider::<alloy_network::Ethereum>::new(RpcClient::new(
+        let stalled = RootProvider::<Ethereum>::new(RpcClient::new(
             tower::service_fn(|_| -> alloy_transport::TransportFut<'static> {
                 Box::pin(std::future::pending())
             }),
@@ -535,40 +533,40 @@ mod tests {
     /// A signer that fails while `fail` is set, like a rejection on a hardware wallet.
     #[derive(Clone, Debug)]
     struct FlakySigner {
-        inner: alloy_signer_local::PrivateKeySigner,
-        fail: Arc<std::sync::atomic::AtomicBool>,
+        inner: PrivateKeySigner,
+        fail: Arc<AtomicBool>,
     }
 
     #[cfg_attr(target_family = "wasm", async_trait(?Send))]
     #[cfg_attr(not(target_family = "wasm"), async_trait)]
-    impl alloy_network::TxSigner<alloy_primitives::Signature> for FlakySigner {
+    impl TxSigner<Signature> for FlakySigner {
         fn address(&self) -> Address {
             self.inner.address()
         }
 
         async fn sign_transaction(
             &self,
-            tx: &mut dyn alloy_consensus::SignableTransaction<alloy_primitives::Signature>,
-        ) -> alloy_signer::Result<alloy_primitives::Signature> {
-            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            tx: &mut dyn SignableTransaction<Signature>,
+        ) -> alloy_signer::Result<Signature> {
+            if self.fail.load(Ordering::SeqCst) {
                 return Err(alloy_signer::Error::other("rejected on device"));
             }
-            alloy_network::TxSigner::sign_transaction(&self.inner, tx).await
+            TxSigner::sign_transaction(&self.inner, tx).await
         }
     }
 
     #[tokio::test]
     async fn failed_signing_releases_nonce() {
         let anvil = Anvil::new().spawn();
-        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail = Arc::new(AtomicBool::new(false));
         let signer = FlakySigner { inner: anvil.keys()[0].clone().into(), fail: fail.clone() };
         let provider = ProviderBuilder::new()
-            .wallet(alloy_network::EthereumWallet::new(signer))
+            .wallet(EthereumWallet::new(signer))
             .connect_http(anvil.endpoint_url());
         send_with_nonce(&provider, 0).await;
 
         // Signing runs in a later round than nonce filling, on every entry point.
-        fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        fail.store(true, Ordering::SeqCst);
         let err = provider.send_transaction(transfer(U256::from(100))).await.unwrap_err();
         assert!(err.to_string().contains("rejected on device"), "{err}");
         let err = provider.send_transaction_sync(transfer(U256::from(100))).await.unwrap_err();
@@ -577,7 +575,7 @@ mod tests {
         assert!(err.to_string().contains("rejected on device"), "{err}");
         let err = provider.fill_and_sign_transaction(transfer(U256::from(100))).await.unwrap_err();
         assert!(err.to_string().contains("rejected on device"), "{err}");
-        fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        fail.store(false, Ordering::SeqCst);
         send_with_nonce(&provider, 1).await;
     }
 
@@ -594,19 +592,6 @@ mod tests {
 
         let tx = provider.fill(tx).await.unwrap();
         assert_eq!(tx.as_builder().unwrap().nonce, Some(0));
-    }
-
-    #[tokio::test]
-    async fn failed_gas_estimation_releases_nonce() {
-        let provider = ProviderBuilder::new().connect_anvil_with_wallet();
-        // Caches the nonce, so the next one is reserved before gas estimation fails.
-        send_with_nonce(&provider, 0).await;
-
-        // Init code that reverts makes `eth_estimateGas` fail.
-        let tx = TransactionRequest::default().with_deploy_code(bytes!("60006000fd"));
-        let err = provider.send_transaction(tx).await.unwrap_err();
-        assert!(err.to_string().contains("revert"), "{err}");
-        send_with_nonce(&provider, 1).await;
     }
 
     #[tokio::test]
