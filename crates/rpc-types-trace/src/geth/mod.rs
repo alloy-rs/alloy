@@ -217,7 +217,7 @@ pub enum GethTrace {
     /// The response for call tracer
     CallTracer(CallFrame),
     /// The response for the flat call tracer
-    FlatCallTracer(#[serde(with = "flat_wire")] FlatCallFrame),
+    FlatCallTracer(#[serde(serialize_with = "flat_wire::serialize")] FlatCallFrame),
     /// The response for four byte tracer
     FourByteTracer(FourByteFrame),
     /// The response for pre-state byte tracer

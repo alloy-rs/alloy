@@ -499,7 +499,8 @@ impl<'de> Deserialize<'de> for TraceOutput {
                 Ok(Self::Call(CallOutput { gas_used, output: output.unwrap_or_default() }))
             }
             (Some(_), None) => Err(de::Error::missing_field("code")),
-            (None, Some(_)) => Err(de::Error::missing_field("address")),
+            // Geth returns revert data in `code` when a creation produced no address.
+            (None, Some(code)) => Ok(Self::Call(CallOutput { gas_used, output: code })),
         }
     }
 }
@@ -1160,19 +1161,12 @@ mod tests {
     }
 
     #[test]
-    fn test_trace_output_rejects_partial_create_output() {
+    fn test_trace_output_rejects_created_address_without_code() {
         let missing_code = r#"{
             "address": "0x0000000000000000000000000000000000000001",
             "gasUsed": "0x10"
         }"#;
         let err = serde_json::from_str::<TraceOutput>(missing_code).unwrap_err().to_string();
         assert!(err.contains("code"), "{err}");
-
-        let missing_address = r#"{
-            "code": "0x6080",
-            "gasUsed": "0x10"
-        }"#;
-        let err = serde_json::from_str::<TraceOutput>(missing_address).unwrap_err().to_string();
-        assert!(err.contains("address"), "{err}");
     }
 }
