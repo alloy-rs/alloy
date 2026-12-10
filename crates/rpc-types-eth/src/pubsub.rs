@@ -262,9 +262,7 @@ impl<'a> serde::Deserialize<'a> for Params {
         D: serde::Deserializer<'a>,
     {
         use crate::filter::FilterFields;
-        use serde::de::{
-            DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess, Unexpected, Visitor,
-        };
+        use serde::de::{DeserializeSeed, Error, MapAccess, SeqAccess, Unexpected, Visitor};
 
         struct ParamsVisitor;
 
@@ -321,7 +319,7 @@ impl<'a> serde::Deserialize<'a> for Params {
                         }
                         transaction_hashes = Some(map.next_value()?);
                     } else if !filter.read_value(&key, &mut map)? {
-                        map.next_value::<IgnoredAny>()?;
+                        map.next_value::<SkippedValue>()?;
                         unknown.get_or_insert(key);
                     }
                 }
@@ -333,6 +331,86 @@ impl<'a> serde::Deserialize<'a> for Params {
                     return Err(Error::unknown_field(&key, FilterFields::NAMES));
                 }
                 filter.build().map(Into::into)
+            }
+        }
+
+        /// Reads a value and drops it.
+        ///
+        /// Unlike `IgnoredAny`, it reads nested values through `deserialize_any`, so the
+        /// deserializer's recursion limit still applies.
+        struct SkippedValue;
+
+        impl<'a> serde::Deserialize<'a> for SkippedValue {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'a>,
+            {
+                deserializer.deserialize_any(SkippedValueVisitor)
+            }
+        }
+
+        struct SkippedValueVisitor;
+
+        impl<'a> Visitor<'a> for SkippedValueVisitor {
+            type Value = SkippedValue;
+
+            fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                formatter.write_str("any value")
+            }
+
+            fn visit_bool<E: Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(SkippedValue)
+            }
+
+            fn visit_i64<E: Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(SkippedValue)
+            }
+
+            fn visit_u64<E: Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(SkippedValue)
+            }
+
+            fn visit_f64<E: Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(SkippedValue)
+            }
+
+            fn visit_str<E: Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(SkippedValue)
+            }
+
+            fn visit_bytes<E: Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+                Ok(SkippedValue)
+            }
+
+            fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
+                Ok(SkippedValue)
+            }
+
+            fn visit_none<E: Error>(self) -> Result<Self::Value, E> {
+                Ok(SkippedValue)
+            }
+
+            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: serde::Deserializer<'a>,
+            {
+                deserializer.deserialize_any(self)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'a>,
+            {
+                while seq.next_element::<SkippedValue>()?.is_some() {}
+                Ok(SkippedValue)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'a>,
+            {
+                while map.next_entry::<SkippedValue, SkippedValue>()?.is_some() {}
+                Ok(SkippedValue)
             }
         }
 
@@ -414,6 +492,18 @@ mod tests {
             let err = serde_json::from_str::<Params>(json).unwrap_err().to_string();
             assert!(err.contains(message), "{json}: {err}");
         }
+
+        // An unknown field is skipped under the deserializer's recursion limit.
+        let nested = |depth| {
+            format!(
+                r#"{{"extra":{}null{},"transactionHashes":[]}}"#,
+                "[".repeat(depth),
+                "]".repeat(depth)
+            )
+        };
+        assert_eq!(serde_json::from_str::<Params>(&nested(8)).unwrap(), receipts(Some(vec![])));
+        let err = serde_json::from_str::<Params>(&nested(200)).unwrap_err().to_string();
+        assert!(err.contains("recursion limit exceeded"), "{err}");
     }
 
     #[test]
