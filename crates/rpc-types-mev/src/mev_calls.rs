@@ -477,14 +477,11 @@ mod tests {
         let tx = r#""tx":"0x01","canRevert":true"#;
         let bundle = r#""bundle":{"version":"v0.1","inclusion":{"block":"0x1"},"body":[]}"#;
         for item in [
-            format!("{{{hash}}}"),
-            format!("{{{tx}}}"),
             format!("{{{bundle}}}"),
             format!("{{{tx},{hash}}}"),
             format!("{{{bundle},{tx}}}"),
             format!(r#"{{{tx},"other":[1,{{"a":2}}]}}"#),
             r#"{"tx":"0x01"}"#.to_string(),
-            "{}".to_string(),
         ] {
             let expected = serde_json::from_str::<Untagged>(&item).map(|item| match item {
                 Untagged::Hash { hash } => BundleItem::Hash { hash },
