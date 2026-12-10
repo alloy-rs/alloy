@@ -44,7 +44,7 @@ impl Http<Client> {
             .headers(req.headers())
             .send()
             .await
-            .map_err(TransportErrorKind::custom)?;
+            .map_err(|err| TransportErrorKind::custom(err.without_url()))?;
         let status = resp.status();
         let retry_after = crate::parse_retry_after(
             resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|value| value.to_str().ok()),
@@ -53,7 +53,7 @@ impl Http<Client> {
         debug!(%status, "received response from server");
 
         let body = match self.settings.max_response_size() {
-            None => resp.bytes().await.map_err(BodyError::Read),
+            None => resp.bytes().await.map_err(|err| BodyError::Read(err.without_url())),
             Some(max) => read_body_limited(resp, max).await.map(Into::into),
         };
         crate::handle_response(status.as_u16(), retry_after, body)
@@ -114,5 +114,43 @@ impl Service<RequestPacket> for Http<reqwest::Client> {
             port = this.url.port_or_known_default(),
         );
         Box::pin(this.do_reqwest(req).instrument(span.or_current()))
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use alloy_json_rpc::{Id, Request};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn call(url: Url) -> TransportError {
+        let req = Request::new("eth_blockNumber", Id::Number(0), ()).serialize().unwrap();
+        Http::new(url).call(RequestPacket::Single(req)).await.unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn errors_omit_url() {
+        const PATH: &str = "/v2/secret-key?token=secret-token";
+
+        // Nothing listens on the port, so sending fails.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let send_err = call(format!("http://{addr}{PATH}").parse().unwrap()).await;
+
+        // The server closes the connection before sending the full body, so reading fails.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 4096]).await;
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{").await;
+        });
+        let read_err = call(format!("http://{addr}{PATH}").parse().unwrap()).await;
+
+        for err in [send_err, read_err] {
+            let msg = format!("{err} {err:?}");
+            assert!(!msg.contains("secret"), "{msg}");
+        }
     }
 }
