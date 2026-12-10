@@ -262,7 +262,9 @@ impl<'a> serde::Deserialize<'a> for Params {
         D: serde::Deserializer<'a>,
     {
         use crate::filter::FilterFields;
-        use serde::de::{Error, IgnoredAny, MapAccess, SeqAccess, Unexpected, Visitor};
+        use serde::de::{
+            DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess, Unexpected, Visitor,
+        };
 
         struct ParamsVisitor;
 
@@ -296,10 +298,9 @@ impl<'a> serde::Deserialize<'a> for Params {
             where
                 A: SeqAccess<'a>,
             {
-                // `Params::None` serializes as `[]`.
-                if seq.next_element::<IgnoredAny>()?.is_some() {
-                    return Err(Error::invalid_type(Unexpected::Seq, &self));
-                }
+                // `Params::None` serializes as `[]`. Reject an element where it starts, before
+                // any of it is read.
+                seq.next_element_seed(NoElement)?;
                 Ok(Params::None)
             }
 
@@ -332,6 +333,20 @@ impl<'a> serde::Deserialize<'a> for Params {
                     return Err(Error::unknown_field(&key, FilterFields::NAMES));
                 }
                 filter.build().map(Into::into)
+            }
+        }
+
+        /// Fails for any value without reading it.
+        struct NoElement;
+
+        impl<'a> DeserializeSeed<'a> for NoElement {
+            type Value = ();
+
+            fn deserialize<D>(self, _deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: serde::Deserializer<'a>,
+            {
+                Err(D::Error::invalid_type(Unexpected::Seq, &ParamsVisitor))
             }
         }
 
@@ -382,6 +397,9 @@ mod tests {
 
         for (json, message) in [
             ("[1]", "invalid type: sequence"),
+            // The input ends in the first element, so only a decoder that rejects the element
+            // before reading it reports the type.
+            ("[[", "invalid type: sequence"),
             ("1", "invalid type: integer"),
             (r#"{"other":1}"#, "unknown field `other`"),
             (r#"{"other":1,"toBlock":"0x1"}"#, "unknown field `other`"),
