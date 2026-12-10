@@ -125,7 +125,9 @@ mod tests {
 
     async fn call(url: Url) -> TransportError {
         let req = Request::new("eth_blockNumber", Id::Number(0), ()).serialize().unwrap();
-        Http::new(url).call(RequestPacket::Single(req)).await.unwrap_err()
+        // Bypass any proxy from the environment so the requests reach the local sockets.
+        let client = Client::builder().no_proxy().build().unwrap();
+        Http::with_client(client, url).call(RequestPacket::Single(req)).await.unwrap_err()
     }
 
     #[tokio::test]
