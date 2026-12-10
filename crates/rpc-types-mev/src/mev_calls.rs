@@ -475,6 +475,8 @@ mod tests {
             format!(r#"{{"hash":null,{tx},"bundle":null}}"#),
             format!(r#"{{{hash},"canRevert":null}}"#),
             format!(r#"["{}",null,null,null]"#, TxHash::repeat_byte(1)),
+            format!("{{{bundle},{hash}}}"),
+            format!(r#"{{"tx":null,"canRevert":true,{bundle}}}"#),
         ] {
             let expected = serde_json::from_str::<Untagged>(&item).map(|item| match item {
                 Untagged::Hash { hash } => BundleItem::Hash { hash },
