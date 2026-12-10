@@ -3,11 +3,7 @@ use crate::common::{Privacy, ProtocolVersion, Validity};
 use alloy_eips::BlockId;
 use alloy_primitives::{Bytes, TxHash, U256};
 use alloy_rpc_types_eth::{BlockOverrides, Log};
-use core::fmt;
-use serde::{
-    de::{Error as _, IgnoredAny, MapAccess, Visitor},
-    Deserialize, Deserializer, Serialize, Serializer,
-};
+use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
 
 /// A bundle of transactions to send to the matchmaker.
 ///
@@ -194,8 +190,8 @@ impl Inclusion {
 /// A bundle tx, which can either be a transaction hash, or a full tx.
 ///
 /// Decodes from an object, choosing the first variant whose fields are all present, in the order
-/// below. Other fields are ignored, and a known field that is repeated or has the wrong type
-/// rejects the item.
+/// below. Other fields and `null` values are ignored, and a known field that is repeated or has
+/// the wrong type rejects the item.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum BundleItem {
@@ -223,66 +219,27 @@ pub enum BundleItem {
 // request would allocate many times its size. This decodes each field once, in a single pass.
 impl<'de> Deserialize<'de> for BundleItem {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_map(BundleItemVisitor)
-    }
-}
-
-// Collects the fields of a bundle item, then picks its variant.
-struct BundleItemVisitor;
-
-impl<'de> Visitor<'de> for BundleItemVisitor {
-    type Value = BundleItem;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a bundle item")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<BundleItem, A::Error> {
-        let (mut hash, mut tx, mut can_revert, mut bundle) = (None, None, None, None);
-        while let Some(field) = map.next_key()? {
-            match field {
-                BundleItemField::Hash => set_once(&mut map, &mut hash, "hash")?,
-                BundleItemField::Tx => set_once(&mut map, &mut tx, "tx")?,
-                BundleItemField::CanRevert => set_once(&mut map, &mut can_revert, "canRevert")?,
-                BundleItemField::Bundle => set_once(&mut map, &mut bundle, "bundle")?,
-                BundleItemField::Other => map.next_value::<IgnoredAny>().map(drop)?,
-            }
+        let raw = RawBundleItem::deserialize(deserializer)?;
+        if let Some(hash) = raw.hash {
+            return Ok(Self::Hash { hash });
         }
-        if let Some(hash) = hash {
-            return Ok(BundleItem::Hash { hash });
+        if let (Some(tx), Some(can_revert)) = (raw.tx, raw.can_revert) {
+            return Ok(Self::Tx { tx, can_revert });
         }
-        if let (Some(tx), Some(can_revert)) = (tx, can_revert) {
-            return Ok(BundleItem::Tx { tx, can_revert });
-        }
-        bundle.map(|bundle| BundleItem::Bundle { bundle }).ok_or_else(|| {
-            A::Error::custom("data did not match any variant of untagged enum BundleItem")
+        raw.bundle.map(|bundle| Self::Bundle { bundle }).ok_or_else(|| {
+            D::Error::custom("data did not match any variant of untagged enum BundleItem")
         })
     }
 }
 
-// Decodes the next value into `slot`, rejecting a field that appears twice.
-fn set_once<'de, A: MapAccess<'de>, T: Deserialize<'de>>(
-    map: &mut A,
-    slot: &mut Option<T>,
-    field: &'static str,
-) -> Result<(), A::Error> {
-    if slot.is_some() {
-        return Err(A::Error::duplicate_field(field));
-    }
-    *slot = Some(map.next_value()?);
-    Ok(())
-}
-
-// The object keys of a bundle item.
+// The fields of every `BundleItem` variant, each absent or `null` as `None`.
 #[derive(Deserialize)]
-#[serde(field_identifier, rename_all = "camelCase")]
-enum BundleItemField {
-    Hash,
-    Tx,
-    CanRevert,
-    Bundle,
-    #[serde(other)]
-    Other,
+#[serde(rename_all = "camelCase")]
+struct RawBundleItem {
+    hash: Option<TxHash>,
+    tx: Option<Bytes>,
+    can_revert: Option<bool>,
+    bundle: Option<MevSendBundle>,
 }
 
 /// Optional fields to override simulation state.
@@ -496,6 +453,8 @@ mod tests {
             format!("{{{bundle},{tx}}}"),
             format!(r#"{{{tx},"other":[1,{{"a":2}}]}}"#),
             r#"{"tx":"0x01"}"#.to_string(),
+            format!(r#"{{"hash":null,{tx},"bundle":null}}"#),
+            format!(r#"{{{hash},"canRevert":null}}"#),
         ] {
             let expected = serde_json::from_str::<Untagged>(&item).map(|item| match item {
                 Untagged::Hash { hash } => BundleItem::Hash { hash },
