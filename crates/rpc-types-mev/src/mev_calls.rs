@@ -3,7 +3,10 @@ use crate::common::{Privacy, ProtocolVersion, Validity};
 use alloy_eips::BlockId;
 use alloy_primitives::{Bytes, TxHash, U256};
 use alloy_rpc_types_eth::{BlockOverrides, Log};
-use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
+use serde::{
+    de::{value::MapAccessDeserializer, Error as _, MapAccess, Visitor},
+    Deserialize, Deserializer, Serialize, Serializer,
+};
 
 /// A bundle of transactions to send to the matchmaker.
 ///
@@ -219,7 +222,7 @@ pub enum BundleItem {
 // request would allocate many times its size. This decodes each field once, in a single pass.
 impl<'de> Deserialize<'de> for BundleItem {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = RawBundleItem::deserialize(deserializer)?;
+        let raw = deserializer.deserialize_map(RawBundleItemVisitor)?;
         if let Some(hash) = raw.hash {
             return Ok(Self::Hash { hash });
         }
@@ -240,6 +243,22 @@ struct RawBundleItem {
     tx: Option<Bytes>,
     can_revert: Option<bool>,
     bundle: Option<MevSendBundle>,
+}
+
+// Reads a `RawBundleItem` from an object only. Its derive alone would also accept a positional
+// array, which the untagged derive rejected.
+struct RawBundleItemVisitor;
+
+impl<'de> Visitor<'de> for RawBundleItemVisitor {
+    type Value = RawBundleItem;
+
+    fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str("a bundle item object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        RawBundleItem::deserialize(MapAccessDeserializer::new(map))
+    }
 }
 
 /// Optional fields to override simulation state.
@@ -455,6 +474,7 @@ mod tests {
             r#"{"tx":"0x01"}"#.to_string(),
             format!(r#"{{"hash":null,{tx},"bundle":null}}"#),
             format!(r#"{{{hash},"canRevert":null}}"#),
+            format!(r#"["{}",null,null,null]"#, TxHash::repeat_byte(1)),
         ] {
             let expected = serde_json::from_str::<Untagged>(&item).map(|item| match item {
                 Untagged::Hash { hash } => BundleItem::Hash { hash },
