@@ -3,7 +3,11 @@ use crate::common::{Privacy, ProtocolVersion, Validity};
 use alloy_eips::BlockId;
 use alloy_primitives::{Bytes, TxHash, U256};
 use alloy_rpc_types_eth::{BlockOverrides, Log};
-use serde::{Deserialize, Serialize, Serializer};
+use core::fmt;
+use serde::{
+    de::{Error as _, IgnoredAny, MapAccess, Visitor},
+    Deserialize, Deserializer, Serialize, Serializer,
+};
 
 /// A bundle of transactions to send to the matchmaker.
 ///
@@ -188,7 +192,10 @@ impl Inclusion {
 }
 
 /// A bundle tx, which can either be a transaction hash, or a full tx.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+///
+/// Decodes from an object, choosing the first variant whose fields are all present, in the order
+/// below. Other fields are ignored.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum BundleItem {
     /// The hash of either a transaction or bundle we are trying to backrun.
@@ -209,6 +216,59 @@ pub enum BundleItem {
         /// A bundle request of type MevSendBundle
         bundle: MevSendBundle,
     },
+}
+
+// The untagged derive buffers each item and copies it again at every nesting level, so a nested
+// request would allocate many times its size. This decodes each field once, in a single pass.
+impl<'de> Deserialize<'de> for BundleItem {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(BundleItemVisitor)
+    }
+}
+
+// Collects the fields of a bundle item, then picks its variant.
+struct BundleItemVisitor;
+
+impl<'de> Visitor<'de> for BundleItemVisitor {
+    type Value = BundleItem;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a bundle item")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<BundleItem, A::Error> {
+        let (mut hash, mut tx, mut can_revert, mut bundle) = (None, None, None, None);
+        while let Some(field) = map.next_key()? {
+            match field {
+                BundleItemField::Hash => hash = Some(map.next_value()?),
+                BundleItemField::Tx => tx = Some(map.next_value()?),
+                BundleItemField::CanRevert => can_revert = Some(map.next_value()?),
+                BundleItemField::Bundle => bundle = Some(map.next_value()?),
+                BundleItemField::Other => map.next_value::<IgnoredAny>().map(drop)?,
+            }
+        }
+        if let Some(hash) = hash {
+            return Ok(BundleItem::Hash { hash });
+        }
+        if let (Some(tx), Some(can_revert)) = (tx, can_revert) {
+            return Ok(BundleItem::Tx { tx, can_revert });
+        }
+        bundle.map(|bundle| BundleItem::Bundle { bundle }).ok_or_else(|| {
+            A::Error::custom("data did not match any variant of untagged enum BundleItem")
+        })
+    }
+}
+
+// The object keys of a bundle item.
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "camelCase")]
+enum BundleItemField {
+    Hash,
+    Tx,
+    CanRevert,
+    Bundle,
+    #[serde(other)]
+    Other,
 }
 
 /// Optional fields to override simulation state.
@@ -392,6 +452,48 @@ mod tests {
         "#;
         let res: Result<Vec<MevSendBundle>, _> = serde_json::from_str(str);
         assert!(res.is_ok());
+    }
+
+    #[test]
+    fn bundle_item_decodes_like_the_untagged_derive() {
+        // The derive `BundleItem` used before its manual implementation.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Untagged {
+            Hash {
+                hash: TxHash,
+            },
+            #[serde(rename_all = "camelCase")]
+            Tx {
+                tx: Bytes,
+                can_revert: bool,
+            },
+            Bundle {
+                bundle: MevSendBundle,
+            },
+        }
+
+        let hash = format!(r#""hash":"{}""#, TxHash::repeat_byte(1));
+        let tx = r#""tx":"0x01","canRevert":true"#;
+        let bundle = r#""bundle":{"version":"v0.1","inclusion":{"block":"0x1"},"body":[]}"#;
+        for item in [
+            format!("{{{hash}}}"),
+            format!("{{{tx}}}"),
+            format!("{{{bundle}}}"),
+            format!("{{{tx},{hash}}}"),
+            format!("{{{bundle},{tx}}}"),
+            format!(r#"{{{tx},"other":[1,{{"a":2}}]}}"#),
+            r#"{"tx":"0x01"}"#.to_string(),
+            "{}".to_string(),
+        ] {
+            let expected = serde_json::from_str::<Untagged>(&item).map(|item| match item {
+                Untagged::Hash { hash } => BundleItem::Hash { hash },
+                Untagged::Tx { tx, can_revert } => BundleItem::Tx { tx, can_revert },
+                Untagged::Bundle { bundle } => BundleItem::Bundle { bundle },
+            });
+            // The derive's error has no position, so only compare decoded items.
+            assert_eq!(serde_json::from_str::<BundleItem>(&item).ok(), expected.ok(), "{item}");
+        }
     }
 
     #[test]
