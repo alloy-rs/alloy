@@ -194,7 +194,8 @@ impl Inclusion {
 /// A bundle tx, which can either be a transaction hash, or a full tx.
 ///
 /// Decodes from an object, choosing the first variant whose fields are all present, in the order
-/// below. Other fields are ignored.
+/// below. Other fields are ignored, and a known field that is repeated or has the wrong type
+/// rejects the item.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum BundleItem {
@@ -240,10 +241,10 @@ impl<'de> Visitor<'de> for BundleItemVisitor {
         let (mut hash, mut tx, mut can_revert, mut bundle) = (None, None, None, None);
         while let Some(field) = map.next_key()? {
             match field {
-                BundleItemField::Hash => hash = Some(map.next_value()?),
-                BundleItemField::Tx => tx = Some(map.next_value()?),
-                BundleItemField::CanRevert => can_revert = Some(map.next_value()?),
-                BundleItemField::Bundle => bundle = Some(map.next_value()?),
+                BundleItemField::Hash => set_once(&mut map, &mut hash, "hash")?,
+                BundleItemField::Tx => set_once(&mut map, &mut tx, "tx")?,
+                BundleItemField::CanRevert => set_once(&mut map, &mut can_revert, "canRevert")?,
+                BundleItemField::Bundle => set_once(&mut map, &mut bundle, "bundle")?,
                 BundleItemField::Other => map.next_value::<IgnoredAny>().map(drop)?,
             }
         }
@@ -257,6 +258,19 @@ impl<'de> Visitor<'de> for BundleItemVisitor {
             A::Error::custom("data did not match any variant of untagged enum BundleItem")
         })
     }
+}
+
+// Decodes the next value into `slot`, rejecting a field that appears twice.
+fn set_once<'de, A: MapAccess<'de>, T: Deserialize<'de>>(
+    map: &mut A,
+    slot: &mut Option<T>,
+    field: &'static str,
+) -> Result<(), A::Error> {
+    if slot.is_some() {
+        return Err(A::Error::duplicate_field(field));
+    }
+    *slot = Some(map.next_value()?);
+    Ok(())
 }
 
 // The object keys of a bundle item.
@@ -490,6 +504,24 @@ mod tests {
             });
             // The derive's error has no position, so only compare decoded items.
             assert_eq!(serde_json::from_str::<BundleItem>(&item).ok(), expected.ok(), "{item}");
+        }
+    }
+
+    #[test]
+    fn bundle_item_rejects_repeated_or_mistyped_fields() {
+        // The untagged derive fell through to another variant here, with no error position.
+        let tx = r#""tx":"0x01","canRevert":true"#;
+        let hash = format!(r#""hash":"{}""#, TxHash::repeat_byte(1));
+        for (item, expected) in [
+            (
+                format!(r#"{{{tx},"canRevert":false}}"#),
+                "duplicate field `canRevert` at line 1 column 41",
+            ),
+            (format!("{{{tx},{hash},{hash}}}"), "duplicate field `hash` at line 1 column 112"),
+            (format!(r#"{{"hash":"0x01",{tx}}}"#), "invalid string length at line 1 column 14"),
+        ] {
+            let err = serde_json::from_str::<BundleItem>(&item).unwrap_err();
+            assert_eq!(err.to_string(), expected, "{item}");
         }
     }
 
