@@ -218,22 +218,7 @@ impl Params {
     /// Creates a new [`Params`] from a [`serde_json::Value`].
     #[cfg(feature = "serde")]
     pub fn from_json_value(v: serde_json::Value) -> Result<Self, serde_json::Error> {
-        // `Params::None` serializes as `[]`
-        if v.is_null() || v.as_array().is_some_and(|params| params.is_empty()) {
-            return Ok(Self::None);
-        }
-
-        if let Some(val) = v.as_bool() {
-            return Ok(val.into());
-        }
-
-        let is_transaction_receipts =
-            v.as_object().is_some_and(|obj| obj.contains_key("transactionHashes"));
-        if is_transaction_receipts {
-            return serde_json::from_value::<TransactionReceiptsParams>(v).map(Into::into);
-        }
-
-        serde_json::from_value::<Filter>(v).map(Into::into)
+        <Self as serde::Deserialize>::deserialize(v)
     }
 }
 
@@ -270,14 +255,192 @@ impl serde::Serialize for Params {
     }
 }
 
+/// Decoding of [`Params`].
+#[cfg(feature = "serde")]
+mod de {
+    use super::*;
+    use crate::filter::{read_field, FilterFields};
+    use alloc::string::String;
+    use serde::de::{DeserializeSeed, Error, MapAccess, SeqAccess, Unexpected, Visitor};
+
+    /// Decodes [`Params`] in one pass over the input.
+    pub(super) struct ParamsVisitor;
+
+    impl<'de> Visitor<'de> for ParamsVisitor {
+        type Value = Params;
+
+        fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            formatter.write_str("a filter object, transaction receipts params, a bool or null")
+        }
+
+        fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
+            Ok(Params::None)
+        }
+
+        fn visit_none<E: Error>(self) -> Result<Self::Value, E> {
+            Ok(Params::None)
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_bool<E: Error>(self, value: bool) -> Result<Self::Value, E> {
+            Ok(Params::Bool(value))
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            // `Params::None` serializes as `[]`. Reject an element where it starts, before any of
+            // it is read.
+            seq.next_element_seed(NoElement)?;
+            Ok(Params::None)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            // The object is transaction receipts params if it has `transactionHashes`, and a
+            // filter otherwise. The fields of both are read in one pass, because the key that
+            // decides it can come last.
+            let mut filter = FilterFields::default();
+            let mut transaction_hashes = None;
+            let mut unknown = None;
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "transactionHashes" {
+                    read_field(&mut transaction_hashes, "transactionHashes", &mut map)?;
+                } else if !filter.read_value(&key, &mut map)? {
+                    map.next_value::<SkippedValue>()?;
+                    unknown.get_or_insert(key);
+                }
+            }
+
+            if let Some(transaction_hashes) = transaction_hashes {
+                return Ok(TransactionReceiptsParams { transaction_hashes }.into());
+            }
+            if let Some(key) = unknown {
+                return Err(FilterFields::unknown_field(&key));
+            }
+            filter.build().map(Into::into)
+        }
+    }
+
+    /// Fails for any value without reading it.
+    struct NoElement;
+
+    impl<'de> DeserializeSeed<'de> for NoElement {
+        type Value = ();
+
+        fn deserialize<D>(self, _deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            Err(D::Error::invalid_type(Unexpected::Seq, &ParamsVisitor))
+        }
+    }
+
+    /// Reads a value and drops it.
+    ///
+    /// Unlike `IgnoredAny`, it reads nested values through `deserialize_any`, so the
+    /// deserializer's recursion limit still applies.
+    struct SkippedValue;
+
+    impl<'de> serde::Deserialize<'de> for SkippedValue {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(SkippedValueVisitor)
+        }
+    }
+
+    struct SkippedValueVisitor;
+
+    impl<'de> Visitor<'de> for SkippedValueVisitor {
+        type Value = SkippedValue;
+
+        fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            formatter.write_str("any value")
+        }
+
+        fn visit_bool<E: Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(SkippedValue)
+        }
+
+        fn visit_i64<E: Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(SkippedValue)
+        }
+
+        fn visit_u64<E: Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(SkippedValue)
+        }
+
+        fn visit_i128<E: Error>(self, _: i128) -> Result<Self::Value, E> {
+            Ok(SkippedValue)
+        }
+
+        fn visit_u128<E: Error>(self, _: u128) -> Result<Self::Value, E> {
+            Ok(SkippedValue)
+        }
+
+        fn visit_f64<E: Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(SkippedValue)
+        }
+
+        fn visit_str<E: Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(SkippedValue)
+        }
+
+        fn visit_bytes<E: Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+            Ok(SkippedValue)
+        }
+
+        fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
+            Ok(SkippedValue)
+        }
+
+        fn visit_none<E: Error>(self) -> Result<Self::Value, E> {
+            Ok(SkippedValue)
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            while seq.next_element::<SkippedValue>()?.is_some() {}
+            Ok(SkippedValue)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            while map.next_entry::<SkippedValue, SkippedValue>()?.is_some() {}
+            Ok(SkippedValue)
+        }
+    }
+}
+
 #[cfg(feature = "serde")]
 impl<'a> serde::Deserialize<'a> for Params {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'a>,
     {
-        let v = serde_json::Value::deserialize(deserializer)?;
-        Self::from_json_value(v).map_err(serde::de::Error::custom)
+        deserializer.deserialize_any(de::ParamsVisitor)
     }
 }
 
@@ -287,6 +450,169 @@ mod tests {
     use alloy_primitives::hex;
     use core::str::FromStr;
     use similar_asserts::assert_eq;
+
+    const HASH: &str = "0x00000000000000000000000000000000000000000000000000000000000000aa";
+
+    const fn receipts(transaction_hashes: Option<Vec<B256>>) -> Params {
+        Params::TransactionReceipts(TransactionReceiptsParams { transaction_hashes })
+    }
+
+    /// A value as a JSON value under serde_json's `arbitrary_precision` feature gives it: an
+    /// integer outside the 64-bit range goes to `visit_u128` or `visit_i128`.
+    enum WideValue {
+        U128(u128),
+        I128(i128),
+        EmptyArray,
+    }
+
+    impl<'de> serde::Deserializer<'de> for WideValue {
+        type Error = serde::de::value::Error;
+
+        fn deserialize_any<V: serde::de::Visitor<'de>>(
+            self,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            match self {
+                Self::U128(value) => visitor.visit_u128(value),
+                Self::I128(value) => visitor.visit_i128(value),
+                Self::EmptyArray => visitor
+                    .visit_seq(serde::de::value::SeqDeserializer::new(core::iter::empty::<u8>())),
+            }
+        }
+
+        fn deserialize_option<V: serde::de::Visitor<'de>>(
+            self,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            visitor.visit_some(self)
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+            unit unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier
+            ignored_any
+        }
+    }
+
+    impl<'de> serde::de::IntoDeserializer<'de, serde::de::value::Error> for WideValue {
+        type Deserializer = Self;
+
+        fn into_deserializer(self) -> Self {
+            self
+        }
+    }
+
+    #[test]
+    fn params_decode() {
+        let hash = B256::from_str(HASH).unwrap();
+
+        // The key that selects transaction receipts params can come first or last, and the other
+        // fields of such an object are ignored.
+        for (json, expected) in [
+            ("[]".to_string(), Params::None),
+            ("null".to_string(), Params::None),
+            ("false".to_string(), Params::Bool(false)),
+            (r#"{"transactionHashes":null}"#.to_string(), receipts(None)),
+            (format!(r#"{{"transactionHashes":["{HASH}"]}}"#), receipts(Some(vec![hash]))),
+            (
+                format!(r#"{{"fromBlock":"0x1","other":[1],"transactionHashes":["{HASH}"]}}"#),
+                receipts(Some(vec![hash])),
+            ),
+            (
+                format!(r#"{{"transactionHashes":[],"topics":["{HASH}"],"other":{{}}}}"#),
+                receipts(Some(vec![])),
+            ),
+            (
+                format!(r#"{{"topics":[null,"{HASH}"]}}"#),
+                Params::Logs(Box::new(Filter::new().topic1(hash))),
+            ),
+            ("{}".to_string(), Params::Logs(Box::default())),
+        ] {
+            assert_eq!(serde_json::from_str::<Params>(&json).unwrap(), expected, "{json}");
+            let value = serde_json::from_str(&json).unwrap();
+            assert_eq!(Params::from_json_value(value).unwrap(), expected, "{json}");
+        }
+    }
+
+    #[test]
+    fn params_decode_rejects() {
+        const EXPECTED: &str =
+            "expected a filter object, transaction receipts params, a bool or null";
+        const FIELDS: &str =
+            "expected one of `fromBlock`, `toBlock`, `address`, `topics`, `blockHash`";
+
+        for (json, message) in [
+            ("[1]".to_string(), format!("invalid type: sequence, {EXPECTED} at line 1 column 1")),
+            // The input ends in the first element. Only a decoder that rejects the element before
+            // it reads it reports the type.
+            ("[[".to_string(), format!("invalid type: sequence, {EXPECTED} at line 1 column 1")),
+            ("1".to_string(), format!("invalid type: integer `1`, {EXPECTED} at line 1 column 1")),
+            (r#"{"other":1}"#.to_string(), format!("unknown field `other`, {FIELDS} at line 1 column 11")),
+            (
+                r#"{"other":1,"toBlock":"0x1"}"#.to_string(),
+                format!("unknown field `other`, {FIELDS} at line 1 column 27"),
+            ),
+            (
+                r#"{"toBlock":"0x1","toBlock":"0x1"}"#.to_string(),
+                "duplicate field `toBlock` at line 1 column 26".to_string(),
+            ),
+            (
+                r#"{"transactionHashes":[],"transactionHashes":[]}"#.to_string(),
+                "duplicate field `transactionHashes` at line 1 column 43".to_string(),
+            ),
+            (
+                r#"{"transactionHashes":[],"topics":1}"#.to_string(),
+                "invalid type: integer `1`, expected an array of at most four topic criteria at line 1 column 34".to_string(),
+            ),
+            (
+                r#"{"blockHash":null,"transactionHashes":["0x12"]}"#.to_string(),
+                "invalid string length at line 1 column 45".to_string(),
+            ),
+            (
+                format!(r#"{{"blockHash":"{HASH}","fromBlock":"0x1"}}"#),
+                "cannot specify both blockHash and fromBlock/toBlock, choose one or the other at line 1 column 100".to_string(),
+            ),
+            // The input ends in the sixth topic criterion. Only a decoder that does not read the
+            // whole object first reports the number of topics.
+            (
+                r#"{"topics":[[],[],[],[],[],["#.to_string(),
+                "exceeded maximum topics len at line 1 column 23".to_string(),
+            ),
+        ] {
+            let err = serde_json::from_str::<Params>(&json).unwrap_err();
+            assert_eq!(err.to_string(), message, "{json}");
+        }
+    }
+
+    #[test]
+    fn params_decode_skips_unknown_field_under_recursion_limit() {
+        let nested = |depth| {
+            format!(
+                r#"{{"extra":{}null{},"transactionHashes":[]}}"#,
+                "[".repeat(depth),
+                "]".repeat(depth)
+            )
+        };
+        assert_eq!(serde_json::from_str::<Params>(&nested(8)).unwrap(), receipts(Some(vec![])));
+
+        let err = serde_json::from_str::<Params>(&nested(200)).unwrap_err();
+        assert_eq!(err.to_string(), "recursion limit exceeded at line 1 column 136");
+    }
+
+    #[test]
+    fn params_decode_skips_unknown_wide_integer() {
+        for extra in
+            [WideValue::U128(u128::from(u64::MAX) + 1), WideValue::I128(i128::from(i64::MIN) - 1)]
+        {
+            let map = serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+                [("extra", extra), ("transactionHashes", WideValue::EmptyArray)].into_iter(),
+            );
+            assert_eq!(
+                <Params as serde::Deserialize>::deserialize(map).unwrap(),
+                receipts(Some(vec![]))
+            );
+        }
+    }
 
     #[test]
     fn params_serde() {

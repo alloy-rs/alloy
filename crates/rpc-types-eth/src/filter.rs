@@ -15,6 +15,8 @@ use itertools::{
     Itertools,
 };
 
+#[cfg(feature = "serde")]
+pub(crate) use de::{read_field, FilterFields};
 #[cfg(feature = "std")]
 use std::sync::{Arc, OnceLock};
 
@@ -1038,7 +1040,8 @@ mod de {
     use core::marker::PhantomData;
     use serde::de::{
         value::{BytesDeserializer, SeqAccessDeserializer},
-        Deserialize as _, DeserializeSeed, Error as _, IntoDeserializer, SeqAccess, Unexpected,
+        Deserialize as _, DeserializeSeed, Error, IntoDeserializer, MapAccess, SeqAccess,
+        Unexpected,
     };
 
     /// The values of one address or topic criterion: one value or an array of values.
@@ -1327,6 +1330,100 @@ mod de {
             Err(D::Error::custom("exceeded maximum topics len"))
         }
     }
+
+    /// The fields of a filter object, read one key at a time.
+    ///
+    /// It owns the field names, the duplicate check, and the check that `blockHash` excludes a
+    /// block range, for every decoder that reads a filter object.
+    #[derive(Default)]
+    pub(crate) struct FilterFields {
+        from_block: Option<Option<BlockNumberOrTag>>,
+        to_block: Option<Option<BlockNumberOrTag>>,
+        block_hash: Option<Option<B256>>,
+        address: Option<Option<Criterion<Address>>>,
+        topics: Option<Option<Topics>>,
+    }
+
+    impl FilterFields {
+        /// The names of the fields.
+        const NAMES: &'static [&'static str] =
+            &["fromBlock", "toBlock", "address", "topics", "blockHash"];
+
+        /// Returns the error for a key that is not a field of a filter.
+        pub(crate) fn unknown_field<E: Error>(key: &str) -> E {
+            E::unknown_field(key, Self::NAMES)
+        }
+
+        /// Reads the value of the field `key` from `map`.
+        ///
+        /// Returns `false` and reads nothing if `key` is not a field of a filter.
+        pub(crate) fn read_value<'de, A>(
+            &mut self,
+            key: &str,
+            map: &mut A,
+        ) -> Result<bool, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            match key {
+                "fromBlock" => read_field(&mut self.from_block, "fromBlock", map)?,
+                "toBlock" => read_field(&mut self.to_block, "toBlock", map)?,
+                "blockHash" => read_field(&mut self.block_hash, "blockHash", map)?,
+                "address" => read_field(&mut self.address, "address", map)?,
+                "topics" => read_field(&mut self.topics, "topics", map)?,
+                _ => return Ok(false),
+            }
+            Ok(true)
+        }
+
+        /// Builds the filter from the fields that were read.
+        pub(crate) fn build<E: Error>(self) -> Result<Filter, E> {
+            let Self { from_block, to_block, block_hash, address, topics } = self;
+
+            // conflict check between block_hash and from_block/to_block
+            let (block_hash, from_block, to_block) = if let Some(Some(hash)) = block_hash {
+                if from_block.is_some_and(|inner| inner.is_some())
+                    || to_block.is_some_and(|inner| inner.is_some())
+                {
+                    return Err(Error::custom(
+                        "cannot specify both blockHash and fromBlock/toBlock, choose one or the other",
+                    ));
+                }
+                (Some(hash), None, None)
+            } else {
+                (None, from_block.unwrap_or_default(), to_block.unwrap_or_default())
+            };
+
+            let address = address.flatten().map(|address| address.0).unwrap_or_default();
+            let topics = topics.flatten().map(|topics| topics.0).unwrap_or_default();
+
+            let block_option = block_hash
+                .map_or(FilterBlockOption::Range { from_block, to_block }, |block_hash| {
+                    FilterBlockOption::AtBlockHash(block_hash)
+                });
+
+            Ok(Filter { block_option, address, topics })
+        }
+    }
+
+    /// Reads the value of the field `name` from `map` into `field`.
+    ///
+    /// Fails if the field was already read.
+    pub(crate) fn read_field<'de, T, A>(
+        field: &mut Option<T>,
+        name: &'static str,
+        map: &mut A,
+    ) -> Result<(), A::Error>
+    where
+        T: serde::Deserialize<'de>,
+        A: MapAccess<'de>,
+    {
+        if field.is_some() {
+            return Err(Error::duplicate_field(name));
+        }
+        *field = Some(map.next_value()?);
+        Ok(())
+    }
 }
 
 #[cfg(feature = "serde")]
@@ -1335,8 +1432,6 @@ impl<'de> serde::Deserialize<'de> for Filter {
     where
         D: serde::Deserializer<'de>,
     {
-        use de::{Criterion, Topics};
-
         struct FilterVisitor;
 
         impl<'de> serde::de::Visitor<'de> for FilterVisitor {
@@ -1350,77 +1445,13 @@ impl<'de> serde::Deserialize<'de> for Filter {
             where
                 A: serde::de::MapAccess<'de>,
             {
-                let mut from_block: Option<Option<BlockNumberOrTag>> = None;
-                let mut to_block: Option<Option<BlockNumberOrTag>> = None;
-                let mut block_hash: Option<Option<B256>> = None;
-                let mut address: Option<Option<Criterion<Address>>> = None;
-                let mut topics: Option<Option<Topics>> = None;
-
+                let mut fields = FilterFields::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "fromBlock" => {
-                            if from_block.is_some() {
-                                return Err(serde::de::Error::duplicate_field("fromBlock"));
-                            }
-                            from_block = Some(map.next_value()?)
-                        }
-                        "toBlock" => {
-                            if to_block.is_some() {
-                                return Err(serde::de::Error::duplicate_field("toBlock"));
-                            }
-                            to_block = Some(map.next_value()?)
-                        }
-                        "blockHash" => {
-                            if block_hash.is_some() {
-                                return Err(serde::de::Error::duplicate_field("blockHash"));
-                            }
-                            block_hash = Some(map.next_value()?)
-                        }
-                        "address" => {
-                            if address.is_some() {
-                                return Err(serde::de::Error::duplicate_field("address"));
-                            }
-                            address = Some(map.next_value()?)
-                        }
-                        "topics" => {
-                            if topics.is_some() {
-                                return Err(serde::de::Error::duplicate_field("topics"));
-                            }
-                            topics = Some(map.next_value()?)
-                        }
-
-                        key => {
-                            return Err(serde::de::Error::unknown_field(
-                                key,
-                                &["fromBlock", "toBlock", "address", "topics", "blockHash"],
-                            ))
-                        }
+                    if !fields.read_value(&key, &mut map)? {
+                        return Err(FilterFields::unknown_field(&key));
                     }
                 }
-
-                // conflict check between block_hash and from_block/to_block
-                let (block_hash, from_block, to_block) = if let Some(Some(hash)) = block_hash {
-                    if from_block.is_some_and(|inner| inner.is_some())
-                        || to_block.is_some_and(|inner| inner.is_some())
-                    {
-                        return Err(serde::de::Error::custom(
-                            "cannot specify both blockHash and fromBlock/toBlock, choose one or the other",
-                        ));
-                    }
-                    (Some(hash), None, None)
-                } else {
-                    (None, from_block.unwrap_or_default(), to_block.unwrap_or_default())
-                };
-
-                let address = address.flatten().map(|address| address.0).unwrap_or_default();
-                let topics = topics.flatten().map(|topics| topics.0).unwrap_or_default();
-
-                let block_option = block_hash
-                    .map_or(FilterBlockOption::Range { from_block, to_block }, |block_hash| {
-                        FilterBlockOption::AtBlockHash(block_hash)
-                    });
-
-                Ok(Filter { block_option, address, topics })
+                fields.build()
             }
         }
 
