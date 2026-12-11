@@ -15,6 +15,8 @@ use itertools::{
     Itertools,
 };
 
+#[cfg(feature = "serde")]
+pub(crate) use de::{read_field, FilterFields};
 #[cfg(feature = "std")]
 use std::sync::{Arc, OnceLock};
 
@@ -1329,6 +1331,10 @@ mod de {
         }
     }
 
+    /// The fields of a filter object, read one key at a time.
+    ///
+    /// It owns the field names, the duplicate check, and the check that `blockHash` excludes a
+    /// block range, for every decoder that reads a filter object.
     #[derive(Default)]
     pub(crate) struct FilterFields {
         from_block: Option<Option<BlockNumberOrTag>>,
@@ -1340,8 +1346,13 @@ mod de {
 
     impl FilterFields {
         /// The names of the fields.
-        pub(crate) const NAMES: &'static [&'static str] =
+        const NAMES: &'static [&'static str] =
             &["fromBlock", "toBlock", "address", "topics", "blockHash"];
+
+        /// Returns the error for a key that is not a field of a filter.
+        pub(crate) fn unknown_field<E: Error>(key: &str) -> E {
+            E::unknown_field(key, Self::NAMES)
+        }
 
         /// Reads the value of the field `key` from `map`.
         ///
@@ -1354,28 +1365,12 @@ mod de {
         where
             A: MapAccess<'de>,
         {
-            fn read<'de, T, A>(
-                field: &mut Option<T>,
-                name: &'static str,
-                map: &mut A,
-            ) -> Result<(), A::Error>
-            where
-                T: serde::Deserialize<'de>,
-                A: MapAccess<'de>,
-            {
-                if field.is_some() {
-                    return Err(Error::duplicate_field(name));
-                }
-                *field = Some(map.next_value()?);
-                Ok(())
-            }
-
             match key {
-                "fromBlock" => read(&mut self.from_block, "fromBlock", map)?,
-                "toBlock" => read(&mut self.to_block, "toBlock", map)?,
-                "blockHash" => read(&mut self.block_hash, "blockHash", map)?,
-                "address" => read(&mut self.address, "address", map)?,
-                "topics" => read(&mut self.topics, "topics", map)?,
+                "fromBlock" => read_field(&mut self.from_block, "fromBlock", map)?,
+                "toBlock" => read_field(&mut self.to_block, "toBlock", map)?,
+                "blockHash" => read_field(&mut self.block_hash, "blockHash", map)?,
+                "address" => read_field(&mut self.address, "address", map)?,
+                "topics" => read_field(&mut self.topics, "topics", map)?,
                 _ => return Ok(false),
             }
             Ok(true)
@@ -1410,10 +1405,26 @@ mod de {
             Ok(Filter { block_option, address, topics })
         }
     }
-}
 
-#[cfg(feature = "serde")]
-pub(crate) use de::FilterFields;
+    /// Reads the value of the field `name` from `map` into `field`.
+    ///
+    /// Fails if the field was already read.
+    pub(crate) fn read_field<'de, T, A>(
+        field: &mut Option<T>,
+        name: &'static str,
+        map: &mut A,
+    ) -> Result<(), A::Error>
+    where
+        T: serde::Deserialize<'de>,
+        A: MapAccess<'de>,
+    {
+        if field.is_some() {
+            return Err(Error::duplicate_field(name));
+        }
+        *field = Some(map.next_value()?);
+        Ok(())
+    }
+}
 
 #[cfg(feature = "serde")]
 impl<'de> serde::Deserialize<'de> for Filter {
@@ -1437,7 +1448,7 @@ impl<'de> serde::Deserialize<'de> for Filter {
                 let mut fields = FilterFields::default();
                 while let Some(key) = map.next_key::<String>()? {
                     if !fields.read_value(&key, &mut map)? {
-                        return Err(serde::de::Error::unknown_field(&key, FilterFields::NAMES));
+                        return Err(FilterFields::unknown_field(&key));
                     }
                 }
                 fields.build()
