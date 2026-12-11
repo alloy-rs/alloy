@@ -1,0 +1,42 @@
+[
+  {
+    "action": {
+      "creationMethod": "create",
+      "from": "0x1111111111111111111111111111111111111111",
+      "gas": "0x100000",
+      "init": "0x6760ab5f5360015ffd5f525f600860185ff550fe",
+      "value": "0x0"
+    },
+    "blockHash": null,
+    "blockNumber": 0,
+    "error": "invalid opcode: INVALID",
+    "subtraces": 1,
+    "traceAddress": [],
+    "transactionHash": null,
+    "transactionPosition": 0,
+    "type": "create"
+  },
+  {
+    "action": {
+      "creationMethod": "create2",
+      "from": "0x8f7a45ebde059392e46a46dcc14ab24681a961ea",
+      "gas": "0xec4b7",
+      "init": "0x60ab5f5360015ffd",
+      "value": "0x0"
+    },
+    "blockHash": null,
+    "blockNumber": 0,
+    "error": "execution reverted",
+    "result": {
+      "code": "0xab",
+      "gasUsed": "0x10"
+    },
+    "subtraces": 0,
+    "traceAddress": [
+      0
+    ],
+    "transactionHash": null,
+    "transactionPosition": 0,
+    "type": "create"
+  }
+]
