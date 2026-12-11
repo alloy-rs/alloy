@@ -370,6 +370,14 @@ impl<'a> serde::Deserialize<'a> for Params {
                 Ok(SkippedValue)
             }
 
+            fn visit_i128<E: Error>(self, _: i128) -> Result<Self::Value, E> {
+                Ok(SkippedValue)
+            }
+
+            fn visit_u128<E: Error>(self, _: u128) -> Result<Self::Value, E> {
+                Ok(SkippedValue)
+            }
+
             fn visit_f64<E: Error>(self, _: f64) -> Result<Self::Value, E> {
                 Ok(SkippedValue)
             }
@@ -504,6 +512,63 @@ mod tests {
         assert_eq!(serde_json::from_str::<Params>(&nested(8)).unwrap(), receipts(Some(vec![])));
         let err = serde_json::from_str::<Params>(&nested(200)).unwrap_err().to_string();
         assert!(err.contains("recursion limit exceeded"), "{err}");
+
+        // A JSON value under serde_json's `arbitrary_precision` feature gives integers outside the
+        // 64-bit range to `visit_u128` and `visit_i128`.
+        enum Value {
+            U128(u128),
+            I128(i128),
+            EmptyArray,
+        }
+
+        impl<'de> serde::Deserializer<'de> for Value {
+            type Error = serde::de::value::Error;
+
+            fn deserialize_any<V: serde::de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                match self {
+                    Self::U128(value) => visitor.visit_u128(value),
+                    Self::I128(value) => visitor.visit_i128(value),
+                    Self::EmptyArray => visitor.visit_seq(serde::de::value::SeqDeserializer::new(
+                        core::iter::empty::<u8>(),
+                    )),
+                }
+            }
+
+            fn deserialize_option<V: serde::de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                visitor.visit_some(self)
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+                unit unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier
+                ignored_any
+            }
+        }
+
+        impl<'de> serde::de::IntoDeserializer<'de, serde::de::value::Error> for Value {
+            type Deserializer = Self;
+
+            fn into_deserializer(self) -> Self {
+                self
+            }
+        }
+
+        for extra in [Value::U128(u128::from(u64::MAX) + 1), Value::I128(i128::from(i64::MIN) - 1)]
+        {
+            let map = serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+                [("extra", extra), ("transactionHashes", Value::EmptyArray)].into_iter(),
+            );
+            assert_eq!(
+                <Params as serde::Deserialize>::deserialize(map).unwrap(),
+                receipts(Some(vec![]))
+            );
+        }
     }
 
     #[test]
