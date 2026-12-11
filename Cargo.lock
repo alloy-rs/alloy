@@ -1183,7 +1183,6 @@ dependencies = [
 name = "alloy-tx-macros"
 version = "2.8.0"
 dependencies = [
- "darling 0.24.1",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
@@ -2941,7 +2940,6 @@ dependencies = [
  "ident_case",
  "proc-macro2",
  "quote",
- "serde",
  "strsim",
  "syn 3.0.10",
 ]
