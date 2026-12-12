@@ -15,20 +15,21 @@ use alloy_eips::{
             FRAME_TX_DATA_TOKEN_STANDARD_COST, FRAME_TX_INTRINSIC_COST, FRAME_TX_PER_FRAME_COST,
             FRAME_TX_TOTAL_COST_FLOOR_PER_TOKEN, FRAME_TX_TYPE, MAX_FRAMES, TX_VALUE_COST,
         },
-        has_valid_assertion_suffix, ApprovalScope, Eip8141Error, Frame, FrameLimits, FrameMode,
-        FrameSignature, SigningFrameSignatures, TransactionFees,
+        validate_proof_prefix, ApprovalScope, Eip8141Error, Frame, FrameLimits, FrameMode,
+        TransactionFees, PROOF_CLAIM_LENGTH,
     },
-    eip8250::{nonce_calldata, validate_nonce_keys, KEYED_NONCE_ACCESS_COST, MAX_NONCE_SEQ},
     Typed2718,
 };
-use alloy_primitives::{keccak256, Address, Bytes, ChainId, Sealable, TxKind, B256, U256};
+use alloy_primitives::{
+    keccak256, Address, Bytes, ChainId, Keccak256, Sealable, TxKind, B256, U256,
+};
 use alloy_rlp::{BufMut, Decodable, Encodable, Header};
 
 use super::Transaction;
 
 /// A standalone [EIP-8141] frame transaction.
 ///
-/// Signatures are carried in the transaction itself. RLP encodes the payload, while
+/// Leading PROOF frames carry claims and their witnesses. RLP encodes the payload, while
 /// [`Encodable2718`] adds the transaction type byte. Decoding does not validate the transaction;
 /// call [`Self::validate`] to check its structural constraints.
 ///
@@ -74,57 +75,36 @@ pub struct TxEip8141 {
     /// Sender nonce.
     #[cfg_attr(feature = "serde", serde(with = "alloy_serde::quantity"))]
     pub nonce: u64,
-    /// EIP-8250 nonce domains. `None` retains the pre-fork wire encoding.
-    #[cfg_attr(any(test, feature = "arbitrary"), arbitrary(with = arbitrary_nonce_keys))]
-    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
-    pub nonce_keys: Option<Vec<U256>>,
+    /// Reserved nonce domains. This list must be empty.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub nonce_keys: Vec<U256>,
     /// Intended transaction sender.
     pub sender: Address,
     /// Ordered frames to execute.
     pub frames: Vec<Frame>,
-    /// Signature entries available to validation and execution.
-    pub signatures: Vec<FrameSignature>,
     /// Fee parameters.
     pub fees: TransactionFees,
     /// Blob versioned hashes.
     pub blob_versioned_hashes: Vec<B256>,
 }
 
-#[cfg(any(test, feature = "arbitrary"))]
-fn arbitrary_nonce_keys(
-    u: &mut arbitrary::Unstructured<'_>,
-) -> arbitrary::Result<Option<Vec<U256>>> {
-    if !u.arbitrary::<bool>()? {
-        return Ok(None);
-    }
-    let count = u.int_in_range(0..=alloy_eips::eip8250::MAX_NONCE_KEYS)?;
-    let mut keys = (0..count).map(|_| u.arbitrary()).collect::<arbitrary::Result<Vec<U256>>>()?;
-    keys.sort_unstable();
-    keys.dedup();
-    Ok(Some(keys))
-}
-
 impl TxEip8141 {
     fn rlp_payload_length(&self) -> usize {
         self.chain_id.length()
-            + self.nonce_keys.as_ref().map_or(0, Encodable::length)
+            + self.nonce_keys.length()
             + self.nonce.length()
             + self.sender.length()
             + self.frames.length()
-            + self.signatures.length()
             + self.fees.length()
             + self.blob_versioned_hashes.length()
     }
 
     fn encode_rlp_fields(&self, out: &mut dyn BufMut) {
         self.chain_id.encode(out);
-        if let Some(keys) = &self.nonce_keys {
-            keys.encode(out);
-        }
+        self.nonce_keys.encode(out);
         self.nonce.encode(out);
         self.sender.encode(out);
         self.frames.encode(out);
-        self.signatures.encode(out);
         self.fees.encode(out);
         self.blob_versioned_hashes.encode(out);
     }
@@ -137,29 +117,26 @@ impl TxEip8141 {
     /// Calculates a heuristic for the in-memory size of the transaction.
     pub fn size(&self) -> usize {
         size_of::<Self>()
-            + self.nonce_keys.as_ref().map_or(0, |keys| keys.capacity() * size_of::<U256>())
+            + self.nonce_keys.capacity() * size_of::<U256>()
             + self.frames.capacity() * size_of::<Frame>()
             + self.frames.iter().map(|frame| frame.data.len()).sum::<usize>()
-            + self.signatures.capacity() * size_of::<FrameSignature>()
-            + self.signatures.iter().map(|signature| signature.signature.len()).sum::<usize>()
             + self.blob_versioned_hashes.capacity() * size_of::<B256>()
     }
 
     /// Validates the transaction's structural constraints.
     ///
-    /// This checks frame and blob fields, signature metadata and canonical scalars, and the
-    /// execution gas cap. It does not verify signatures cryptographically, execute frames, or
+    /// This checks frame and blob fields, the proof prefix, reserved nonce keys, and the
+    /// execution gas cap. It does not verify proofs cryptographically, execute frames, or
     /// check chain state, block capacity, base fees, or blob sidecars.
     pub fn validate(&self) -> Result<(), TxEip8141ValidationError> {
-        if let Some(keys) = &self.nonce_keys {
-            validate_nonce_keys(keys).map_err(TxEip8141ValidationError::NonceKeys)?;
+        if !self.nonce_keys.is_empty() {
+            return Err(TxEip8141ValidationError::ReservedNonceKeys);
         }
         validate_frame_count(self.frames.len())?;
-        if self.nonce == MAX_NONCE_SEQ && self.nonce_keys.as_ref().is_some_and(Vec::is_empty) {
-            return Err(TxEip8141ValidationError::ExhaustedLegacyNonce);
+        if self.nonce == u64::MAX {
+            return Err(TxEip8141ValidationError::ExhaustedNonce);
         }
         validate_blobs(&self.blob_versioned_hashes)?;
-        validate_signatures(&self.signatures, self.sender)?;
         validate_frames(&self.frames, self.sender)?;
         validate_execution_gas(self.gas_limits().execution)
     }
@@ -171,11 +148,7 @@ impl TxEip8141 {
     /// saturates at [`u64::MAX`]; use [`Self::validate`] to reject overflowing frame budgets.
     pub fn gas_limits(&self) -> FrameLimits {
         let mut limits = FrameLimits::default();
-        let mut fixed = FRAME_TX_INTRINSIC_COST.saturating_add(
-            self.nonce_keys
-                .as_ref()
-                .map_or(0, |keys| (keys.len() as u64).saturating_mul(KEYED_NONCE_ACCESS_COST)),
-        );
+        let mut fixed = FRAME_TX_INTRINSIC_COST;
         for frame in &self.frames {
             fixed = fixed.saturating_add(FRAME_TX_PER_FRAME_COST);
             if !frame.value.is_zero() && frame.resolved_target(self.sender) != self.sender {
@@ -184,34 +157,15 @@ impl TxEip8141 {
             limits.execution = limits.execution.saturating_add(frame.limits.execution);
             limits.state = limits.state.saturating_add(frame.limits.state);
         }
-        for signature in &self.signatures {
-            fixed = fixed.saturating_add(signature.verification_gas());
-        }
-        let nonce_data = self.nonce_keys.as_deref().map(|keys| nonce_calldata(keys, self.nonce));
-        let data = nonce_data
-            .iter()
-            .map(Vec::as_slice)
-            .chain(self.frames.iter().map(|frame| frame.data.as_ref()))
-            .chain(
-                self.signatures
-                    .iter()
-                    .flat_map(|signature| [signature.signer.as_bytes(), signature.msg.as_bytes()]),
-            );
-        let (tokens, bytes) = data.fold((0u64, 0u64), |(tokens, bytes), data| {
-            (
-                tokens.saturating_add(tokens_in_calldata(data)),
-                bytes.saturating_add(data.len() as u64),
-            )
+        let (tokens, bytes) = self.frames.iter().fold((0u64, 0u64), |(tokens, bytes), frame| {
+            let frame_tokens = if frame.mode.is_proof() {
+                let (claim, proof) = frame.data.split_at(frame.data.len().min(PROOF_CLAIM_LENGTH));
+                tokens_in_calldata(claim).saturating_add((proof.len() as u64).saturating_mul(4))
+            } else {
+                tokens_in_calldata(&frame.data)
+            };
+            (tokens.saturating_add(frame_tokens), bytes.saturating_add(frame.data.len() as u64))
         });
-        // Transaction-hash witnesses are priced by length only, so changing their bytes cannot
-        // change the gas reservation committed to by their signatures.
-        let (tokens, bytes) =
-            self.signatures.iter().fold((tokens, bytes), |(tokens, bytes), signature| {
-                (
-                    tokens.saturating_add(signature.signature_tokens()),
-                    bytes.saturating_add(signature.signature.len() as u64),
-                )
-            });
         let intrinsic =
             fixed.saturating_add(tokens.saturating_mul(FRAME_TX_DATA_TOKEN_STANDARD_COST));
         let floor =
@@ -230,13 +184,12 @@ impl TxEip8141 {
 
     /// Hash used by frame signatures.
     pub fn signature_hash(&self) -> B256 {
-        let signatures = SigningFrameSignatures::new(&self.signatures);
+        let frames = SigningFrames(&self.frames);
         let payload_length = self.chain_id.length()
-            + self.nonce_keys.as_ref().map_or(0, Encodable::length)
+            + self.nonce_keys.length()
             + self.nonce.length()
             + self.sender.length()
-            + self.frames.length()
-            + signatures.length()
+            + frames.length()
             + self.fees.length()
             + self.blob_versioned_hashes.length();
         let header = Header { list: true, payload_length };
@@ -244,13 +197,10 @@ impl TxEip8141 {
         out.put_u8(FRAME_TX_TYPE);
         header.encode(&mut out);
         self.chain_id.encode(&mut out);
-        if let Some(keys) = &self.nonce_keys {
-            keys.encode(&mut out);
-        }
+        self.nonce_keys.encode(&mut out);
         self.nonce.encode(&mut out);
         self.sender.encode(&mut out);
-        self.frames.encode(&mut out);
-        signatures.encode(&mut out);
+        frames.encode(&mut out);
         self.fees.encode(&mut out);
         self.blob_versioned_hashes.encode(&mut out);
         keccak256(out)
@@ -258,9 +208,17 @@ impl TxEip8141 {
 
     /// Canonical transaction hash.
     pub fn tx_hash(&self) -> B256 {
-        let mut out = Vec::with_capacity(self.encode_2718_len());
-        self.encode_2718(&mut out);
-        keccak256(out)
+        let mut witnesses = Keccak256::new();
+        for frame in self.frames.iter().filter(|frame| frame.mode.is_proof()) {
+            witnesses.update(keccak256(&frame.data[frame.data.len().min(PROOF_CLAIM_LENGTH)..]));
+        }
+        let mut preimage = Vec::with_capacity(69);
+        preimage.put_u8(FRAME_TX_TYPE);
+        alloy_rlp::encode_list::<_, B256>(
+            &[self.signature_hash(), witnesses.finalize()],
+            &mut preimage,
+        );
+        keccak256(preimage)
     }
 }
 
@@ -322,24 +280,14 @@ impl Decodable for TxEip8141 {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         let mut fields = Header::decode_bytes(buf, true)?;
         let chain_id = Decodable::decode(&mut fields)?;
-        let nonce_keys = if fields.first().is_some_and(|byte| *byte >= 0xc0) {
-            let keys = Vec::<U256>::decode(&mut fields)?;
-            validate_nonce_keys(&keys).map_err(alloy_rlp::Error::Custom)?;
-            Some(keys)
-        } else {
-            None
-        };
+        let nonce_keys = Vec::<U256>::decode(&mut fields)?;
         let nonce = u64::decode(&mut fields)?;
-        if nonce == MAX_NONCE_SEQ && nonce_keys.as_ref().is_some_and(Vec::is_empty) {
-            return Err(alloy_rlp::Error::Custom("EIP-8250 legacy nonce sequence is exhausted"));
-        }
         let tx = Self {
             chain_id,
             nonce,
             nonce_keys,
             sender: Decodable::decode(&mut fields)?,
             frames: Decodable::decode(&mut fields)?,
-            signatures: Decodable::decode(&mut fields)?,
             fees: Decodable::decode(&mut fields)?,
             blob_versioned_hashes: Decodable::decode(&mut fields)?,
         };
@@ -454,18 +402,15 @@ impl Transaction for TxEip8141 {
 /// A structural validation error in an EIP-8141 transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum TxEip8141ValidationError {
-    /// The EIP-8250 nonce key set is not canonical.
-    #[error("invalid EIP-8250 nonce keys: {0}")]
-    NonceKeys(&'static str),
+    /// Nonempty nonce domains are reserved for a future extension.
+    #[error("reserved nonce keys must be empty")]
+    ReservedNonceKeys,
     /// The number of frames is outside the permitted range.
     #[error("expected between 1 and {MAX_FRAMES} frames, got {0}")]
     FrameCount(usize),
-    /// An empty nonce key list selects an exhausted legacy account nonce.
-    #[error("EIP-8250 legacy nonce sequence is exhausted")]
-    ExhaustedLegacyNonce,
-    /// Assertion frames must form a contiguous trailing suffix.
-    #[error("EIP-7906 ASSERT frames must form a trailing suffix")]
-    AssertionSuffix,
+    /// The sender's account nonce is exhausted.
+    #[error("sender nonce is exhausted")]
+    ExhaustedNonce,
     /// The transaction exceeds the per-transaction blob limit.
     #[error("expected at most {MAX_BLOBS_PER_TX_FUSAKA} blobs, got {0}")]
     BlobCount(usize),
@@ -477,14 +422,9 @@ pub enum TxEip8141ValidationError {
         /// Version byte of the blob hash.
         version: u8,
     },
-    /// A signature's metadata or canonical scalar checks failed.
-    #[error("invalid signature {index}: {source}")]
-    Signature {
-        /// Index of the signature.
-        index: usize,
-        /// The underlying signature error.
-        source: Eip8141Error,
-    },
+    /// A proof frame is malformed or follows an ordinary frame.
+    #[error("invalid EIP-8141 proof prefix: {0}")]
+    Proof(#[source] Eip8141Error),
     /// A frame sets reserved flags.
     #[error("frame {index} has reserved flags: {flags}")]
     ReservedFlags {
@@ -505,7 +445,7 @@ pub enum TxEip8141ValidationError {
         /// Index of the frame.
         index: usize,
     },
-    /// An atomic batch flag lacks a following non-verify frame or is set on a verify frame.
+    /// An atomic batch flag is unterminated or includes a frame outside DEFAULT and SENDER.
     #[error("invalid atomic batch flag on frame {index}")]
     AtomicBatch {
         /// Index of the frame.
@@ -533,6 +473,71 @@ pub enum TxEip8141ValidationError {
 
 static EMPTY_INPUT: Bytes = Bytes::new();
 
+/// The signing encoding replaces proof bytes with their length, while retaining the claim.
+struct SigningFrame<'a>(&'a Frame);
+
+impl SigningFrame<'_> {
+    fn data_length(&self) -> usize {
+        if !self.0.mode.is_proof() {
+            return self.0.data.length();
+        }
+        let (claim, proof) = self.0.data.split_at(self.0.data.len().min(PROOF_CLAIM_LENGTH));
+        Header { list: true, payload_length: claim.length() + proof.len().length() }
+            .length_with_payload()
+    }
+
+    fn payload_length(&self) -> usize {
+        self.0.mode.length()
+            + self.0.flags.length()
+            + self.0.target.length()
+            + self.0.limits.length()
+            + self.0.value.length()
+            + self.data_length()
+    }
+}
+
+impl Encodable for SigningFrame<'_> {
+    fn encode(&self, out: &mut dyn BufMut) {
+        let frame = self.0;
+        Header { list: true, payload_length: self.payload_length() }.encode(out);
+        frame.mode.encode(out);
+        frame.flags.encode(out);
+        frame.target.encode(out);
+        frame.limits.encode(out);
+        frame.value.encode(out);
+        if !frame.mode.is_proof() {
+            frame.data.encode(out);
+            return;
+        }
+        // Hashing malformed short claims must not panic; validation rejects them separately.
+        let (claim, proof) = frame.data.split_at(frame.data.len().min(PROOF_CLAIM_LENGTH));
+        Header { list: true, payload_length: claim.length() + proof.len().length() }.encode(out);
+        claim.encode(out);
+        proof.len().encode(out);
+    }
+
+    fn length(&self) -> usize {
+        Header { list: true, payload_length: self.payload_length() }.length_with_payload()
+    }
+}
+
+struct SigningFrames<'a>(&'a [Frame]);
+
+impl Encodable for SigningFrames<'_> {
+    fn encode(&self, out: &mut dyn BufMut) {
+        let payload_length = self.0.iter().map(|frame| SigningFrame(frame).length()).sum();
+        Header { list: true, payload_length }.encode(out);
+        for frame in self.0 {
+            SigningFrame(frame).encode(out);
+        }
+    }
+
+    fn length(&self) -> usize {
+        let payload_length = self.0.iter().map(|frame| SigningFrame(frame).length()).sum();
+        Header { list: true, payload_length }.length_with_payload()
+    }
+}
+
 const fn validate_frame_count(count: usize) -> Result<(), TxEip8141ValidationError> {
     if count == 0 || count > MAX_FRAMES {
         return Err(TxEip8141ValidationError::FrameCount(count));
@@ -554,29 +559,9 @@ fn validate_blobs(hashes: &[B256]) -> Result<(), TxEip8141ValidationError> {
     Ok(())
 }
 
-fn validate_signatures(
-    signatures: &[FrameSignature],
-    sender: Address,
-) -> Result<(), TxEip8141ValidationError> {
-    for (index, signature) in signatures.iter().enumerate() {
-        if signature.explicit_message().is_some_and(|msg| msg.is_zero()) {
-            return Err(TxEip8141ValidationError::Signature {
-                index,
-                source: Eip8141Error::ZeroMessage,
-            });
-        }
-        signature
-            .validate_structure_with_sender(sender)
-            .map_err(|source| TxEip8141ValidationError::Signature { index, source })?;
-    }
-    Ok(())
-}
-
 /// Checks frame fields and the rules that depend on surrounding frames.
 fn validate_frames(frames: &[Frame], sender: Address) -> Result<(), TxEip8141ValidationError> {
-    if !has_valid_assertion_suffix(frames) {
-        return Err(TxEip8141ValidationError::AssertionSuffix);
-    }
+    validate_proof_prefix(frames).map_err(TxEip8141ValidationError::Proof)?;
     let mut frame_gas = 0;
     let mut seen_expiry_verifier = false;
     let mut previous_atomic = false;
@@ -624,8 +609,8 @@ fn validate_atomic_batch(
 
     let atomic = frame.is_atomic_batch();
     if atomic
-        && (matches!(frame.mode, FrameMode::Verify | FrameMode::Assert)
-            || next.is_none_or(|next| matches!(next.mode, FrameMode::Verify | FrameMode::Assert)))
+        && (matches!(frame.mode, FrameMode::Verify | FrameMode::Proof)
+            || next.is_none_or(|next| matches!(next.mode, FrameMode::Verify | FrameMode::Proof)))
     {
         return Err(Error::AtomicBatch { index });
     }
@@ -666,7 +651,7 @@ const fn validate_execution_gas(execution: u64) -> Result<(), TxEip8141Validatio
 #[cfg(all(feature = "serde", feature = "serde-bincode-compat"))]
 pub(super) mod serde_bincode_compat {
     use alloc::borrow::Cow;
-    use alloy_eips::eip8141::{Frame, FrameSignature, TransactionFees};
+    use alloy_eips::eip8141::{Frame, TransactionFees};
     use alloy_primitives::{Address, ChainId, B256, U256};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use serde_with::{DeserializeAs, SerializeAs};
@@ -690,10 +675,9 @@ pub(super) mod serde_bincode_compat {
     pub struct TxEip8141<'a> {
         chain_id: ChainId,
         nonce: u64,
-        nonce_keys: Option<Cow<'a, [U256]>>,
+        nonce_keys: Cow<'a, [U256]>,
         sender: Address,
         frames: Cow<'a, [Frame]>,
-        signatures: Cow<'a, [FrameSignature]>,
         fees: TransactionFees,
         blob_versioned_hashes: Cow<'a, [B256]>,
     }
@@ -703,10 +687,9 @@ pub(super) mod serde_bincode_compat {
             Self {
                 chain_id: value.chain_id,
                 nonce: value.nonce,
-                nonce_keys: value.nonce_keys.as_deref().map(Cow::Borrowed),
+                nonce_keys: Cow::Borrowed(&value.nonce_keys),
                 sender: value.sender,
                 frames: Cow::Borrowed(&value.frames),
-                signatures: Cow::Borrowed(&value.signatures),
                 fees: value.fees,
                 blob_versioned_hashes: Cow::Borrowed(&value.blob_versioned_hashes),
             }
@@ -718,10 +701,9 @@ pub(super) mod serde_bincode_compat {
             Self {
                 chain_id: value.chain_id,
                 nonce: value.nonce,
-                nonce_keys: value.nonce_keys.map(Cow::into_owned),
+                nonce_keys: value.nonce_keys.into_owned(),
                 sender: value.sender,
                 frames: value.frames.into_owned(),
-                signatures: value.signatures.into_owned(),
                 fees: value.fees,
                 blob_versioned_hashes: value.blob_versioned_hashes.into_owned(),
             }
@@ -748,10 +730,8 @@ pub(super) mod serde_bincode_compat {
 
     #[cfg(test)]
     mod tests {
-        use alloy_eips::eip8141::{
-            Frame, FrameAddress, FrameSignature, SignatureMessage, SignatureScheme,
-        };
-        use alloy_primitives::{Address, B256, U256};
+        use alloy_eips::eip8141::{Frame, FrameAddress, FrameMode};
+        use alloy_primitives::Address;
         use arbitrary::Arbitrary;
         use bincode::config;
         use rand::Rng;
@@ -779,29 +759,12 @@ pub(super) mod serde_bincode_compat {
                 Frame { target: FrameAddress::Empty, ..Default::default() },
                 Frame { target: Address::repeat_byte(0x11).into(), ..Default::default() },
             ]);
-            transaction.signatures.extend([
-                FrameSignature {
-                    scheme: SignatureScheme::Secp256k1,
-                    msg: SignatureMessage::TransactionHash,
-                    ..Default::default()
-                },
-                FrameSignature {
-                    scheme: SignatureScheme::P256,
-                    signer: Address::repeat_byte(0x22).into(),
-                    msg: SignatureMessage::Explicit(B256::repeat_byte(0x33)),
-                    ..Default::default()
-                },
-            ]);
-
-            for nonce_keys in [None, Some(vec![U256::from(1), U256::MAX])] {
-                let data = Data { transaction: TxEip8141 { nonce_keys, ..transaction.clone() } };
-
-                let encoded = bincode::serde::encode_to_vec(&data, config::legacy()).unwrap();
-                let (decoded, _) =
-                    bincode::serde::decode_from_slice::<Data, _>(&encoded, config::legacy())
-                        .unwrap();
-                assert_eq!(decoded, data);
-            }
+            transaction.frames.push(Frame { mode: FrameMode::Proof, ..Default::default() });
+            let data = Data { transaction };
+            let encoded = bincode::serde::encode_to_vec(&data, config::legacy()).unwrap();
+            let (decoded, _) =
+                bincode::serde::decode_from_slice::<Data, _>(&encoded, config::legacy()).unwrap();
+            assert_eq!(decoded, data);
         }
     }
 }
@@ -811,10 +774,7 @@ mod tests {
     use super::*;
     use alloy_eips::{
         eip2718::{Decodable2718, Encodable2718},
-        eip8141::{
-            FrameAddress, SignatureMessage, SignatureScheme, EXPIRY_VERIFIER, SECP256K1N,
-            SECP256R1N,
-        },
+        eip8141::{FrameAddress, EXPIRY_VERIFIER},
     };
 
     use alloy_primitives::hex;
@@ -825,73 +785,25 @@ mod tests {
         TxEip8141 { chain_id: 1, frames: vec![Frame::default()], ..Default::default() }
     }
 
-    #[test]
-    fn keyed_nonce_encoding_preserves_legacy_transactions() {
-        let legacy = valid_tx();
-        let legacy_encoded = alloy_rlp::encode(&legacy);
-        assert_eq!(TxEip8141::decode(&mut legacy_encoded.as_slice()).unwrap(), legacy);
-
-        let mut keyed = legacy.clone();
-        keyed.nonce = 128;
-        keyed.nonce_keys = Some(vec![U256::from(1), U256::MAX]);
-        let keyed_encoded = alloy_rlp::encode(&keyed);
-        assert_eq!(TxEip8141::decode(&mut keyed_encoded.as_slice()).unwrap(), keyed);
-        assert_ne!(keyed.signature_hash(), legacy.signature_hash());
+    fn proof_frame(proof: &[u8]) -> Frame {
+        let mut data = B256::repeat_byte(1).to_vec();
+        data.extend_from_slice(B256::ZERO.as_slice());
+        data.extend_from_slice(proof);
+        Frame { mode: FrameMode::Proof, data: data.into(), ..Default::default() }
     }
 
     #[test]
-    fn keyed_nonce_decoder_rejects_noncanonical_sets() {
-        for keys in [
-            vec![U256::from(2), U256::from(1)],
-            vec![U256::from(1); 2],
-            (1..=17).map(U256::from).collect(),
-        ] {
-            let tx = TxEip8141 { nonce_keys: Some(keys), ..valid_tx() };
-            assert!(TxEip8141::decode(&mut alloy_rlp::encode(tx).as_slice()).is_err());
-        }
-    }
-
-    #[test]
-    fn keyed_nonce_zero_empty_and_single_use_rules() {
-        for keys in [vec![], vec![U256::ZERO], vec![U256::ZERO, U256::from(1)]] {
-            let mut tx = TxEip8141 { nonce_keys: Some(keys.clone()), ..valid_tx() };
-            assert_eq!(tx.validate(), Ok(()));
-            assert_eq!(TxEip8141::decode_2718_exact(&tx.encoded_2718()).unwrap(), tx);
-            let nonce_data = nonce_calldata(&keys, tx.nonce);
-            let expected =
-                12_475 + keys.len() as u64 * KEYED_NONCE_ACCESS_COST + nonce_data.len() as u64 * 64;
-            assert_eq!(tx.gas_limits().execution, expected);
-            tx.nonce = MAX_NONCE_SEQ;
-            if keys.is_empty() {
-                assert_eq!(tx.validate(), Err(TxEip8141ValidationError::ExhaustedLegacyNonce));
-                assert!(TxEip8141::decode_2718_exact(&tx.encoded_2718()).is_err());
-            } else {
-                assert_eq!(tx.validate(), Ok(()));
-                assert_eq!(TxEip8141::decode_2718_exact(&tx.encoded_2718()).unwrap(), tx);
-                assert_eq!(nonce_calldata(&keys, tx.nonce), alloy_rlp::encode(&keys));
-            }
-        }
-    }
-
-    #[test]
-    fn assertion_suffix_and_atomic_boundaries() {
-        let assertion = Frame { mode: FrameMode::Assert, ..Default::default() };
-        assert_eq!(validate_frames(&[Frame::default(), assertion.clone()], Address::ZERO), Ok(()));
-        assert_eq!(
-            validate_frames(&[assertion.clone(), Frame::default()], Address::ZERO),
-            Err(TxEip8141ValidationError::AssertionSuffix)
-        );
-        assert_eq!(
-            validate_frames(
-                &[Frame { flags: 4, ..Default::default() }, assertion.clone()],
-                Address::ZERO
-            ),
-            Err(TxEip8141ValidationError::AtomicBatch { index: 0 })
-        );
-        assert_eq!(
-            validate_frames(&[Frame { flags: 4, ..assertion }], Address::ZERO),
-            Err(TxEip8141ValidationError::AtomicBatch { index: 0 })
-        );
+    fn reserved_nonce_keys_and_sender_nonce_are_validated() {
+        let mut tx = valid_tx();
+        assert_eq!(tx.validate(), Ok(()));
+        assert_eq!(TxEip8141::decode_2718_exact(&tx.encoded_2718()).unwrap(), tx);
+        tx.nonce_keys.push(U256::ZERO);
+        assert_eq!(tx.validate(), Err(TxEip8141ValidationError::ReservedNonceKeys));
+        tx.nonce_keys.clear();
+        tx.nonce = u64::MAX;
+        assert_eq!(tx.validate(), Err(TxEip8141ValidationError::ExhaustedNonce));
+        assert_eq!(FrameMode::try_from_u8(3), Some(FrameMode::Proof));
+        assert_eq!(FrameMode::try_from_u8(4), None);
     }
 
     #[test]
@@ -922,7 +834,7 @@ mod tests {
         TxEip8141 {
             chain_id: u64::MAX,
             nonce: u64::MAX,
-            nonce_keys: None,
+            nonce_keys: vec![],
             sender: Address::repeat_byte(0x11),
             frames: (0..MAX_FRAMES)
                 .map(|index| Frame {
@@ -934,28 +846,6 @@ mod tests {
                     data: vec![index as u8; lengths[index % lengths.len()]].into(),
                 })
                 .collect(),
-            signatures: [
-                SignatureScheme::Arbitrary,
-                SignatureScheme::Secp256k1,
-                SignatureScheme::P256,
-            ]
-            .into_iter()
-            .flat_map(|scheme| {
-                targets.into_iter().flat_map(move |signer| {
-                    [
-                        SignatureMessage::TransactionHash,
-                        SignatureMessage::Explicit(B256::repeat_byte(0x33)),
-                    ]
-                    .into_iter()
-                    .map(move |msg| FrameSignature {
-                        scheme,
-                        signer,
-                        msg,
-                        signature: vec![0x80; scheme.signature_length().unwrap_or(256)].into(),
-                    })
-                })
-            })
-            .collect(),
             fees: TransactionFees {
                 max_priority_fee_per_gas: U256::from(1) << 128,
                 max_fee: U256::MAX,
@@ -994,7 +884,7 @@ mod tests {
             let decoded = TxEip8141::decode_2718_exact(&encoded).unwrap();
             assert_eq!(decoded, tx, "case {case}");
             assert_eq!(decoded.encoded_2718(), encoded, "case {case}");
-            assert_eq!(tx.tx_hash(), keccak256(&encoded), "case {case}");
+            assert_eq!(tx.trie_hash(), keccak256(&encoded), "case {case}");
             assert_eq!(decoded.signature_hash(), tx.signature_hash(), "case {case}");
 
             encoded.extend_from_slice(&[0x80, 0xc0]);
@@ -1054,66 +944,46 @@ mod tests {
         );
         assert_eq!(json["frames"][0]["target"], "0x");
         assert_eq!(json["frames"][1]["target"], "0x0000000000000000000000000000000000000000");
-        assert_eq!(json["signatures"][0]["signer"], "0x");
-        assert_eq!(json["signatures"][2]["signer"], "0x0000000000000000000000000000000000000000");
-        assert_eq!(json["signatures"][0]["msg"], "0x");
-        assert_eq!(
-            json["signatures"][1]["msg"],
-            "0x3333333333333333333333333333333333333333333333333333333333333333"
-        );
+        assert_eq!(json["nonceKeys"], serde_json::json!([]));
+        assert!(json.get("signatures").is_none());
         assert_eq!(serde_json::from_value::<TxEip8141>(json).unwrap(), tx);
     }
 
     #[test]
-    fn validates_arbitrary_signatures_without_signers() {
-        assert_eq!(validate_signatures(&[FrameSignature::default()], Address::ZERO), Ok(()));
-    }
-
-    #[test]
-    fn rejects_arbitrary_signature_with_signer() {
-        let signatures = [
-            FrameSignature::default(),
-            FrameSignature { signer: Address::ZERO.into(), ..Default::default() },
-        ];
-        assert_eq!(
-            validate_signatures(&signatures, Address::ZERO),
-            Err(TxEip8141ValidationError::Signature {
-                index: 1,
-                source: Eip8141Error::UnexpectedSigner
-            })
-        );
-    }
-
-    #[test]
-    fn rejects_noncanonical_secp256k1_signature() {
-        let signature = FrameSignature {
-            scheme: SignatureScheme::Secp256k1,
-            signature: Bytes::from(vec![0; 65]),
-            ..Default::default()
-        };
-        assert_eq!(
-            validate_signatures(&[signature], Address::ZERO),
-            Err(TxEip8141ValidationError::Signature {
-                index: 0,
-                source: Eip8141Error::InvalidSignatureScalar
-            })
-        );
-    }
-
-    #[test]
-    fn signature_bytes_contribute_to_calldata_floor() {
+    fn proof_prefix_errors_are_preserved() {
         let mut tx = valid_tx();
-        tx.signatures.push(FrameSignature { signature: vec![0; 100].into(), ..Default::default() });
+        tx.frames.insert(0, proof_frame(&[]));
         assert_eq!(tx.validate(), Ok(()));
-        assert_eq!(tx.gas_limit(), 12_000 + 475 + 100 + 100 * 64);
+        tx.frames.swap(0, 1);
+        assert_eq!(
+            tx.validate(),
+            Err(TxEip8141ValidationError::Proof(Eip8141Error::InvalidProof(
+                "proof frames must form a leading prefix"
+            )))
+        );
+        tx.frames.swap(0, 1);
+        tx.frames[0].flags = 8;
+        assert_eq!(
+            tx.validate(),
+            Err(TxEip8141ValidationError::Proof(Eip8141Error::InvalidProof(
+                "flags are not valid for PROOF"
+            )))
+        );
     }
 
     #[test]
-    fn signature_floor_can_exceed_execution_cap() {
+    fn proof_bytes_contribute_to_calldata_floor() {
         let mut tx = valid_tx();
-        tx.signatures
-            .push(FrameSignature { signature: vec![0; 262_144].into(), ..Default::default() });
-        assert!(tx.validate().is_err(), "signature calldata floor alone exceeds 2**24");
+        tx.frames.insert(0, proof_frame(&[0; 100]));
+        assert_eq!(tx.validate(), Ok(()));
+        assert_eq!(tx.gas_limit(), 12_000 + 2 * 475 + 164 * 64);
+    }
+
+    #[test]
+    fn proof_floor_can_exceed_execution_cap() {
+        let mut tx = valid_tx();
+        tx.frames.insert(0, proof_frame(&vec![0; 262_144]));
+        assert!(matches!(tx.validate(), Err(TxEip8141ValidationError::ExecutionGasLimit(_))));
     }
 
     #[test]
@@ -1265,14 +1135,18 @@ mod tests {
     }
 
     #[test]
-    fn validation_rejects_explicit_zero_message() {
+    fn proof_claim_rejects_zero_key_and_resolves_zero_message() {
         let mut tx = valid_tx();
-        tx.signatures.push(FrameSignature {
-            msg: SignatureMessage::Explicit(B256::ZERO),
-            ..Default::default()
-        });
-        assert!(TxEip8141::decode_2718_exact(&tx.encoded_2718()).is_err());
-        assert!(tx.validate().is_err());
+        tx.frames.insert(0, proof_frame(&[]));
+        assert_eq!(
+            tx.frames[0].proof().unwrap().resolved_message(tx.signature_hash()),
+            tx.signature_hash()
+        );
+        tx.frames[0].data = vec![0; 64].into();
+        assert_eq!(
+            tx.validate(),
+            Err(TxEip8141ValidationError::Proof(Eip8141Error::InvalidProof("key must be nonzero")))
+        );
     }
 
     #[test]
@@ -1281,12 +1155,55 @@ mod tests {
         tx.sender = Address::repeat_byte(0x11);
         // Independently assembled: type 6; seven-field list; one six-field frame.
         let expected = hex!(
-            "06e60180941111111111111111111111111111111111111111c9c8808080c280808080c0c28080c0"
+            "06e601c080941111111111111111111111111111111111111111c9c8808080c280808080c28080c0"
         );
         assert_eq!(tx.encoded_2718(), expected);
         assert_eq!(tx.encode_2718_len(), expected.len());
-        assert_eq!(tx.tx_hash(), keccak256(expected));
+        assert_eq!(tx.trie_hash(), keccak256(expected));
         assert_eq!(TxEip8141::decode_2718_exact(&expected).unwrap(), tx);
+    }
+
+    #[test]
+    fn canonical_proof_hash_vectors() {
+        // Published EIP-8141 vectors at d44d2fd4, including the reserved empty nonce-key list.
+        for (raw, signature_hash, transaction_hash) in [
+            (
+                "0x06f85b01c007941111111111111111111111111111111111111111f2cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0",
+                "0xafa279cff409f933fc1c7551c08bf7ec5f7cc35124f6d8ac62ccb7aa8578aa8d",
+                "0x4a9d8f6d79d68cce3718e08df2317e39e5422098d54fbd4faa4fa37102d415a0",
+            ),
+            (
+                "0x06f8bd01c007941111111111111111111111111111111111111111f893f85f0380942222222222222222222222222222222222222222c4821f408080b84000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0",
+                "0x4204634a76c3462cbf6e5f52c6dc7136f0ee942c0df47a21d669eb4827a1bca4",
+                "0x0a120eec750116dcba2c8c001d20ea388199c761339319ae48f17847923ed974",
+            ),
+            (
+                "0x06f9014301c007941111111111111111111111111111111111111111f8f8f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000001f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
+                "0x0359a55e5b1a9adf3d23ce51ddbcb28730d019f2baf784adc420c0f634871cd6",
+                "0x917901eaab808f576364c038681fc7b3ce5e222611c6e93ba8156b2dafb89095",
+            ),
+            (
+                "0x06f9014301c007941111111111111111111111111111111111111111f8f8f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000002f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
+                "0x0359a55e5b1a9adf3d23ce51ddbcb28730d019f2baf784adc420c0f634871cd6",
+                "0x827665a287b0f8b41bd0627f4900f6fa63d77fecc6b450773d9208221001aef6",
+            ),
+            (
+                "0x06f9014301c007941111111111111111111111111111111111111111f8f8f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000001f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030001cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
+                "0x0359a55e5b1a9adf3d23ce51ddbcb28730d019f2baf784adc420c0f634871cd6",
+                "0xf757c8496517b98f9f179b953c0294f0ac24655095317a5c5c7a7728eb9372f0",
+            ),
+        ] {
+            let raw = raw.parse::<Bytes>().unwrap();
+            let transaction = TxEip8141::decode_2718_exact(&raw).unwrap();
+            assert_eq!(transaction.validate(), Ok(()));
+            assert_eq!(transaction.encoded_2718(), raw.as_ref());
+            assert_eq!(transaction.signature_hash(), signature_hash.parse::<B256>().unwrap());
+            assert_eq!(transaction.tx_hash(), transaction_hash.parse::<B256>().unwrap());
+            assert_eq!(transaction.trie_hash(), keccak256(&raw));
+            let sealed = transaction.seal_slow();
+            assert_eq!(sealed.hash(), transaction_hash.parse::<B256>().unwrap());
+            assert_eq!(sealed.trie_hash(), keccak256(&raw));
+        }
     }
 
     #[test]
@@ -1294,35 +1211,21 @@ mod tests {
         for len in [0, 1, 54, 55, 56, 255, 256, 65_535] {
             let mut tx = valid_tx();
             tx.frames[0].data = vec![0x81; len].into();
-            for scheme in
-                [SignatureScheme::Arbitrary, SignatureScheme::Secp256k1, SignatureScheme::P256]
-            {
-                tx.signatures.push(FrameSignature {
-                    scheme,
-                    signature: vec![0x82; len].into(),
-                    ..Default::default()
-                });
-                tx.signatures.push(FrameSignature {
-                    scheme,
-                    msg: SignatureMessage::Explicit(B256::repeat_byte(0x33)),
-                    signature: vec![0x84; len].into(),
-                    ..Default::default()
-                });
-            }
+            tx.frames.splice(0..0, [proof_frame(&vec![0x82; len]), proof_frame(&vec![0x84; len])]);
             let encoded = tx.encoded_2718();
             assert_eq!(tx.encode_2718_len(), encoded.len());
             assert_eq!(TxEip8141::decode_2718_exact(&encoded).unwrap(), tx);
             let hash = tx.signature_hash();
             let gas = tx.gas_limits();
             let mut changed = tx.clone();
-            for signature in &mut changed.signatures {
-                if signature.signs_transaction_hash() {
-                    signature.signature = vec![0; len].into();
-                }
+            for frame in &mut changed.frames[..2] {
+                let mut data = frame.data.to_vec();
+                data[PROOF_CLAIM_LENGTH..].fill(0);
+                frame.data = data.into();
             }
             assert_eq!(changed.signature_hash(), hash);
             assert_eq!(changed.gas_limits(), gas);
-            changed.signatures[0].signature = vec![0; len + 1].into();
+            changed.frames[0] = proof_frame(&vec![0; len + 1]);
             assert_ne!(changed.signature_hash(), hash);
             let mut network = Vec::new();
             tx.network_encode(&mut network);
@@ -1575,10 +1478,6 @@ mod tests {
         let mut tx = TxEip8141 {
             fees: TransactionFees { max_priority_fee_per_gas: U256::from(1), ..Default::default() },
             blob_versioned_hashes: vec![B256::ZERO],
-            signatures: vec![FrameSignature {
-                msg: SignatureMessage::Explicit(B256::ZERO),
-                ..Default::default()
-            }],
             ..Default::default()
         };
         assert_eq!(tx.validate(), Err(Error::FrameCount(0)));
@@ -1593,11 +1492,6 @@ mod tests {
         tx.fees = TransactionFees::default();
         assert_eq!(tx.validate(), Err(Error::BlobVersion { index: 0, version: 0 }));
         tx.blob_versioned_hashes.clear();
-        assert_eq!(
-            tx.validate(),
-            Err(Error::Signature { index: 0, source: Eip8141Error::ZeroMessage })
-        );
-        tx.signatures.clear();
         assert_eq!(tx.validate(), Err(Error::ReservedFlags { index: 0, flags: 8 }));
         tx.frames[0].flags = 0;
         // An overflowing frame is reported before a malformed later frame.
@@ -1634,19 +1528,14 @@ mod tests {
         let mut tx = valid_tx();
         tx.frames[0].data = vec![0, 1].into();
         tx.frames[0].limits = FrameLimits { execution: 0, state: 1_000 };
-        tx.signatures.push(FrameSignature {
-            scheme: SignatureScheme::Secp256k1,
-            signer: Address::repeat_byte(1).into(),
-            msg: SignatureMessage::Explicit(B256::repeat_byte(2)),
-            signature: vec![3; 65].into(),
-        });
-        let fixed = 12_000 + 475 + 2_800;
-        let floor = fixed + (2 + 20 + 32 + 65) * 64;
+        tx.frames.insert(0, proof_frame(&[3; 65]));
+        let fixed = 12_000 + 2 * 475;
+        let floor = fixed + (2 + 64 + 65) * 64;
         assert_eq!(tx.gas_limits(), FrameLimits { execution: floor, state: 1_000 });
         assert_eq!(tx.gas_limit(), floor + 1_000);
         // Once execution dominates, only the standard intrinsic byte costs apply.
-        tx.frames[0].limits.execution = 100_000;
-        let intrinsic = fixed + 4 + (1 + 20 + 32 + 65) * 16;
+        tx.frames[1].limits.execution = 100_000;
+        let intrinsic = fixed + 32 * 16 + 32 * 4 + 65 * 16 + 4 + 16;
         assert_eq!(tx.gas_limit(), intrinsic + 100_000 + 1_000);
     }
 
@@ -1661,65 +1550,5 @@ mod tests {
         }
         tx.frames[0].target = Address::repeat_byte(1).into();
         assert_eq!(tx.gas_limit(), 18_475);
-    }
-
-    #[test]
-    fn validates_signature_scalars_and_resolved_signers() {
-        use TxEip8141ValidationError as Error;
-        let mut tx = valid_tx();
-        for (scheme, order, len, offset) in [
-            (SignatureScheme::Secp256k1, SECP256K1N, 65, 1),
-            (SignatureScheme::P256, SECP256R1N, 128, 0),
-        ] {
-            let mut bytes = vec![0u8; len];
-            bytes[offset + 31] = 1;
-            bytes[offset + 63] = 1;
-            let mut signature =
-                FrameSignature { scheme, signature: bytes.clone().into(), ..Default::default() };
-            tx.sender = signature.p256_signer_address().unwrap_or(Address::ZERO);
-            tx.signatures = vec![signature.clone()];
-            assert_eq!(tx.validate(), Ok(()));
-            for (r, s) in [
-                (U256::ZERO, U256::from(1)),
-                (order, U256::from(1)),
-                (U256::from(1), (order >> 1) + U256::from(1)),
-            ] {
-                bytes[offset..offset + 32].copy_from_slice(&r.to_be_bytes::<32>());
-                bytes[offset + 32..offset + 64].copy_from_slice(&s.to_be_bytes::<32>());
-                tx.signatures[0].signature = bytes.clone().into();
-                assert_eq!(
-                    tx.validate(),
-                    Err(Error::Signature {
-                        index: 0,
-                        source: Eip8141Error::InvalidSignatureScalar
-                    })
-                );
-            }
-            if scheme == SignatureScheme::P256 {
-                signature.signer = Address::repeat_byte(1).into();
-                tx.signatures[0] = signature;
-                assert!(matches!(
-                    tx.validate(),
-                    Err(Error::Signature { source: Eip8141Error::P256SignerMismatch { .. }, .. })
-                ));
-            } else {
-                bytes[offset..offset + 32].copy_from_slice(&U256::from(1).to_be_bytes::<32>());
-                bytes[offset + 32..offset + 64].copy_from_slice(&U256::from(1).to_be_bytes::<32>());
-                bytes[0] = 27;
-                tx.signatures[0].signature = bytes.clone().into();
-                assert_eq!(
-                    tx.validate(),
-                    Err(Error::Signature { index: 0, source: Eip8141Error::InvalidParity(27) })
-                );
-            }
-            tx.signatures[0].signature = Bytes::new();
-            assert_eq!(
-                tx.validate(),
-                Err(Error::Signature {
-                    index: 0,
-                    source: Eip8141Error::InvalidSignatureLength { expected: len, actual: 0 }
-                })
-            );
-        }
     }
 }

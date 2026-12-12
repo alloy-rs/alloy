@@ -90,7 +90,7 @@ alloy-eip2124 = { version = "0.2.0", default-features = false }
 alloy-eip2930 = { version = "0.2.3", default-features = false }
 alloy-eip7702 = { version = "0.6.3", default-features = false }
 alloy-eip7928 = { version = "0.4", default-features = false }
-alloy-eip8141 = { version = "0.2", default-features = false }
+alloy-eip8141 = { git = "https://github.com/Soubhik-10/eips", rev = "5e0f04f7c6289de8a729166f4dc80d96c6d48c41", default-features = false }
 
 # hardforks
 alloy-hardforks = "0.2.0"
