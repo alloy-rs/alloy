@@ -1624,9 +1624,14 @@ impl<T, L> FilterChanges<T, L> {
         }
     }
 
-    /// Check if the filter changes are empty.
+    /// Returns `true` if there are no logs, hashes, or transactions.
     pub const fn is_empty(&self) -> bool {
-        matches!(self, Self::Empty)
+        match self {
+            Self::Empty => true,
+            Self::Logs(logs) => logs.is_empty(),
+            Self::Hashes(hashes) => hashes.is_empty(),
+            Self::Transactions(transactions) => transactions.is_empty(),
+        }
     }
 
     /// Check if the filter changes contain logs.
@@ -2055,6 +2060,28 @@ mod tests {
     #[cfg(feature = "serde")]
     fn serialize<T: serde::Serialize>(t: &T) -> serde_json::Value {
         serde_json::to_value(t).expect("Failed to serialize value")
+    }
+
+    #[test]
+    fn filter_changes_is_empty() {
+        let empty = [
+            FilterChanges::Empty,
+            Vec::<RpcLog>::new().into(),
+            Vec::<B256>::new().into(),
+            Vec::<Transaction>::new().into(),
+        ];
+        for changes in empty {
+            assert!(changes.is_empty(), "{changes:?}");
+        }
+
+        let nonempty = [
+            FilterChanges::Logs(vec![()]),
+            FilterChanges::Hashes(vec![B256::ZERO]),
+            FilterChanges::Transactions(vec![()]),
+        ];
+        for changes in nonempty {
+            assert!(!changes.is_empty(), "{changes:?}");
+        }
     }
 
     #[test]
