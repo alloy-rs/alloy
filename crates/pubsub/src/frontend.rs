@@ -126,8 +126,13 @@ impl PubSubFrontend {
     /// subscription channels. Defaults to 16. See
     /// [`tokio::sync::broadcast`] for a description of relevant
     /// behavior.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `channel_size` is zero.
+    #[track_caller]
     pub fn set_channel_size(&self, channel_size: usize) {
-        debug_assert_ne!(channel_size, 0, "channel size must be non-zero");
+        assert!(channel_size > 0, "channel size must be non-zero");
         self.channel_size.store(channel_size, Ordering::Relaxed);
     }
 }
