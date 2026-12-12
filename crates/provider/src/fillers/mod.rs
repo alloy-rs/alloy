@@ -62,7 +62,7 @@ use alloy_rpc_types_eth::{
     erc4337::TransactionConditional,
     simulate::{SimulatePayload, SimulatedBlock},
     AccessListResult, EIP1186AccountProofResponse, EthCallResponse, FeeHistory, FillTransaction,
-    Filter, FilterChanges, Log, StorageValuesRequest, StorageValuesResponse,
+    Filter, FilterChanges, Log, SignTransaction, StorageValuesRequest, StorageValuesResponse,
 };
 use alloy_transport::{TransportError, TransportResult};
 use async_trait::async_trait;
@@ -819,10 +819,18 @@ where
         self.inner.send_transaction_sync_internal(tx).await
     }
 
-    async fn sign_transaction(&self, tx: N::TransactionRequest) -> TransportResult<Bytes> {
+    async fn sign_transaction(
+        &self,
+        tx: N::TransactionRequest,
+    ) -> TransportResult<SignTransaction<N::TxEnvelope>>
+    where
+        N::TxEnvelope: RpcRecv,
+    {
         match self.fill(tx).await? {
             // A local signer (e.g. `WalletFiller`) already produced the signed envelope.
-            SendableTx::Envelope(envelope) => Ok(envelope.encoded_2718().into()),
+            SendableTx::Envelope(envelope) => {
+                Ok(SignTransaction { raw: envelope.encoded_2718().into(), tx: envelope })
+            }
             SendableTx::Builder(tx) => {
                 if let FillerControlFlow::Missing(missing) = self.filler.status(&tx) {
                     let message = format!("missing properties: {missing:?}");
@@ -836,9 +844,9 @@ where
     async fn fill_transaction(
         &self,
         tx: N::TransactionRequest,
-    ) -> TransportResult<FillTransaction<N::TxEnvelope>>
+    ) -> TransportResult<FillTransaction<N::UnsignedTx>>
     where
-        N::TxEnvelope: RpcRecv,
+        N::UnsignedTx: RpcRecv,
     {
         self.inner.fill_transaction(tx).await
     }
@@ -948,7 +956,7 @@ impl RecommendedFillers for AnyNetwork {
 mod forwarding_tests {
     use super::*;
     use crate::ProviderBuilder;
-    use alloy_consensus::TxEnvelope;
+    use alloy_consensus::TypedTransaction;
     use alloy_rpc_client::RpcClient;
     use alloy_rpc_types_eth::{TransactionReceipt, TransactionRequest};
     use alloy_transport::mock::Asserter;
@@ -1016,7 +1024,7 @@ mod forwarding_tests {
         async fn fill_transaction(
             &self,
             tx: TransactionRequest,
-        ) -> TransportResult<FillTransaction<TxEnvelope>> {
+        ) -> TransportResult<FillTransaction<TypedTransaction>> {
             self.record("fill_transaction");
             self.inner.fill_transaction(tx).await
         }
@@ -1186,10 +1194,12 @@ mod tests {
             max_priority_fee_per_gas: Some(1),
             ..Default::default()
         };
-        let raw = provider.sign_transaction(tx).await.unwrap();
+        let signed = provider.sign_transaction(tx).await.unwrap();
 
         assert!(asserter.requests().is_empty());
-        let envelope = <Ethereum as Network>::TxEnvelope::decode_2718(&mut raw.as_ref()).unwrap();
+        let envelope =
+            <Ethereum as Network>::TxEnvelope::decode_2718(&mut signed.raw.as_ref()).unwrap();
+        assert_eq!(signed.tx, envelope);
         assert_eq!(alloy_consensus::Transaction::nonce(&envelope), 7);
         assert_eq!(
             alloy_consensus::transaction::SignerRecoverable::recover_signer(&envelope).unwrap(),
