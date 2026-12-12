@@ -1032,4 +1032,52 @@ mod tests {
             .expect_err("drained request should receive an error");
         assert!(err.as_transport_err().is_some_and(TransportErrorKind::is_backend_gone));
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn zero_channel_size_does_not_reach_the_service() {
+        let (handle, mut interface) = ConnectionHandle::new();
+        let (tx, reqs) = mpsc::unbounded_channel();
+        let service = PubSubService {
+            handle,
+            connector: MockConnect::default(),
+            reqs,
+            subs: SubscriptionManager::default(),
+            in_flights: RequestManager::default(),
+        };
+        service.spawn();
+        let frontend = PubSubFrontend::new(tx);
+        let channel_size = frontend.channel_size();
+        let set_zero = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            frontend.set_channel_size(0);
+        }));
+
+        let request =
+            Request::new("eth_subscribe", Id::Number(1), ["newHeads"]).serialize().unwrap();
+        let response = tokio::spawn(frontend.send(request));
+        let sent = timeout(Duration::from_secs(1), interface.recv_from_frontend())
+            .await
+            .expect("the subscribe request should be dispatched")
+            .expect("the backend should receive the subscribe request");
+        assert!(sent.get().contains(r#""method":"eth_subscribe""#));
+        let reply = r#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#;
+        interface.send_to_frontend(serde_json::from_str(reply).unwrap()).unwrap();
+        let response = timeout(Duration::from_secs(1), response)
+            .await
+            .expect("the subscribe response should arrive")
+            .expect("the request task should not panic")
+            .expect("the service should still be running");
+        let local_id: B256 = response.try_success_as().unwrap().unwrap();
+
+        let mut sub = frontend.get_subscription(local_id).await.unwrap();
+        let notification = r#"{"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"0x1","result":"0x5"}}"#;
+        interface.send_to_frontend(serde_json::from_str(notification).unwrap()).unwrap();
+        let item = timeout(Duration::from_secs(1), sub.recv())
+            .await
+            .expect("the notification should be routed")
+            .unwrap();
+        assert_eq!(item.get(), r#""0x5""#);
+
+        assert!(set_zero.is_err(), "a zero channel size must be rejected");
+        assert_eq!(frontend.channel_size(), channel_size);
+    }
 }

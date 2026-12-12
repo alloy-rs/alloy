@@ -438,7 +438,7 @@ mod pubsub_impl {
         ///
         /// # Panics
         ///
-        /// Panics if the transport does not support pubsub.
+        /// Panics if the transport does not support pubsub, or if `size` is zero.
         #[track_caller]
         pub fn set_channel_size(&self, size: usize) {
             self.expect_pubsub_frontend().set_channel_size(size)
