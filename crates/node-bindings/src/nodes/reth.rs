@@ -1,7 +1,7 @@
 //! Utilities for configuring and launching a Reth node.
 
 use crate::{
-    utils::{extract_endpoint, GracefulShutdown, LineReader, StartupGuard},
+    utils::{extract_endpoint, format_endpoint, GracefulShutdown, LineReader, StartupGuard},
     NodeError, NODE_STARTUP_TIMEOUT,
 };
 use alloy_genesis::Genesis;
@@ -85,12 +85,12 @@ impl RethInstance {
     /// Returns the HTTP endpoint of this instance.
     #[doc(alias = "http_endpoint")]
     pub fn endpoint(&self) -> String {
-        format!("http://{}:{}", self.host, self.http_port)
+        format_endpoint("http", &self.host, self.http_port)
     }
 
     /// Returns the Websocket endpoint of this instance.
     pub fn ws_endpoint(&self) -> String {
-        format!("ws://{}:{}", self.host, self.ws_port)
+        format_endpoint("ws", &self.host, self.ws_port)
     }
 
     /// Returns the IPC endpoint of this instance.
