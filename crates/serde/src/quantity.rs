@@ -1,7 +1,8 @@
 //! Serde functions for encoding primitive numbers using the Ethereum JSON-RPC "quantity" format.
 //!
 //! Serializers emit a "hex encoded unsigned integer", with the special case of zero being `0x0`.
-//! Deserializers also accept decimal strings for compatibility with existing RPC payloads.
+//! Deserializers also accept decimal strings for compatibility with existing RPC payloads, but a
+//! string always has at least one digit: `"0x"` is not a quantity, while `"0x0"` is zero.
 //!
 //! A regex for this format is: `^0x([1-9a-f]+[0-9a-f]*|0)$`.
 //!
@@ -13,7 +14,7 @@
 //! For non-human-readable implementations, the format is unspecified.
 //! Currently, it uses a fixed-width big-endian byte-array.
 
-use private::ConvertRuint;
+use private::{ConvertRuint, Quantity};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Serializes a primitive number as a "quantity" hex string.
@@ -31,15 +32,15 @@ where
     T: ConvertRuint,
     D: Deserializer<'de>,
 {
-    T::Ruint::deserialize(deserializer)
-        .and_then(|ruint| T::try_from_ruint(ruint).map_err(serde::de::Error::custom))
+    Quantity::<T::Ruint>::deserialize(deserializer)
+        .and_then(|ruint| T::try_from_ruint(ruint.into_inner()).map_err(serde::de::Error::custom))
 }
 
 /// Serde functions for encoding optional primitive numbers using the Ethereum "quantity" format.
 ///
 /// See [`quantity`](self) for more information.
 pub mod opt {
-    use super::private::ConvertRuint;
+    use super::private::{ConvertRuint, Quantity};
     use serde::{Deserialize, Deserializer, Serializer};
 
     /// Serializes an optional primitive number as a "quantity" hex string.
@@ -60,8 +61,8 @@ pub mod opt {
         T: ConvertRuint,
         D: Deserializer<'de>,
     {
-        Option::<T::Ruint>::deserialize(deserializer)?
-            .map(T::try_from_ruint)
+        Option::<Quantity<T::Ruint>>::deserialize(deserializer)?
+            .map(|ruint| T::try_from_ruint(ruint.into_inner()))
             .transpose()
             .map_err(serde::de::Error::custom)
     }
@@ -71,7 +72,7 @@ pub mod opt {
 ///
 /// See [`quantity`](self) for more information.
 pub mod vec {
-    use super::private::ConvertRuint;
+    use super::private::{ConvertRuint, Quantity};
     use alloc::vec::Vec;
     use core::{fmt, marker::PhantomData};
     use serde::{
@@ -121,8 +122,8 @@ pub mod vec {
                 // match the actual number of elements.
                 let mut values = Vec::<T>::new();
 
-                while let Some(value) = seq.next_element::<T::Ruint>()? {
-                    values.push(T::try_from_ruint(value).map_err(A::Error::custom)?);
+                while let Some(value) = seq.next_element::<Quantity<T::Ruint>>()? {
+                    values.push(T::try_from_ruint(value.into_inner()).map_err(A::Error::custom)?);
                 }
                 Ok(values)
             }
@@ -135,6 +136,7 @@ pub mod vec {
 
 /// serde functions for handling `Vec<Vec<u128>>` via [U128](alloy_primitives::U128)
 pub mod u128_vec_vec_opt {
+    use super::private::Quantity;
     use alloy_primitives::U128;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -147,8 +149,10 @@ pub mod u128_vec_vec_opt {
     where
         D: Deserializer<'de>,
     {
-        Ok(Option::<Vec<Vec<U128>>>::deserialize(deserializer)?.map(|vec| {
-            vec.into_iter().map(|v| v.into_iter().map(|val| val.to()).collect()).collect()
+        Ok(Option::<Vec<Vec<Quantity<U128>>>>::deserialize(deserializer)?.map(|vec| {
+            vec.into_iter()
+                .map(|v| v.into_iter().map(|val| val.into_inner().to()).collect())
+                .collect()
         }))
     }
 
@@ -185,7 +189,7 @@ pub mod u128_vec_vec_opt {
 ///
 /// See [`quantity`](self) for more information.
 pub mod hashmap {
-    use super::private::ConvertRuint;
+    use super::private::{ConvertRuint, Quantity};
     use alloy_primitives::map::HashMap;
     use core::{fmt, hash::BuildHasher, marker::PhantomData};
     use serde::{
@@ -240,8 +244,11 @@ pub mod hashmap {
                 // See `vec::deserialize`.
                 let mut values = HashMap::with_hasher(H::default());
 
-                while let Some((key, value)) = map.next_entry::<K::Ruint, V>()? {
-                    values.insert(K::try_from_ruint(key).map_err(A::Error::custom)?, value);
+                while let Some((key, value)) = map.next_entry::<Quantity<K::Ruint>, V>()? {
+                    values.insert(
+                        K::try_from_ruint(key.into_inner()).map_err(A::Error::custom)?,
+                        value,
+                    );
                 }
                 Ok(values)
             }
@@ -255,7 +262,7 @@ pub mod hashmap {
 /// Serde functions for encoding a `BTreeMap` of primitive numbers using the Ethereum "quantity"
 /// format.
 pub mod btreemap {
-    use super::private::ConvertRuint;
+    use super::private::{ConvertRuint, Quantity};
     use alloc::collections::BTreeMap;
     use core::{fmt, marker::PhantomData};
     use serde::{
@@ -307,8 +314,11 @@ pub mod btreemap {
             {
                 let mut values = BTreeMap::new();
 
-                while let Some((key, value)) = map.next_entry::<K::Ruint, V>()? {
-                    values.insert(K::try_from_ruint(key).map_err(M::Error::custom)?, value);
+                while let Some((key, value)) = map.next_entry::<Quantity<K::Ruint>, V>()? {
+                    values.insert(
+                        K::try_from_ruint(key.into_inner()).map_err(M::Error::custom)?,
+                        value,
+                    );
                 }
                 Ok(values)
             }
@@ -322,7 +332,15 @@ pub mod btreemap {
 /// Private implementation details of the [`quantity`](self) module.
 #[expect(unnameable_types)]
 mod private {
-    use core::num::{NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU8};
+    use core::{
+        fmt,
+        marker::PhantomData,
+        num::{NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU8},
+    };
+    use serde::{
+        de::{DeserializeOwned, Error, IntoDeserializer, Unexpected, Visitor},
+        Deserialize, Deserializer,
+    };
 
     #[doc(hidden)]
     pub trait ConvertRuint: Copy + Sized {
@@ -388,6 +406,62 @@ mod private {
         NonZeroU32 = alloy_primitives::U32 => u32,
         NonZeroU64 = alloy_primitives::U64 => u64,
         NonZeroU128 = alloy_primitives::U128 => u128,
+    }
+
+    /// [`Deserialize`] adapter that requires a quantity string to have digits.
+    ///
+    /// `ruint`'s visitor reads a string that is only a radix prefix, such as `"0x"`, as zero, while
+    /// a quantity has at least one digit, as go-ethereum's `hexutil` requires.
+    pub(crate) struct Quantity<R>(R);
+
+    impl<R> Quantity<R> {
+        pub(crate) fn into_inner(self) -> R {
+            self.0
+        }
+    }
+
+    impl<'de, R: DeserializeOwned> Deserialize<'de> for Quantity<R> {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            if deserializer.is_human_readable() {
+                deserializer.deserialize_any(QuantityVisitor(PhantomData))
+            } else {
+                R::deserialize(deserializer).map(Self)
+            }
+        }
+    }
+
+    /// Visitor for the shapes that `ruint`'s human-readable visitor accepts.
+    struct QuantityVisitor<R>(PhantomData<R>);
+
+    impl<'de, R: DeserializeOwned> Visitor<'de> for QuantityVisitor<R> {
+        type Value = Quantity<R>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a hex or decimal quantity string, or a number")
+        }
+
+        fn visit_u64<E: Error>(self, value: u64) -> Result<Self::Value, E> {
+            R::deserialize(value.into_deserializer()).map(Quantity)
+        }
+
+        fn visit_u128<E: Error>(self, value: u128) -> Result<Self::Value, E> {
+            R::deserialize(value.into_deserializer()).map(Quantity)
+        }
+
+        fn visit_str<E: Error>(self, value: &str) -> Result<Self::Value, E> {
+            if digits(value).is_empty() {
+                return Err(E::invalid_value(Unexpected::Str(value), &self));
+            }
+            R::deserialize(value.into_deserializer()).map(Quantity)
+        }
+    }
+
+    /// The digits of a quantity string, without the radix prefix that `ruint` accepts.
+    fn digits(value: &str) -> &str {
+        match value.split_at_checked(2) {
+            Some(("0x" | "0X" | "0o" | "0O" | "0b" | "0B", digits)) => digits,
+            _ => value,
+        }
     }
 }
 
@@ -463,6 +537,62 @@ mod tests {
 
         let deserialized: Value = serde_json::from_str(&s).unwrap();
         assert_eq!(val, deserialized);
+    }
+
+    #[test]
+    fn test_quantity_string_needs_digits() {
+        #[derive(Debug, Deserialize)]
+        struct Value {
+            #[serde(with = "super")]
+            inner: u64,
+        }
+
+        fn parse(quantity: &str) -> Result<u64, serde_json::Error> {
+            serde_json::from_str::<Value>(&alloc::format!("{{\"inner\":\"{quantity}\"}}"))
+                .map(|value| value.inner)
+        }
+
+        // A prefix with no digits, like a non-hex digit, is not a quantity.
+        for quantity in ["0x", "0x0g"] {
+            let err = parse(quantity).unwrap_err();
+            assert!(err.is_data(), "{quantity} => {err}");
+        }
+
+        assert_eq!(parse("0x0").unwrap(), 0);
+        assert_eq!(parse("0x00").unwrap(), 0);
+        assert_eq!(parse("0x10").unwrap(), 16);
+    }
+
+    #[test]
+    fn test_quantity_collection_string_needs_digits() {
+        #[derive(Debug, Deserialize)]
+        struct Value {
+            #[serde(with = "super::opt")]
+            opt: Option<u64>,
+            #[serde(with = "super::vec")]
+            vec: Vec<u64>,
+            #[serde(with = "super::hashmap")]
+            map: HashMap<u64, u64>,
+            #[serde(with = "super::btreemap")]
+            btreemap: BTreeMap<u64, u64>,
+        }
+
+        for json in [
+            r#"{"opt":"0x","vec":[],"map":{},"btreemap":{}}"#,
+            r#"{"opt":null,"vec":["0x"],"map":{},"btreemap":{}}"#,
+            r#"{"opt":null,"vec":[],"map":{"0x":16},"btreemap":{}}"#,
+            r#"{"opt":null,"vec":[],"map":{},"btreemap":{"0x":16}}"#,
+        ] {
+            let err = serde_json::from_str::<Value>(json).unwrap_err();
+            assert!(err.is_data(), "{json} => {err}");
+        }
+
+        let json = r#"{"opt":"0x10","vec":["0x0"],"map":{"0x00":16},"btreemap":{"0x10":16}}"#;
+        let value: Value = serde_json::from_str(json).unwrap();
+        assert_eq!(value.opt, Some(16));
+        assert_eq!(value.vec, vec![0]);
+        assert_eq!(value.map.get(&0), Some(&16));
+        assert_eq!(value.btreemap.get(&16), Some(&16));
     }
 
     #[test]
