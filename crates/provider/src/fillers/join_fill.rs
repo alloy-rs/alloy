@@ -3,9 +3,10 @@ use crate::{
     provider::SendableTx,
     Provider, ProviderLayer,
 };
-use alloy_network::Network;
+use alloy_network::{Network, TransactionBuilder};
+use alloy_primitives::Address;
 use alloy_transport::TransportResult;
-use futures::try_join;
+use futures::join;
 
 /// A filler that can fill in a [`TransactionRequest`] with additional information by joining two
 /// [`TxFiller`]s.
@@ -14,7 +15,9 @@ use futures::try_join;
 ///
 /// Ready fillers run [`TxFiller::prepare`] concurrently on the same transaction request.
 /// Their prepared values are then applied by [`TxFiller::fill`] from left to right.
-/// Both preparations finish before either [`TxFiller::fill`] is called.
+/// Both preparations finish before either [`TxFiller::fill`] is called. If one fails, the other's
+/// prepared value is passed to [`TxFiller::release`], and if the right `fill` fails, a nonce the
+/// left one filled in is passed to [`TxFiller::release_nonce`].
 /// [`TxFiller::fill_sync`] also runs from left to right.
 ///
 /// [`TransactionRequest`]: alloy_rpc_types_eth::TransactionRequest
@@ -135,21 +138,54 @@ where
     where
         P: Provider<N>,
     {
-        try_join!(self.prepare_left(provider, tx), self.prepare_right(provider, tx))
+        // Let both sides finish, so that one side's prepared value can be released if the other
+        // fails.
+        match join!(self.prepare_left(provider, tx), self.prepare_right(provider, tx)) {
+            (Ok(left), Ok(right)) => Ok((left, right)),
+            (Err(err), right) => {
+                self.release((None, right.ok().flatten()), tx).await;
+                Err(err)
+            }
+            (Ok(left), Err(err)) => {
+                self.release((left, None), tx).await;
+                Err(err)
+            }
+        }
     }
 
     async fn fill(
         &self,
-        to_fill: Self::Fillable,
+        (left, right): Self::Fillable,
         mut tx: SendableTx<N>,
     ) -> TransportResult<SendableTx<N>> {
-        if let Some(to_fill) = to_fill.0 {
-            tx = self.left.fill(to_fill, tx).await?;
-        };
-        if let Some(to_fill) = to_fill.1 {
-            tx = self.right.fill(to_fill, tx).await?;
-        };
+        let unfilled_nonce = tx.as_builder().is_some_and(|tx| tx.nonce().is_none());
+        if let Some(left) = left {
+            tx = self.left.fill(left, tx).await?;
+        }
+        if let Some(right) = right {
+            // A nonce the left side filled in this round is unused if the right fill fails.
+            let left_nonce =
+                tx.as_builder().filter(|_| unfilled_nonce).and_then(|tx| tx.from().zip(tx.nonce()));
+            tx = match self.right.fill(right, tx).await {
+                Ok(tx) => tx,
+                Err(err) => {
+                    if let Some((from, nonce)) = left_nonce {
+                        self.left.release_nonce(from, nonce).await;
+                    }
+                    return Err(err);
+                }
+            };
+        }
         Ok(tx)
+    }
+
+    async fn release(&self, (left, right): Self::Fillable, tx: &N::TransactionRequest) {
+        if let Some(left) = left {
+            self.left.release(left, tx).await;
+        }
+        if let Some(right) = right {
+            self.right.release(right, tx).await;
+        }
     }
 
     async fn prepare_call(
@@ -169,6 +205,11 @@ where
         self.right.prepare_call_sync(tx)?;
         Ok(())
     }
+
+    async fn release_nonce(&self, from: Address, nonce: u64) {
+        self.left.release_nonce(from, nonce).await;
+        self.right.release_nonce(from, nonce).await;
+    }
 }
 
 impl<L, R, P, N> ProviderLayer<P, N> for JoinFill<L, R>
@@ -182,5 +223,156 @@ where
 
     fn layer(&self, inner: P) -> Self::Provider {
         FillProvider::new(inner, self.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        fillers::{CachedNonceManager, NonceFiller, NonceManager},
+        RootProvider,
+    };
+    use alloy_network::Ethereum;
+    use alloy_primitives::U64;
+    use alloy_rpc_client::RpcClient;
+    use alloy_rpc_types_eth::TransactionRequest;
+    use alloy_transport::{mock::Asserter, TransportErrorKind};
+    use std::sync::{Arc, Mutex};
+
+    /// A filler that prepares its id, or fails with it, and records the ids it releases.
+    #[derive(Clone, Debug)]
+    struct ReservingFiller {
+        id: u64,
+        fails: bool,
+        released: Arc<Mutex<Vec<u64>>>,
+    }
+
+    impl TxFiller for ReservingFiller {
+        type Fillable = u64;
+
+        fn status(&self, _tx: &TransactionRequest) -> FillerControlFlow {
+            FillerControlFlow::Ready
+        }
+
+        fn fill_sync(&self, _tx: &mut SendableTx<Ethereum>) {}
+
+        async fn prepare<P: Provider>(
+            &self,
+            _provider: &P,
+            _tx: &TransactionRequest,
+        ) -> TransportResult<u64> {
+            if self.fails {
+                return Err(TransportErrorKind::custom_str(&format!("filler {} failed", self.id)));
+            }
+            Ok(self.id)
+        }
+
+        async fn fill(
+            &self,
+            _id: u64,
+            tx: SendableTx<Ethereum>,
+        ) -> TransportResult<SendableTx<Ethereum>> {
+            Ok(tx)
+        }
+
+        async fn release(&self, id: u64, _tx: &TransactionRequest) {
+            self.released.lock().unwrap().push(id);
+        }
+    }
+
+    #[tokio::test]
+    async fn releases_prepared_side_if_other_fails() {
+        let provider = RootProvider::<Ethereum>::new(RpcClient::mocked(Asserter::new()));
+        let tx = TransactionRequest::default();
+        let released = Arc::new(Mutex::new(Vec::new()));
+        let filler = |id, fails| ReservingFiller { id, fails, released: released.clone() };
+        let take_released = || std::mem::take(&mut *released.lock().unwrap());
+
+        let err = JoinFill::new(filler(1, false), filler(2, true))
+            .prepare(&provider, &tx)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("filler 2 failed"), "{err}");
+        assert_eq!(take_released(), [1]);
+
+        let err = JoinFill::new(filler(1, true), filler(2, false))
+            .prepare(&provider, &tx)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("filler 1 failed"), "{err}");
+        assert_eq!(take_released(), [2]);
+
+        // Nested joins release every side that prepared.
+        let err = JoinFill::new(JoinFill::new(filler(1, false), filler(2, false)), filler(3, true))
+            .prepare(&provider, &tx)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("filler 3 failed"), "{err}");
+        assert_eq!(take_released(), [1, 2]);
+
+        // If both sides fail, the left error is returned and nothing is released.
+        let err = JoinFill::new(filler(1, true), filler(2, true))
+            .prepare(&provider, &tx)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("filler 1 failed"), "{err}");
+        assert!(take_released().is_empty());
+    }
+
+    /// A filler that is ready while the nonce is unset and whose fill fails.
+    #[derive(Clone, Debug)]
+    struct FailingFill;
+
+    impl TxFiller for FailingFill {
+        type Fillable = ();
+
+        fn status(&self, tx: &TransactionRequest) -> FillerControlFlow {
+            if tx.nonce.is_none() {
+                FillerControlFlow::Ready
+            } else {
+                FillerControlFlow::Finished
+            }
+        }
+
+        fn fill_sync(&self, _tx: &mut SendableTx<Ethereum>) {}
+
+        async fn prepare<P: Provider>(
+            &self,
+            _provider: &P,
+            _tx: &TransactionRequest,
+        ) -> TransportResult<()> {
+            Ok(())
+        }
+
+        async fn fill(
+            &self,
+            (): (),
+            _tx: SendableTx<Ethereum>,
+        ) -> TransportResult<SendableTx<Ethereum>> {
+            Err(TransportErrorKind::custom_str("fill failed"))
+        }
+    }
+
+    #[tokio::test]
+    async fn releases_nonce_if_sibling_fill_fails() {
+        let asserter = Asserter::new();
+        let provider = RootProvider::<Ethereum>::new(RpcClient::mocked(asserter.clone()));
+        asserter.push_success(&U64::from(5));
+        let nonces = NonceFiller::<CachedNonceManager>::default();
+        let tx = TransactionRequest::default().from(Address::ZERO);
+
+        // The nonce is filled in before the sibling on its right fails.
+        let err = JoinFill::new(nonces.clone(), FailingFill)
+            .prepare_and_fill(&provider, SendableTx::Builder(tx))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("fill failed"), "{err}");
+
+        // The node still reports 5 as pending before the released nonce is reused.
+        asserter.push_success(&U64::from(5));
+        let next = nonces.nonce_manager().get_next_nonce(&provider, Address::ZERO).await;
+        assert_eq!(next.unwrap(), 5);
+        assert_eq!(asserter.requests().len(), 2);
     }
 }
