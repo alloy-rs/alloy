@@ -1,10 +1,7 @@
 //! Implementation of [`EIP-7910`](https://github.com/ethereum/EIPs/blob/master/EIPS/eip-7910.md).
 
 use crate::{eip2935, eip4788, eip6110, eip7002, eip7251, eip7840::BlobParams, eip8282};
-use alloc::{
-    collections::BTreeMap,
-    string::{String, ToString},
-};
+use alloc::{collections::BTreeMap, string::String};
 use alloy_primitives::{Address, Bytes};
 use core::{cmp::Ordering, convert::Infallible, fmt, str};
 
@@ -110,23 +107,13 @@ impl PartialOrd for SystemContract {
 
 impl Ord for SystemContract {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.to_string().cmp(&other.to_string())
+        self.as_str().cmp(other.as_str())
     }
 }
 
 impl fmt::Display for SystemContract {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let str = match self {
-            Self::BeaconRoots => "BEACON_ROOTS",
-            Self::BuilderDepositContract => "BUILDER_DEPOSIT_CONTRACT",
-            Self::BuilderExitContract => "BUILDER_EXIT_CONTRACT",
-            Self::ConsolidationRequestPredeploy => "CONSOLIDATION_REQUEST_PREDEPLOY",
-            Self::DepositContract => "DEPOSIT_CONTRACT",
-            Self::HistoryStorage => "HISTORY_STORAGE",
-            Self::WithdrawalRequestPredeploy => "WITHDRAWAL_REQUEST_PREDEPLOY",
-            Self::Other(name) => return write!(f, "{name}"),
-        };
-        write!(f, "{str}_ADDRESS")
+        f.write_str(self.as_str())
     }
 }
 
@@ -149,6 +136,20 @@ impl str::FromStr for SystemContract {
 }
 
 impl SystemContract {
+    /// Returns the contract name as used in `eth_config` responses.
+    fn as_str(&self) -> &str {
+        match self {
+            Self::BeaconRoots => "BEACON_ROOTS_ADDRESS",
+            Self::BuilderDepositContract => "BUILDER_DEPOSIT_CONTRACT_ADDRESS",
+            Self::BuilderExitContract => "BUILDER_EXIT_CONTRACT_ADDRESS",
+            Self::ConsolidationRequestPredeploy => "CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS",
+            Self::DepositContract => "DEPOSIT_CONTRACT_ADDRESS",
+            Self::HistoryStorage => "HISTORY_STORAGE_ADDRESS",
+            Self::WithdrawalRequestPredeploy => "WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS",
+            Self::Other(name) => name,
+        }
+    }
+
     /// Enumeration of all [`SystemContract`] variants.
     pub const ALL: [Self; 7] = [
         Self::BeaconRoots,
@@ -193,6 +194,7 @@ impl SystemContract {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::ToString;
 
     #[test]
     fn system_contract_str() {

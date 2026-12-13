@@ -40,7 +40,7 @@ install_geth() {
         *)
             NAME="geth-windows-amd64-$GETH_BUILD"
             curl -so $NAME.zip "https://gethstore.blob.core.windows.net/builds/$NAME.zip"
-            unzip $NAME.zip
+            7z x $NAME.zip
             mv -f "$NAME/geth.exe" ./
             rm -rf "$NAME" "$NAME.zip"
             ;;

@@ -1,5 +1,8 @@
 //! Standalone EIP-8141 frame transaction encoding and validation.
 
+mod sidecar;
+pub use sidecar::{TxEip8141Variant, TxEip8141WithSidecar};
+
 use alloc::vec::Vec;
 use alloy_eips::{
     eip2718::{Decodable2718, Eip2718Error, Eip2718Result, Encodable2718, IsTyped2718},
