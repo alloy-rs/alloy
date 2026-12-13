@@ -398,7 +398,11 @@ mod regression_tests {
             tokio::time::timeout(Duration::from_secs(2), canonical).await.unwrap().unwrap(),
             canonical_tx
         );
-        assert!(orphaned.now_or_never().is_none(), "orphaned transaction was confirmed");
+        // The block stream has ended, so the watcher fails instead of resolving.
+        assert!(
+            !matches!(orphaned.now_or_never(), Some(Ok(_))),
+            "orphaned transaction was confirmed"
+        );
     }
 
     #[tokio::test]
