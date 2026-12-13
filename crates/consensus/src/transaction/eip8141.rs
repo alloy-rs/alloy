@@ -9,8 +9,9 @@ use alloy_eips::{
     eip7825::MAX_TX_GAS_LIMIT_OSAKA,
     eip8141::{
         constants::{
-            FRAME_TX_DATA_TOKEN_STANDARD_COST, FRAME_TX_INTRINSIC_COST, FRAME_TX_PER_FRAME_COST,
-            FRAME_TX_TOTAL_COST_FLOOR_PER_TOKEN, FRAME_TX_TYPE, MAX_FRAMES, TX_VALUE_COST,
+            FRAME_TX_DATA_TOKEN_STANDARD_COST, FRAME_TX_FLOOR_GAS_PER_BYTE,
+            FRAME_TX_INTRINSIC_COST, FRAME_TX_PER_FRAME_COST, FRAME_TX_TYPE, MAX_FRAMES,
+            TX_VALUE_COST,
         },
         validate_proof_prefix, ApprovalScope, Eip8141Error, Frame, FrameLimits, FrameMode,
         TransactionFees, PROOF_CLAIM_LENGTH,
@@ -161,12 +162,12 @@ impl TxEip8141 {
             } else {
                 tokens_in_calldata(&frame.data)
             };
-            (tokens.saturating_add(frame_tokens), bytes.saturating_add(frame.data.len() as u64))
+            (tokens.saturating_add(frame_tokens), bytes.saturating_add(frame.length() as u64))
         });
         let intrinsic =
             fixed.saturating_add(tokens.saturating_mul(FRAME_TX_DATA_TOKEN_STANDARD_COST));
-        let floor =
-            fixed.saturating_add(bytes.saturating_mul(4 * FRAME_TX_TOTAL_COST_FLOOR_PER_TOKEN));
+        let floor = FRAME_TX_INTRINSIC_COST
+            .saturating_add(bytes.saturating_mul(FRAME_TX_FLOOR_GAS_PER_BYTE));
         limits.execution = intrinsic.saturating_add(limits.execution).max(floor);
         limits
     }
@@ -973,7 +974,20 @@ mod tests {
         let mut tx = valid_tx();
         tx.frames.insert(0, proof_frame(&[0; 100]));
         assert_eq!(tx.validate(), Ok(()));
-        assert_eq!(tx.gas_limit(), 12_000 + 2 * 475 + 164 * 64);
+        assert_eq!(tx.gas_limit(), 12_000 + (175 + 9) * 64);
+    }
+
+    #[test]
+    fn calldata_floor_prices_encoded_frames_at_rlp_boundaries() {
+        for length in [0, 1, 47, 48, 55, 56, 255, 256, 65_535, 65_536] {
+            let mut tx = valid_tx();
+            tx.frames[0].data = vec![0x80; length].into();
+            let encoded_length = alloy_rlp::encode(&tx.frames[0]).len() as u64;
+            let expected = FRAME_TX_INTRINSIC_COST + encoded_length * FRAME_TX_FLOOR_GAS_PER_BYTE;
+            assert_eq!(tx.gas_limit(), expected);
+            tx.blob_versioned_hashes = vec![B256::repeat_byte(1); 6];
+            assert_eq!(tx.gas_limit(), expected);
+        }
     }
 
     #[test]
@@ -1009,7 +1023,8 @@ mod tests {
         tx.frames[0].flags = ApprovalScope::ExecutionAndPayment as u8;
         // Include intrinsic gas in G, and reserve both execution and state gas.
         tx.frames[0].limits.state = 10_000;
-        tx.frames[0].limits.execution = 100_000 - tx.gas_limit();
+        tx.frames[0].limits.execution =
+            100_000 - FRAME_TX_INTRINSIC_COST - FRAME_TX_PER_FRAME_COST - 10_000;
         tx.fees = TransactionFees {
             max_fee: U256::from(300_000),
             max_priority_fee_per_gas: U256::from(2),
@@ -1521,13 +1536,13 @@ mod tests {
     }
 
     #[test]
-    fn gas_counts_metadata_and_keeps_state_outside_floor() {
+    fn gas_counts_encoded_frames_and_keeps_state_outside_floor() {
         let mut tx = valid_tx();
         tx.frames[0].data = vec![0, 1].into();
         tx.frames[0].limits = FrameLimits { execution: 0, state: 1_000 };
         tx.frames.insert(0, proof_frame(&[3; 65]));
         let fixed = 12_000 + 2 * 475;
-        let floor = fixed + (2 + 64 + 65) * 64;
+        let floor = 12_000 + 153 * 64;
         assert_eq!(tx.gas_limits(), FrameLimits { execution: floor, state: 1_000 });
         assert_eq!(tx.gas_limit(), floor + 1_000);
         // Once execution dominates, only the standard intrinsic byte costs apply.
@@ -1541,9 +1556,9 @@ mod tests {
         let mut tx = valid_tx();
         tx.frames[0].mode = FrameMode::Sender;
         tx.frames[0].value = U256::from(1);
-        for target in [FrameAddress::default(), tx.sender.into()] {
+        for (target, expected) in [(FrameAddress::default(), 12_576), (tx.sender.into(), 13_856)] {
             tx.frames[0].target = target;
-            assert_eq!(tx.gas_limit(), 12_475);
+            assert_eq!(tx.gas_limit(), expected);
         }
         tx.frames[0].target = Address::repeat_byte(1).into();
         assert_eq!(tx.gas_limit(), 18_475);
