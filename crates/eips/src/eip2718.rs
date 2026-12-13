@@ -283,10 +283,18 @@ pub trait Encodable2718: Typed2718 + Sized + Send + Sync {
         keccak256(self.encoded_2718())
     }
 
-    /// Seal the encodable, by encoding and hashing it.
+    /// Returns the envelope's identifying hash.
+    ///
+    /// This equals the trie hash except for formats such as EIP-8141, whose transaction ID
+    /// separately commits to the signing hash and proof witnesses.
+    fn canonical_hash(&self) -> B256 {
+        self.trie_hash()
+    }
+
+    /// Seals the envelope with its identifying hash.
     #[auto_impl(keep_default_for(&))]
     fn seal(self) -> Sealed<Self> {
-        let hash = self.trie_hash();
+        let hash = self.canonical_hash();
         Sealed::new_unchecked(self, hash)
     }
 
@@ -337,6 +345,10 @@ impl<T: Encodable2718> Encodable2718 for Sealed<T> {
     fn trie_hash(&self) -> B256 {
         self.inner().trie_hash()
     }
+
+    fn canonical_hash(&self) -> B256 {
+        self.hash()
+    }
 }
 
 impl<T: Encodable2718 + Clone> Encodable2718 for Cow<'_, T> {
@@ -350,6 +362,10 @@ impl<T: Encodable2718 + Clone> Encodable2718 for Cow<'_, T> {
 
     fn trie_hash(&self) -> B256 {
         (**self).trie_hash()
+    }
+
+    fn canonical_hash(&self) -> B256 {
+        (**self).canonical_hash()
     }
 }
 
@@ -520,6 +536,13 @@ impl<L: Encodable2718, R: Encodable2718> Encodable2718 for either::Either<L, R> 
         match self {
             Self::Left(l) => l.trie_hash(),
             Self::Right(r) => r.trie_hash(),
+        }
+    }
+
+    fn canonical_hash(&self) -> B256 {
+        match self {
+            Self::Left(l) => l.canonical_hash(),
+            Self::Right(r) => r.canonical_hash(),
         }
     }
 }

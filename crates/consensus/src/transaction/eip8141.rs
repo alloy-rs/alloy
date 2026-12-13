@@ -34,6 +34,9 @@ use super::Transaction;
 /// [`Encodable2718`] adds the transaction type byte. Decoding does not validate the transaction;
 /// call [`Self::validate`] to check its structural constraints.
 ///
+/// [`Self::tx_hash`] and [`Encodable2718::canonical_hash`] return the identifying transaction hash.
+/// [`Encodable2718::trie_hash`] hashes the encoded payload stored in the transaction trie.
+///
 /// The [`Transaction`] implementation represents the transaction as a call to [`Self::sender`],
 /// with zero value and empty input. Individual call targets, values, and inputs belong to the
 /// frames. Its derived per-gas fee accessors are compatibility estimates: they divide the total fee
@@ -249,6 +252,10 @@ impl Encodable2718 for TxEip8141 {
     fn encode_2718(&self, out: &mut dyn BufMut) {
         out.put_u8(FRAME_TX_TYPE);
         self.encode(out);
+    }
+
+    fn canonical_hash(&self) -> B256 {
+        self.tx_hash()
     }
 }
 
@@ -1180,7 +1187,7 @@ mod tests {
 
     #[test]
     fn canonical_proof_hash_vectors() {
-        // Published EIP-8141 vectors at d44d2fd4, including the reserved empty nonce-key list.
+        // EIP-8141 vectors retained by the Hegota devnet-0 pin at 2a8d5a46.
         for (raw, signature_hash, transaction_hash) in [
             (
                 "0x06f85b01c007941111111111111111111111111111111111111111f2cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0",
@@ -1214,7 +1221,9 @@ mod tests {
             assert_eq!(transaction.encoded_2718(), raw.as_ref());
             assert_eq!(transaction.signature_hash(), signature_hash.parse::<B256>().unwrap());
             assert_eq!(transaction.tx_hash(), transaction_hash.parse::<B256>().unwrap());
+            assert_eq!(transaction.canonical_hash(), transaction_hash.parse::<B256>().unwrap());
             assert_eq!(transaction.trie_hash(), keccak256(&raw));
+            assert_eq!(Encodable2718::seal(transaction.clone()).hash(), transaction.tx_hash());
             let sealed = transaction.seal_slow();
             assert_eq!(sealed.hash(), transaction_hash.parse::<B256>().unwrap());
             assert_eq!(sealed.trie_hash(), keccak256(&raw));
