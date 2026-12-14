@@ -109,11 +109,14 @@ impl<N: Network> NewBlocks<N> {
         // Return a stream that lazily subscribes to `newHeads` on the first poll.
         #[cfg(feature = "pubsub")]
         if let Some(client) = self.client.upgrade() {
-            if client.pubsub_frontend().is_some() {
-                // If the subscription fails, poll instead, so the stream does not end.
+            if let Some(pubsub) = client.pubsub_frontend() {
+                // If the subscription fails, poll instead, so the stream does not end. Polling
+                // retries failed requests, so it ends once the pubsub service stops, as a
+                // subscription does.
+                let closed = pubsub.closed();
                 let subscriber = self.into_subscription_stream().map(|stream| match stream {
                     Ok(stream) => Either::Left(stream),
-                    Err(this) => Either::Right(this.into_poll_stream()),
+                    Err(this) => Either::Right(this.into_poll_stream().take_until(closed)),
                 });
                 return Either::Left(futures::stream::once(subscriber).flatten());
             }
@@ -321,7 +324,11 @@ mod regression_tests {
         }
 
         async fn connect(&self) -> TransportResult<ConnectionHandle> {
-            self.0.lock().unwrap().take().ok_or_else(|| TransportErrorKind::custom_str("used"))
+            self.0
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| TransportErrorKind::non_retryable_str("used"))
         }
     }
 
@@ -495,6 +502,11 @@ mod regression_tests {
                 assert_eq!(method.unwrap(), "eth_blockNumber");
             }
         }
+
+        // The service cannot reconnect, so it stops, and polling must end with it.
+        drop(backend);
+        let end = tokio::time::timeout(Duration::from_secs(5), blocks.next()).await;
+        assert!(end.unwrap().is_none(), "the block stream polled on after the service stopped");
     }
 }
 
