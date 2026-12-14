@@ -55,7 +55,7 @@ pub struct StateContext {
 
 /// CallResponse for eth_callMany
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub struct EthCallResponse {
     /// eth_call output (if no error)
@@ -66,7 +66,8 @@ pub struct EthCallResponse {
     pub error: Option<String>,
     /// The data the call reverted with, which `error` only describes.
     ///
-    /// `None` if the call did not revert, or if the node does not report it.
+    /// `None` if the call did not revert, or if the node does not report it. Also read from
+    /// `error.data` when a node reports the error as a `{message, data}` object.
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub revert_data: Option<Bytes>,
 }
@@ -78,6 +79,37 @@ impl EthCallResponse {
             Some(output) => Ok(output),
             None => Err(self.error.unwrap_or_else(|| "Unknown error".to_string())),
         }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for EthCallResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum CallError {
+            Message(String),
+            Revert { message: String, data: Option<Bytes> },
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Response {
+            value: Option<Bytes>,
+            error: Option<CallError>,
+            revert_data: Option<Bytes>,
+        }
+
+        let Response { value, error, revert_data } = Response::deserialize(deserializer)?;
+        let (error, data) = match error {
+            Some(CallError::Message(message)) => (Some(message), None),
+            Some(CallError::Revert { message, data }) => (Some(message), data),
+            None => (None, None),
+        };
+        Ok(Self { value, error, revert_data: revert_data.or(data) })
     }
 }
 
@@ -214,5 +246,10 @@ mod tests {
         let response = serde_json::from_str::<EthCallResponse>(s).unwrap();
         assert_eq!(response.revert_data, None);
         assert_eq!(serde_json::to_string(&response).unwrap(), s);
+
+        let s = r#"{"error":{"message":"execution reverted","data":"0x82b42900"}}"#;
+        let response = serde_json::from_str::<EthCallResponse>(s).unwrap();
+        assert_eq!(response.error.as_deref(), Some("execution reverted"));
+        assert_eq!(response.revert_data, Some(Bytes::from_static(&[0x82, 0xb4, 0x29, 0x00])));
     }
 }
