@@ -523,6 +523,12 @@ impl Expander {
                         #(Self::#variant_names(tx) => tx.trie_hash(),)*
                     }
                 }
+
+                fn canonical_hash(&self) -> #alloy_primitives::B256 {
+                    match self {
+                        #(Self::#variant_names(tx) => tx.canonical_hash(),)*
+                    }
+                }
             }
 
             impl #impl_generics #alloy_rlp::Encodable for #input_type_name #ty_generics
