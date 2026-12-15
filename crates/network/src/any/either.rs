@@ -134,6 +134,7 @@ impl From<Signed<AnyTypedTransaction>> for AnyTxEnvelope {
                 TypedTransaction::Eip1559(tx) => TxEnvelope::Eip1559(tx.into_signed(sig)),
                 TypedTransaction::Eip4844(tx) => TxEnvelope::Eip4844(tx.into_signed(sig)),
                 TypedTransaction::Eip7702(tx) => TxEnvelope::Eip7702(tx.into_signed(sig)),
+                TypedTransaction::Eip8141(tx) => tx.into(),
             }),
             AnyTypedTransaction::Unknown(unknown_tx) => {
                 panic_unknown_transaction_signing(unknown_tx.ty())

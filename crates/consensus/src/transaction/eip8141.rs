@@ -93,7 +93,7 @@ pub struct TxEip8141 {
 }
 
 impl TxEip8141 {
-    fn rlp_payload_length(&self) -> usize {
+    pub(super) fn rlp_payload_length(&self) -> usize {
         self.chain_id.length()
             + self.nonce_keys.length()
             + self.nonce.length()
@@ -103,7 +103,7 @@ impl TxEip8141 {
             + self.blob_versioned_hashes.length()
     }
 
-    fn encode_rlp_fields(&self, out: &mut dyn BufMut) {
+    pub(super) fn encode_rlp_fields(&self, out: &mut dyn BufMut) {
         self.chain_id.encode(out);
         self.nonce_keys.encode(out);
         self.nonce.encode(out);
@@ -188,6 +188,13 @@ impl TxEip8141 {
 
     /// Hash used by frame signatures.
     pub fn signature_hash(&self) -> B256 {
+        let header = self.signing_header();
+        let mut out = Vec::with_capacity(header.length_with_payload() + 1);
+        self.encode_signing_payload(header, &mut out);
+        keccak256(out)
+    }
+
+    pub(super) fn signing_header(&self) -> Header {
         let frames = SigningFrames(&self.frames);
         let payload_length = self.chain_id.length()
             + self.nonce_keys.length()
@@ -196,18 +203,19 @@ impl TxEip8141 {
             + frames.length()
             + self.fees.length()
             + self.blob_versioned_hashes.length();
-        let header = Header { list: true, payload_length };
-        let mut out = Vec::with_capacity(header.length_with_payload() + 1);
+        Header { list: true, payload_length }
+    }
+
+    pub(super) fn encode_signing_payload(&self, header: Header, out: &mut dyn BufMut) {
         out.put_u8(FRAME_TX_TYPE);
-        header.encode(&mut out);
-        self.chain_id.encode(&mut out);
-        self.nonce_keys.encode(&mut out);
-        self.nonce.encode(&mut out);
-        self.sender.encode(&mut out);
-        frames.encode(&mut out);
-        self.fees.encode(&mut out);
-        self.blob_versioned_hashes.encode(&mut out);
-        keccak256(out)
+        header.encode(out);
+        self.chain_id.encode(out);
+        self.nonce_keys.encode(out);
+        self.nonce.encode(out);
+        self.sender.encode(out);
+        SigningFrames(&self.frames).encode(out);
+        self.fees.encode(out);
+        self.blob_versioned_hashes.encode(out);
     }
 
     /// Canonical transaction hash.

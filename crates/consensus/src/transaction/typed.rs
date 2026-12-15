@@ -6,12 +6,12 @@ use crate::{
         eip4844::{TxEip4844, TxEip4844Variant, TxEip4844WithSidecar},
         RlpEcdsaDecodableTx, RlpEcdsaEncodableTx,
     },
-    EthereumTxEnvelope, SignableTransaction, Signed, TxEip1559, TxEip2930, TxEip7702, TxLegacy,
-    TxType,
+    EthereumTxEnvelope, SignableTransaction, Signed, TxEip1559, TxEip2930, TxEip7702, TxEip8141,
+    TxLegacy, TxType,
 };
-use alloy_eips::{eip2718::Eip2718Result, Typed2718};
+use alloy_eips::{eip2718::Eip2718Result, Encodable2718, Typed2718};
 use alloy_primitives::{ChainId, Signature, TxHash};
-use alloy_rlp::{Buf, BufMut, Decodable, Header};
+use alloy_rlp::{Buf, BufMut, Decodable, Encodable, Header};
 
 /// Basic typed transaction which can contain both [`TxEip4844`] and [`TxEip4844WithSidecar`].
 pub type TypedTransaction = EthereumTypedTransaction<TxEip4844Variant>;
@@ -62,6 +62,12 @@ impl<Eip4844> From<TxEip7702> for EthereumTypedTransaction<Eip4844> {
     }
 }
 
+impl<Eip4844> From<TxEip8141> for EthereumTypedTransaction<Eip4844> {
+    fn from(tx: TxEip8141) -> Self {
+        Self::Eip8141(tx)
+    }
+}
+
 impl<Eip4844> From<EthereumTxEnvelope<Eip4844>> for EthereumTypedTransaction<Eip4844> {
     fn from(envelope: EthereumTxEnvelope<Eip4844>) -> Self {
         match envelope {
@@ -70,6 +76,7 @@ impl<Eip4844> From<EthereumTxEnvelope<Eip4844>> for EthereumTypedTransaction<Eip
             EthereumTxEnvelope::Eip1559(tx) => Self::Eip1559(tx.strip_signature()),
             EthereumTxEnvelope::Eip4844(tx) => Self::Eip4844(tx.strip_signature()),
             EthereumTxEnvelope::Eip7702(tx) => Self::Eip7702(tx.strip_signature()),
+            EthereumTxEnvelope::Eip8141(tx) => Self::Eip8141(tx.into_inner()),
         }
     }
 }
@@ -110,10 +117,13 @@ impl<Eip4844> EthereumTypedTransaction<Eip4844> {
             Self::Eip1559(tx) => EthereumTypedTransaction::Eip1559(tx),
             Self::Eip4844(tx) => EthereumTypedTransaction::Eip4844(f(tx)),
             Self::Eip7702(tx) => EthereumTypedTransaction::Eip7702(tx),
+            Self::Eip8141(tx) => EthereumTypedTransaction::Eip8141(tx),
         }
     }
 
-    /// Converts this typed transaction into a signed [`EthereumTxEnvelope`]
+    /// Converts this typed transaction into an [`EthereumTxEnvelope`].
+    ///
+    /// For EIP-8141, `signature` is ignored; authorization is carried by the frames.
     pub fn into_envelope(self, signature: Signature) -> EthereumTxEnvelope<Eip4844> {
         match self {
             Self::Legacy(tx) => EthereumTxEnvelope::Legacy(tx.into_signed(signature)),
@@ -121,12 +131,16 @@ impl<Eip4844> EthereumTypedTransaction<Eip4844> {
             Self::Eip1559(tx) => EthereumTxEnvelope::Eip1559(tx.into_signed(signature)),
             Self::Eip4844(tx) => EthereumTxEnvelope::Eip4844(Signed::new_unhashed(tx, signature)),
             Self::Eip7702(tx) => EthereumTxEnvelope::Eip7702(tx.into_signed(signature)),
+            Self::Eip8141(tx) => tx.into(),
         }
     }
 }
 
 impl<Eip4844: RlpEcdsaDecodableTx> EthereumTypedTransaction<Eip4844> {
     /// Decode an unsigned typed transaction from RLP bytes.
+    ///
+    /// EIP-8141 has no outer signature, so this decodes its complete frame payload, including
+    /// witnesses, rather than its signing preimage.
     pub fn decode_unsigned(buf: &mut &[u8]) -> Eip2718Result<Self> {
         if buf.is_empty() {
             return Err(alloy_rlp::Error::InputTooShort.into());
@@ -146,6 +160,7 @@ impl<Eip4844: RlpEcdsaDecodableTx> EthereumTypedTransaction<Eip4844> {
             0x02 => Ok(Self::Eip1559(TxEip1559::decode(buf)?)),
             0x03 => Ok(Self::Eip4844(Eip4844::rlp_decode(buf)?)),
             0x04 => Ok(Self::Eip7702(TxEip7702::decode(buf)?)),
+            0x06 => Ok(Self::Eip8141(TxEip8141::decode(buf)?)),
             _ => Err(Eip2718Error::UnexpectedType(tx_type)),
         }
     }
@@ -161,6 +176,7 @@ impl<Eip4844: RlpEcdsaEncodableTx> EthereumTypedTransaction<Eip4844> {
             Self::Eip1559(_) => TxType::Eip1559,
             Self::Eip4844(_) => TxType::Eip4844,
             Self::Eip7702(_) => TxType::Eip7702,
+            Self::Eip8141(_) => TxType::Eip8141,
         }
     }
 
@@ -229,6 +245,7 @@ impl<Eip4844: RlpEcdsaEncodableTx> EthereumTypedTransaction<Eip4844> {
     }
 
     /// Calculate the transaction hash for the given signature.
+    /// EIP-8141 ignores the outer signature and returns its identifying transaction hash.
     pub fn tx_hash(&self, signature: &Signature) -> TxHash {
         match self {
             Self::Legacy(tx) => tx.tx_hash(signature),
@@ -236,10 +253,13 @@ impl<Eip4844: RlpEcdsaEncodableTx> EthereumTypedTransaction<Eip4844> {
             Self::Eip1559(tx) => tx.tx_hash(signature),
             Self::Eip4844(tx) => tx.tx_hash(signature),
             Self::Eip7702(tx) => tx.tx_hash(signature),
+            Self::Eip8141(tx) => tx.tx_hash(),
         }
     }
 }
 
+// Retain the ECDSA encoding API for existing callers. Frame transactions ignore the outer
+// signature and use their standalone codec and identifying hash; it does not authorize frames.
 impl<Eip4844: RlpEcdsaEncodableTx + Typed2718> RlpEcdsaEncodableTx
     for EthereumTypedTransaction<Eip4844>
 {
@@ -250,6 +270,7 @@ impl<Eip4844: RlpEcdsaEncodableTx + Typed2718> RlpEcdsaEncodableTx
             Self::Eip1559(tx) => tx.rlp_encoded_fields_length(),
             Self::Eip4844(tx) => tx.rlp_encoded_fields_length(),
             Self::Eip7702(tx) => tx.rlp_encoded_fields_length(),
+            Self::Eip8141(tx) => tx.rlp_payload_length(),
         }
     }
 
@@ -260,6 +281,7 @@ impl<Eip4844: RlpEcdsaEncodableTx + Typed2718> RlpEcdsaEncodableTx
             Self::Eip1559(tx) => tx.rlp_encode_fields(out),
             Self::Eip4844(tx) => tx.rlp_encode_fields(out),
             Self::Eip7702(tx) => tx.rlp_encode_fields(out),
+            Self::Eip8141(tx) => tx.encode_rlp_fields(out),
         }
     }
 
@@ -270,6 +292,7 @@ impl<Eip4844: RlpEcdsaEncodableTx + Typed2718> RlpEcdsaEncodableTx
             Self::Eip1559(tx) => tx.rlp_header_signed(signature),
             Self::Eip4844(tx) => tx.rlp_header_signed(signature),
             Self::Eip7702(tx) => tx.rlp_header_signed(signature),
+            Self::Eip8141(tx) => Header { list: true, payload_length: tx.rlp_payload_length() },
         }
     }
 
@@ -280,6 +303,7 @@ impl<Eip4844: RlpEcdsaEncodableTx + Typed2718> RlpEcdsaEncodableTx
             Self::Eip1559(tx) => tx.rlp_encoded_length_with_signature(signature),
             Self::Eip4844(tx) => tx.rlp_encoded_length_with_signature(signature),
             Self::Eip7702(tx) => tx.rlp_encoded_length_with_signature(signature),
+            Self::Eip8141(tx) => tx.length(),
         }
     }
 
@@ -290,6 +314,7 @@ impl<Eip4844: RlpEcdsaEncodableTx + Typed2718> RlpEcdsaEncodableTx
             Self::Eip1559(tx) => tx.rlp_encode_signed(signature, out),
             Self::Eip4844(tx) => tx.rlp_encode_signed(signature, out),
             Self::Eip7702(tx) => tx.rlp_encode_signed(signature, out),
+            Self::Eip8141(tx) => tx.encode(out),
         }
     }
 
@@ -300,6 +325,7 @@ impl<Eip4844: RlpEcdsaEncodableTx + Typed2718> RlpEcdsaEncodableTx
             Self::Eip1559(tx) => tx.eip2718_encoded_length(signature),
             Self::Eip4844(tx) => tx.eip2718_encoded_length(signature),
             Self::Eip7702(tx) => tx.eip2718_encoded_length(signature),
+            Self::Eip8141(tx) => tx.encode_2718_len(),
         }
     }
 
@@ -310,6 +336,7 @@ impl<Eip4844: RlpEcdsaEncodableTx + Typed2718> RlpEcdsaEncodableTx
             Self::Eip1559(tx) => tx.eip2718_encode_with_type(signature, tx.ty(), out),
             Self::Eip4844(tx) => tx.eip2718_encode_with_type(signature, tx.ty(), out),
             Self::Eip7702(tx) => tx.eip2718_encode_with_type(signature, tx.ty(), out),
+            Self::Eip8141(tx) => tx.encode_2718(out),
         }
     }
 
@@ -320,6 +347,7 @@ impl<Eip4844: RlpEcdsaEncodableTx + Typed2718> RlpEcdsaEncodableTx
             Self::Eip1559(tx) => tx.eip2718_encode(signature, out),
             Self::Eip4844(tx) => tx.eip2718_encode(signature, out),
             Self::Eip7702(tx) => tx.eip2718_encode(signature, out),
+            Self::Eip8141(tx) => tx.encode_2718(out),
         }
     }
 
@@ -330,6 +358,7 @@ impl<Eip4844: RlpEcdsaEncodableTx + Typed2718> RlpEcdsaEncodableTx
             Self::Eip1559(tx) => tx.network_header(signature),
             Self::Eip4844(tx) => tx.network_header(signature),
             Self::Eip7702(tx) => tx.network_header(signature),
+            Self::Eip8141(tx) => Header { list: false, payload_length: tx.encode_2718_len() },
         }
     }
 
@@ -340,6 +369,7 @@ impl<Eip4844: RlpEcdsaEncodableTx + Typed2718> RlpEcdsaEncodableTx
             Self::Eip1559(tx) => tx.network_encoded_length(signature),
             Self::Eip4844(tx) => tx.network_encoded_length(signature),
             Self::Eip7702(tx) => tx.network_encoded_length(signature),
+            Self::Eip8141(tx) => Encodable2718::network_len(tx),
         }
     }
 
@@ -350,6 +380,7 @@ impl<Eip4844: RlpEcdsaEncodableTx + Typed2718> RlpEcdsaEncodableTx
             Self::Eip1559(tx) => tx.network_encode_with_type(signature, tx.ty(), out),
             Self::Eip4844(tx) => tx.network_encode_with_type(signature, tx.ty(), out),
             Self::Eip7702(tx) => tx.network_encode_with_type(signature, tx.ty(), out),
+            Self::Eip8141(tx) => Encodable2718::network_encode(tx, out),
         }
     }
 
@@ -360,6 +391,7 @@ impl<Eip4844: RlpEcdsaEncodableTx + Typed2718> RlpEcdsaEncodableTx
             Self::Eip1559(tx) => tx.network_encode(signature, out),
             Self::Eip4844(tx) => tx.network_encode(signature, out),
             Self::Eip7702(tx) => tx.network_encode(signature, out),
+            Self::Eip8141(tx) => Encodable2718::network_encode(tx, out),
         }
     }
 
@@ -370,6 +402,7 @@ impl<Eip4844: RlpEcdsaEncodableTx + Typed2718> RlpEcdsaEncodableTx
             Self::Eip1559(tx) => tx.tx_hash_with_type(signature, tx.ty()),
             Self::Eip4844(tx) => tx.tx_hash_with_type(signature, tx.ty()),
             Self::Eip7702(tx) => tx.tx_hash_with_type(signature, tx.ty()),
+            Self::Eip8141(tx) => tx.tx_hash(),
         }
     }
 
@@ -380,6 +413,7 @@ impl<Eip4844: RlpEcdsaEncodableTx + Typed2718> RlpEcdsaEncodableTx
             Self::Eip1559(tx) => tx.tx_hash(signature),
             Self::Eip4844(tx) => tx.tx_hash(signature),
             Self::Eip7702(tx) => tx.tx_hash(signature),
+            Self::Eip8141(tx) => tx.tx_hash(),
         }
     }
 }
@@ -394,6 +428,7 @@ impl<Eip4844: SignableTransaction<Signature>> SignableTransaction<Signature>
             Self::Eip1559(tx) => tx.set_chain_id(chain_id),
             Self::Eip4844(tx) => tx.set_chain_id(chain_id),
             Self::Eip7702(tx) => tx.set_chain_id(chain_id),
+            Self::Eip8141(tx) => tx.chain_id = chain_id,
         }
     }
 
@@ -404,6 +439,7 @@ impl<Eip4844: SignableTransaction<Signature>> SignableTransaction<Signature>
             Self::Eip1559(tx) => tx.encode_for_signing(out),
             Self::Eip4844(tx) => tx.encode_for_signing(out),
             Self::Eip7702(tx) => tx.encode_for_signing(out),
+            Self::Eip8141(tx) => tx.encode_signing_payload(tx.signing_header(), out),
         }
     }
 
@@ -414,6 +450,7 @@ impl<Eip4844: SignableTransaction<Signature>> SignableTransaction<Signature>
             Self::Eip1559(tx) => tx.payload_len_for_signature(),
             Self::Eip4844(tx) => tx.payload_len_for_signature(),
             Self::Eip7702(tx) => tx.payload_len_for_signature(),
+            Self::Eip8141(tx) => tx.signing_header().length_with_payload() + 1,
         }
     }
 }
@@ -473,6 +510,8 @@ pub(crate) mod serde_bincode_compat {
         Eip4844(Cow<'a, Eip4844>),
         /// EIP-7702 transaction
         Eip7702(crate::serde_bincode_compat::transaction::TxEip7702<'a>),
+        /// EIP-8141 frame transaction.
+        Eip8141(crate::serde_bincode_compat::transaction::TxEip8141<'a>),
     }
 
     impl<'a, T: Clone> From<&'a super::EthereumTypedTransaction<T>>
@@ -485,6 +524,7 @@ pub(crate) mod serde_bincode_compat {
                 super::EthereumTypedTransaction::Eip1559(tx) => Self::Eip1559(tx.into()),
                 super::EthereumTypedTransaction::Eip4844(tx) => Self::Eip4844(Cow::Borrowed(tx)),
                 super::EthereumTypedTransaction::Eip7702(tx) => Self::Eip7702(tx.into()),
+                super::EthereumTypedTransaction::Eip8141(tx) => Self::Eip8141(tx.into()),
             }
         }
     }
@@ -497,6 +537,7 @@ pub(crate) mod serde_bincode_compat {
                 EthereumTypedTransaction::Eip1559(tx) => Self::Eip1559(tx.into()),
                 EthereumTypedTransaction::Eip4844(tx) => Self::Eip4844(tx.into_owned()),
                 EthereumTypedTransaction::Eip7702(tx) => Self::Eip7702(tx.into()),
+                EthereumTypedTransaction::Eip8141(tx) => Self::Eip8141(tx.into()),
             }
         }
     }

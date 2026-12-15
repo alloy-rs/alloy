@@ -96,6 +96,7 @@ impl<T: InMemorySize> InMemorySize for EthereumTxEnvelope<T> {
             Self::Eip1559(tx) => tx.size(),
             Self::Eip4844(tx) => tx.size(),
             Self::Eip7702(tx) => tx.size(),
+            Self::Eip8141(tx) => tx.inner().size() + core::mem::size_of::<B256>(),
         }
     }
 }

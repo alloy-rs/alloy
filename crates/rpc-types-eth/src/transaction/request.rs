@@ -169,6 +169,7 @@ impl TransactionRequest {
     /// Initializes the [`TransactionRequest`] with the provided transaction.
     ///
     /// Note: This leaves the `from` field empty.
+    /// Frame transactions project only their common fields; this request cannot rebuild them.
     pub fn from_transaction<T: TransactionTrait>(tx: T) -> Self {
         let to = Some(tx.to().into());
         let gas = tx.gas_limit();
@@ -753,6 +754,7 @@ impl TransactionRequest {
                 self.blob_versioned_hashes = None;
                 self.sidecar = None;
             }
+            TxType::Eip8141 => {}
         }
     }
 
@@ -916,7 +918,9 @@ impl TransactionRequest {
     /// assert_eq!(request.minimal_tx_type(), TxType::Legacy);
     /// ```
     pub const fn preferred_type(&self) -> TxType {
-        if self.authorization_list.is_some() {
+        if matches!(self.transaction_type, Some(6)) {
+            TxType::Eip8141
+        } else if self.authorization_list.is_some() {
             TxType::Eip7702
         } else if self.has_eip4844_blob_data() {
             TxType::Eip4844
@@ -943,6 +947,7 @@ impl TransactionRequest {
             TxType::Eip1559 => self.complete_1559(),
             TxType::Eip4844 => self.complete_4844(),
             TxType::Eip7702 => self.complete_7702(),
+            TxType::Eip8141 => Err(vec!["EIP-8141 request building is not supported"]),
         } {
             Err((pref, missing))
         } else {
@@ -1050,6 +1055,7 @@ impl TransactionRequest {
             TxType::Eip1559 => self.complete_1559().ok(),
             TxType::Eip4844 => self.complete_4844().ok(),
             TxType::Eip7702 => self.complete_7702().ok(),
+            TxType::Eip8141 => None,
         }?;
         Some(pref)
     }
@@ -1070,6 +1076,7 @@ impl TransactionRequest {
             // `sidecar` is a hard requirement since this must be a _sendable_ transaction.
             TxType::Eip4844 => self.build_4844_with_sidecar().expect("checked)").into(),
             TxType::Eip7702 => self.build_7702().expect("checked)").into(),
+            TxType::Eip8141 => return Err(self),
         })
     }
 
@@ -1091,6 +1098,9 @@ impl TransactionRequest {
             TxType::Eip1559 => self.build_1559().map(Into::into),
             TxType::Eip4844 => self.build_4844_variant().map(Into::into),
             TxType::Eip7702 => self.build_7702().map(Into::into),
+            TxType::Eip8141 => {
+                Err(ValueError::new(self, "EIP-8141 request building is not supported"))
+            }
         }
         .map_err(|e| {
             let error = e.to_string();
@@ -1331,6 +1341,7 @@ impl From<TypedTransaction> for TransactionRequest {
             TypedTransaction::Eip1559(tx) => tx.into(),
             TypedTransaction::Eip4844(tx) => tx.into(),
             TypedTransaction::Eip7702(tx) => tx.into(),
+            TypedTransaction::Eip8141(tx) => Self::from_transaction(tx),
         }
     }
 }
@@ -1350,6 +1361,7 @@ impl From<TxEnvelope> for TransactionRequest {
             TxEnvelope::Eip1559(tx) => tx.recover_signer().ok(),
             TxEnvelope::Eip4844(tx) => tx.recover_signer().ok(),
             TxEnvelope::Eip7702(tx) => tx.recover_signer().ok(),
+            TxEnvelope::Eip8141(_) => None,
         };
         let req: Self = TypedTransaction::from(envelope).into();
         #[cfg(feature = "k256")]
@@ -1817,6 +1829,17 @@ mod tests {
     use alloy_serde::WithOtherFields;
     use assert_matches::assert_matches;
     use similar_asserts::assert_eq;
+
+    #[test]
+    fn frame_projection_cannot_be_rebuilt_as_an_ecdsa_transaction() {
+        let tx = alloy_consensus::TxEip8141::default();
+        let request: TransactionRequest = TypedTransaction::Eip8141(tx).into();
+        assert_eq!(request.preferred_type(), TxType::Eip8141);
+        assert!(request.buildable_type().is_none());
+        assert!(request.missing_keys().is_err());
+        assert!(request.clone().build_typed_tx().is_err());
+        assert!(request.build_consensus_tx().is_err());
+    }
 
     // <https://github.com/paradigmxyz/reth/issues/6670>
     #[test]
