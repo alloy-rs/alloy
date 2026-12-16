@@ -12,6 +12,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio::sync::broadcast::error::RecvError;
 
 const MAX_RETRIES: u32 = 3;
 
@@ -55,6 +56,12 @@ impl Backend {
 
     fn respond(&self, id: u64, result: Value) {
         self.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+    }
+
+    fn respond_err(&self, id: u64, code: i64, message: &str) {
+        self.send(
+            json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }),
+        );
     }
 
     fn notify(&self, server_id: &str, result: Value) {
@@ -165,6 +172,106 @@ async fn unacknowledged_resubscription_is_sent_once_per_backend() {
 
     third.respond(1, json!("0xbbb"));
     third.notify("0xbbb", json!(1));
+    assert_eq!(within(sub.recv()).await.unwrap().get(), "1");
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejected_resubscription_closes_subscription() {
+    let (frontend, _, [mut first, mut second]) = spawn_service().await;
+    let local_id = subscribe(&frontend, &mut first, 1, json!(["newHeads"]), "0xaaa").await;
+    let mut sub = frontend.get_subscription(local_id).await.unwrap();
+
+    first.close();
+    assert_eq!(second.recv().await["method"], "eth_subscribe");
+    second.respond_err(1, -32600, "rejected");
+
+    assert_eq!(within(sub.recv()).await.unwrap_err(), RecvError::Closed);
+    assert!(frontend.get_subscription(local_id).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn closed_subscription_does_not_reset_holders() {
+    let (frontend, _, [mut first, mut second]) = spawn_service().await;
+    let local_id = subscribe(&frontend, &mut first, 1, json!(["newHeads"]), "0xaaa").await;
+    let mut old = frontend.get_subscription(local_id).await.unwrap();
+
+    first.close();
+    assert_eq!(second.recv().await["id"], 1);
+    second.respond_err(1, -32600, "rejected");
+    assert_eq!(within(old.recv()).await.unwrap_err(), RecvError::Closed);
+
+    // A new subscription with the same params shares the local ID.
+    assert_eq!(subscribe(&frontend, &mut second, 2, json!(["newHeads"]), "0xbbb").await, local_id);
+    let mut new = frontend.get_subscription(local_id).await.unwrap();
+
+    // The holder of the closed subscription releases it, which does not cancel the new one: the
+    // next request that the backend receives is this one.
+    frontend.unsubscribe(local_id).unwrap();
+    let resp = tokio::spawn(frontend.send(request("eth_blockNumber", 3, json!([]))));
+    assert_eq!(second.recv().await["method"], "eth_blockNumber");
+    second.respond(3, json!("0x10"));
+    within(resp).await.unwrap().unwrap();
+    second.notify("0xbbb", json!(1));
+    assert_eq!(within(new.recv()).await.unwrap().get(), "1");
+
+    // The holder of the new subscription does.
+    frontend.unsubscribe(local_id).unwrap();
+    let unsubscribe = second.recv().await;
+    assert_eq!(unsubscribe["method"], "eth_unsubscribe");
+    assert_eq!(unsubscribe["params"], json!(["0xbbb"]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_duplicate_subscribe_does_not_close_pending_resubscription() {
+    let (frontend, _, [mut first, mut second]) = spawn_service().await;
+    let local_id = subscribe(&frontend, &mut first, 1, json!(["newHeads"]), "0xaaa").await;
+    let mut sub = frontend.get_subscription(local_id).await.unwrap();
+
+    first.close();
+    assert_eq!(second.recv().await["id"], 1);
+
+    // A duplicate subscribe, whose caller stops waiting, is rejected before the resubscription
+    // is acknowledged.
+    let abandoned = tokio::spawn(frontend.send(request("eth_subscribe", 2, json!(["newHeads"]))));
+    assert_eq!(second.recv().await["id"], 2);
+    abandoned.abort();
+    assert!(within(abandoned).await.unwrap_err().is_cancelled());
+    second.respond_err(2, -32600, "rejected");
+
+    // The service has handled the error once it handled the response that follows it.
+    let resp = tokio::spawn(frontend.send(request("eth_blockNumber", 3, json!([]))));
+    assert_eq!(second.recv().await["method"], "eth_blockNumber");
+    second.respond(3, json!("0x10"));
+    within(resp).await.unwrap().unwrap();
+
+    second.respond(1, json!("0xbbb"));
+    second.notify("0xbbb", json!(1));
+    assert_eq!(within(sub.recv()).await.unwrap().get(), "1");
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejected_resubscription_keeps_server_id_of_duplicate_subscribe() {
+    let (frontend, _, [mut first, mut second]) = spawn_service().await;
+    let local_id = subscribe(&frontend, &mut first, 1, json!(["newHeads"]), "0xaaa").await;
+    let mut sub = frontend.get_subscription(local_id).await.unwrap();
+
+    first.close();
+    assert_eq!(second.recv().await["id"], 1);
+
+    // A duplicate subscribe is acknowledged before the resubscription is rejected.
+    let duplicate = tokio::spawn(frontend.send(request("eth_subscribe", 2, json!(["newHeads"]))));
+    assert_eq!(second.recv().await["id"], 2);
+    second.respond(2, json!("0xbbb"));
+    within(duplicate).await.unwrap().unwrap();
+    second.respond_err(1, -32600, "rejected");
+
+    // The service has handled the error once it handled the response that follows it.
+    let resp = tokio::spawn(frontend.send(request("eth_blockNumber", 3, json!([]))));
+    assert_eq!(second.recv().await["method"], "eth_blockNumber");
+    second.respond(3, json!("0x10"));
+    within(resp).await.unwrap().unwrap();
+
+    second.notify("0xbbb", json!(1));
     assert_eq!(within(sub.recv()).await.unwrap().get(), "1");
 }
 
