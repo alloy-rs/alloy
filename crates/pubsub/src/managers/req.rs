@@ -1,6 +1,6 @@
 use crate::managers::InFlight;
 use alloy_json_rpc::{Id, Response, SubId};
-use alloy_primitives::map::HashMap;
+use alloy_primitives::{map::HashMap, B256};
 use alloy_transport::{TransportErrorKind, TransportResult};
 use serde_json::value::RawValue;
 
@@ -8,11 +8,17 @@ use serde_json::value::RawValue;
 /// reconnects before being dropped with a `backend_gone` error.
 const MAX_REQUEST_REISSUES: u32 = 3;
 
+/// The first ID of requests that the service issues itself, the largest integer that every JSON
+/// parser represents exactly. These IDs count down, as callers allocate theirs from zero up.
+const FIRST_SERVICE_ID: u64 = (1 << 53) - 1;
+
 /// Manages in-flight requests.
 #[derive(Debug, Default)]
 pub(crate) struct RequestManager {
     /// In-flight requests, with the number of times each was re-issued across reconnects.
     reqs: HashMap<Id, (InFlight, u32)>,
+    /// Number of IDs allocated for requests that the service issues itself.
+    service_ids: u64,
 }
 
 impl RequestManager {
@@ -21,11 +27,21 @@ impl RequestManager {
         self.reqs.len()
     }
 
-    /// Discard ordinary requests whose callers are no longer waiting.
-    pub(crate) fn remove_cancelled(&mut self) {
-        // Internal resubscriptions have no response receiver, but still need
-        // their acknowledgement to restore subscription delivery.
-        self.reqs.retain(|_, (req, _)| req.is_subscription() || !req.tx.is_closed());
+    /// Allocate an ID for a request that the service issues itself.
+    pub(crate) const fn next_service_id(&mut self) -> Id {
+        let id = FIRST_SERVICE_ID - self.service_ids;
+        self.service_ids += 1;
+        Id::Number(id)
+    }
+
+    /// Discard requests whose callers are no longer waiting, except for subscribe requests that
+    /// `is_active` does not know by their local ID.
+    pub(crate) fn remove_cancelled(&mut self, is_active: impl Fn(&B256) -> bool) {
+        // Active subscriptions are sent again after a reconnect, so re-issuing a resubscription
+        // that the previous backend did not acknowledge would subscribe twice.
+        self.reqs.retain(|_, (req, _)| {
+            !req.tx.is_closed() || (req.is_subscription() && !is_active(&req.request.params_hash()))
+        });
     }
 
     /// Insert a new in-flight request.

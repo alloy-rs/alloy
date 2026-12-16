@@ -4,7 +4,7 @@ use crate::{
     managers::{InFlight, RequestManager, SubscriptionManager},
     PubSubConnect, PubSubFrontend, RawSubscription,
 };
-use alloy_json_rpc::{Id, PubSubItem, Request, Response, ResponsePayload, RpcError, SubId};
+use alloy_json_rpc::{PubSubItem, Request, Response, ResponsePayload, RpcError, SubId};
 use alloy_primitives::B256;
 use alloy_transport::{
     utils::{to_json_raw_value, Spawnable},
@@ -77,7 +77,7 @@ impl<T: PubSubConnect> PubSubService<T> {
         std::mem::replace(&mut self.handle, handle).shutdown();
 
         // Re-issue pending requests.
-        self.in_flights.remove_cancelled();
+        self.in_flights.remove_cancelled(|local_id| self.subs.contains(local_id));
         debug!(count = self.in_flights.len(), "Reissuing pending requests");
         // Requests that exceeded their reissue limit are dropped instead.
         let to_socket = &self.handle.to_socket;
@@ -138,20 +138,17 @@ impl<T: PubSubConnect> PubSubService<T> {
         if !self.subs.release(local_id) {
             return Ok(());
         }
-        if let Some(server_id) = self.subs.server_id_for(&local_id) {
-            self.dispatch_unsubscribe(local_id, server_id)?;
+        if let Some(server_id) = self.subs.server_id_for(&local_id).cloned() {
+            self.dispatch_unsubscribe(&server_id)?;
         }
         self.subs.remove_sub(local_id);
         Ok(())
     }
 
-    /// Ask the server to cancel its subscription `server_id`, known locally as `local_id`.
-    fn dispatch_unsubscribe(&self, local_id: B256, server_id: &SubId) -> TransportResult<()> {
-        // A string id keeps the reply from matching a request issued by `RpcClient`,
-        // which allocates numeric ids. It is not tracked in `in_flights`, so the reply is
-        // dropped on arrival. The server ID keeps the ids of two cancels for one local ID
-        // apart.
-        let id = Id::String(format!("unsubscribe-{local_id}-{server_id:?}"));
+    /// Ask the server to cancel its subscription `server_id`.
+    fn dispatch_unsubscribe(&mut self, server_id: &SubId) -> TransportResult<()> {
+        // The request is not tracked in `in_flights`, so the reply is dropped on arrival.
+        let id = self.in_flights.next_service_id();
         let req = Request::new("eth_unsubscribe", id, [server_id]);
         let brv = req.serialize().expect("no ser error").take_request();
 
@@ -203,15 +200,17 @@ impl<T: PubSubConnect> PubSubService<T> {
         if in_flight.tx.is_closed() && !self.subs.contains(&local_id) {
             if self.subs.local_id_for(&server_id).is_none() {
                 // A failed dispatch means that the backend is gone, and the subscription with it.
-                let _ = self.dispatch_unsubscribe(local_id, &server_id);
+                let _ = self.dispatch_unsubscribe(&server_id);
             }
             return Ok(());
         }
 
         // A request with the params of an active subscription takes over its routing. Cancel
         // the server ID that it replaces, as its notifications are no longer routed.
-        if let Some(replaced) = self.subs.server_id_for(&local_id).filter(|id| **id != server_id) {
-            let _ = self.dispatch_unsubscribe(local_id, replaced);
+        if let Some(replaced) =
+            self.subs.server_id_for(&local_id).filter(|id| **id != server_id).cloned()
+        {
+            let _ = self.dispatch_unsubscribe(&replaced);
         }
         self.subs.upsert(request, server_id, in_flight.channel_size);
 
@@ -380,7 +379,7 @@ fn reconnect_retry_interval(base_interval: Duration, retry_count: u32) -> Durati
 mod tests {
     use super::*;
     use crate::ConnectionInterface;
-    use alloy_json_rpc::Request;
+    use alloy_json_rpc::{Id, Request};
     use std::{
         sync::{
             atomic::{AtomicUsize, Ordering},

@@ -147,6 +147,28 @@ async fn reconnect_resubscribes_under_new_server_id() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn unacknowledged_resubscription_is_sent_once_per_backend() {
+    let (frontend, _, [mut first, mut second, mut third]) = spawn_service().await;
+    let local_id = subscribe(&frontend, &mut first, 1, json!(["newHeads"]), "0xaaa").await;
+    let mut sub = frontend.get_subscription(local_id).await.unwrap();
+
+    first.close();
+    let resub = second.recv().await;
+    second.close();
+    assert_eq!(third.recv().await, resub);
+
+    // The next request that the backend receives is this one.
+    let resp = tokio::spawn(frontend.send(request("eth_blockNumber", 2, json!([]))));
+    assert_eq!(third.recv().await["method"], "eth_blockNumber");
+    third.respond(2, json!("0x10"));
+    within(resp).await.unwrap().unwrap();
+
+    third.respond(1, json!("0xbbb"));
+    third.notify("0xbbb", json!(1));
+    assert_eq!(within(sub.recv()).await.unwrap().get(), "1");
+}
+
+#[tokio::test(start_paused = true)]
 async fn unsubscribe_during_resubscribe_keeps_service_alive() {
     let (frontend, _, [mut first, mut second]) = spawn_service().await;
     let local_id = subscribe(&frontend, &mut first, 1, json!(["newHeads"]), "0xaaa").await;
@@ -273,7 +295,7 @@ async fn abandoned_subscribe_does_not_cancel_routed_server_id() {
         let unsubscribe = backend.recv().await;
         assert_eq!(unsubscribe["method"], "eth_unsubscribe");
         assert_eq!(unsubscribe["params"], json!([server_id]));
-        ids.push(unsubscribe["id"].clone());
+        ids.push(unsubscribe["id"].as_u64().unwrap());
     }
     assert_ne!(ids[0], ids[1]);
 }
