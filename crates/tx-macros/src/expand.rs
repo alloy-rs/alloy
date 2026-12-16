@@ -343,7 +343,7 @@ impl Expander {
                 Self: #alloy_eips::Encodable2718,
             {
                 fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-                    self.trie_hash().hash(state);
+                    self.canonical_hash().hash(state);
                 }
             }
         }
