@@ -10,10 +10,7 @@ use core::{
     hash::Hash,
     ops::{RangeFrom, RangeInclusive, RangeToInclusive},
 };
-use itertools::{
-    EitherOrBoth::{Both, Left, Right},
-    Itertools,
-};
+use itertools::Itertools;
 
 #[cfg(feature = "serde")]
 pub(crate) use de::{read_field, FilterFields};
@@ -26,15 +23,17 @@ mod bloom;
 /// A set of values used to filter logs.
 ///
 /// Values in the set are ORed. An empty set is a wildcard and matches every value. When used in a
-/// [`Filter`], an empty address set is omitted. An empty topic position before a later populated
-/// position is serialized as `null`; trailing empty positions are omitted. The [`Filter`]
-/// deserializer normalizes `null`, an empty array, or a topic array containing `null` to this
-/// wildcard representation.
+/// [`Filter`], an empty address set is omitted. The [`Filter`] deserializer treats
+/// `null`, an empty array, or an array containing `null` as a wildcard that requires a topic at
+/// that position. Such wildcards serialize as `null`, including at the end of the topic list.
 #[derive(Clone, Debug, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(from = "HashSet<T>"))]
 pub struct FilterSet<T: Eq + Hash> {
     set: HashSet<T>,
+
+    // Only Filter uses this distinction. Empty sets still match every value.
+    explicit_wildcard: bool,
 
     // Only callers requesting the individual 256-byte masks need this cache.
     #[cfg(feature = "std")]
@@ -48,7 +47,7 @@ pub struct FilterSet<T: Eq + Hash> {
 
 impl<T: Eq + Hash> PartialEq for FilterSet<T> {
     fn eq(&self, other: &Self) -> bool {
-        // Ignore the lazily initialized bloom caches.
+        // Filter compares the number of required positions separately.
         self.set == other.set
     }
 }
@@ -67,6 +66,7 @@ impl<T: Eq + Hash> Default for FilterSet<T> {
     fn default() -> Self {
         Self {
             set: Default::default(),
+            explicit_wildcard: false,
             #[cfg(feature = "std")]
             bloom_filter: Default::default(),
             #[cfg(feature = "std")]
@@ -453,7 +453,7 @@ impl Default for FilterBlockOption {
 /// Addresses use OR semantics. Values within one topic position use OR semantics, while populated
 /// topic positions use AND semantics. Empty address and topic sets are wildcards. Block ranges are
 /// inclusive, and a block hash is mutually exclusive with `fromBlock` and `toBlock`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, Eq)]
 pub struct Filter {
     /// Filter block options, specifying on which blocks the filter should match.
     // https://eips.ethereum.org/EIPS/eip-234
@@ -466,8 +466,25 @@ pub struct Filter {
     /// Topic filters, with at most four positions.
     ///
     /// Values within a position use OR semantics; populated positions use AND semantics. An empty
-    /// position is a wildcard and serializes as `null` when followed by a populated position.
+    /// position matches any value. Trailing default positions are omitted, but explicit
+    /// wildcards from JSON require a topic and serialize as `null`.
     pub topics: [Topic; 4],
+}
+
+impl PartialEq for Filter {
+    fn eq(&self, other: &Self) -> bool {
+        self.block_option == other.block_option
+            && self.address == other.address
+            && self.required_topics() == other.required_topics()
+    }
+}
+
+impl Hash for Filter {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.block_option.hash(state);
+        self.address.hash(state);
+        self.required_topics().hash(state);
+    }
 }
 
 impl Filter {
@@ -697,7 +714,17 @@ impl Filter {
         }
     }
 
-    /// Returns `true` if at least one topic is set
+    /// Returns the required prefix, including explicit trailing wildcards.
+    fn required_topics(&self) -> &[Topic] {
+        let len = self
+            .topics
+            .iter()
+            .rposition(|t| t.explicit_wildcard || !t.is_empty())
+            .map_or(0, |i| i + 1);
+        &self.topics[..len]
+    }
+
+    /// Returns `true` if at least one topic has a concrete value to check against the bloom.
     pub fn has_topics(&self) -> bool {
         self.topics.iter().any(|t| !t.is_empty())
     }
@@ -725,11 +752,13 @@ impl Filter {
 
     /// Returns `true` if the filter matches the given topics.
     pub fn matches_topics(&self, topics: &[B256]) -> bool {
-        self.topics.iter().zip_longest(topics.iter()).all(|topic| match topic {
-            Both(filter, log) => filter.matches(log),
-            Left(filter) => filter.is_empty(),
-            Right(_) => false,
-        })
+        topics.len() <= self.topics.len() && self.matches_topic_prefix(topics)
+    }
+
+    fn matches_topic_prefix(&self, topics: &[B256]) -> bool {
+        let required = self.required_topics();
+        topics.len() >= required.len()
+            && required.iter().zip(topics).all(|(filter, topic)| filter.matches(topic))
     }
 
     /// Returns `true` if the filter matches the given address.
@@ -1018,15 +1047,8 @@ impl serde::Serialize for Filter {
             s.serialize_field("address", &address)?;
         }
 
-        let mut filtered_topics = Vec::with_capacity(self.topics.len());
-        let mut filtered_topics_len = 0;
-        for (i, topic) in self.topics.iter().enumerate() {
-            if !topic.is_empty() {
-                filtered_topics_len = i + 1;
-            }
-            filtered_topics.push(topic.to_value_or_array());
-        }
-        filtered_topics.truncate(filtered_topics_len);
+        let filtered_topics =
+            self.required_topics().iter().map(Topic::to_value_or_array).collect::<Vec<_>>();
         s.serialize_field("topics", &filtered_topics)?;
 
         s.end()
@@ -1306,7 +1328,8 @@ mod de {
             for topic in &mut topics {
                 match seq.next_element::<Option<Criterion<B256>>>()? {
                     Some(criterion) => {
-                        *topic = criterion.map(|criterion| criterion.0).unwrap_or_default()
+                        *topic = criterion.map(|criterion| criterion.0).unwrap_or_default();
+                        topic.explicit_wildcard = topic.is_empty();
                     }
                     None => return Ok(Topics(topics)),
                 }
@@ -1843,31 +1866,7 @@ impl FilteredParams {
 
     /// Returns `true` if the log matches the given topics
     pub fn filter_topics(&self, log_topics: &[B256]) -> bool {
-        let topics = match self.filter.as_ref() {
-            None => return true,
-            Some(f) => &f.topics,
-        };
-        for topic_tuple in topics.iter().zip_longest(log_topics.iter()) {
-            match topic_tuple {
-                // We exhausted the `log.topics`, so if there's a filter set for
-                // this topic index, there is no match. Otherwise (empty filter), continue.
-                Left(filter_topic) => {
-                    if !filter_topic.is_empty() {
-                        return false;
-                    }
-                }
-                // We exhausted the filter topics, therefore any subsequent log topic
-                // will match.
-                Right(_) => return true,
-                // Check that `log_topic` is included in `filter_topic`
-                Both(filter_topic, log_topic) => {
-                    if !filter_topic.matches(log_topic) {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
+        self.filter.as_ref().is_none_or(|filter| filter.matches_topic_prefix(log_topics))
     }
 }
 
@@ -1889,11 +1888,7 @@ impl<'a> From<&'a Filter> for LogFilterMatcher<'a> {
             filter,
             address: SetMatcher::new(&filter.address),
             topics: filter.topics.each_ref().map(SetMatcher::new),
-            required_topics: filter
-                .topics
-                .iter()
-                .rposition(|set| !set.is_empty())
-                .map_or(0, |i| i + 1),
+            required_topics: filter.required_topics().len(),
         }
     }
 }
@@ -2321,7 +2316,9 @@ mod tests {
     #[cfg(feature = "serde")]
     fn filter_rejects_fifth_topic_before_reading_the_rest() {
         let four = r#"{"topics":[[],null,[],null]}"#;
-        assert_eq!(serde_json::from_str::<Filter>(four).unwrap(), Filter::default());
+        let filter = serde_json::from_str::<Filter>(four).unwrap();
+        assert!(!filter.matches_topics(&[B256::ZERO; 3]));
+        assert!(filter.matches_topics(&[B256::ZERO; 4]));
 
         // The input ends in the middle of the fifth criterion. Only a decoder that stops where the
         // fifth one starts reports the number of topics.
@@ -2408,6 +2405,39 @@ mod tests {
         // 1 & 2 & 3
         let ser = serialize(&filter.topic1(t1).topic2(t2).topic3(t3));
         assert_eq!(ser, json!({ "address" : addr, "topics": [t0, t1_padded, t2, t3_padded]}));
+    }
+
+    #[test]
+    #[cfg(feature = "serde")]
+    fn trailing_topic_wildcards_require_a_position() {
+        let a = B256::with_last_byte(1);
+        let b = B256::with_last_byte(2);
+        let decode = |topics| serde_json::from_value::<Filter>(json!({"topics": topics})).unwrap();
+        let any = decode(json!([]));
+        let one = decode(json!([null]));
+        assert_ne!(any, one);
+        assert!(any.matches_topics(&[]));
+        assert!(!one.matches_topics(&[]));
+        assert!(one.matches_topics(&[a]));
+        assert!(one.matches_bloom(Bloom::ZERO));
+        assert_eq!(decode(json!([null, b])), Filter::new().topic1(b));
+
+        for wildcard in [json!(null), json!([]), json!([null, b])] {
+            let filter = decode(json!([a, wildcard]));
+            assert_ne!(filter, Filter::new().event_signature(a));
+            assert_eq!(serde_json::to_value(&filter).unwrap(), json!({"topics": [a, null]}));
+            let params = FilteredParams::new(Some(filter.clone()));
+            for (topics, expected) in [(vec![a], false), (vec![a, b], true), (vec![b, a], false)] {
+                let log = Log::new(Address::ZERO, topics, Default::default()).unwrap();
+                assert_eq!(filter.matches(&log), expected);
+                assert_eq!(filter.matcher().matches(&log), expected);
+                assert_eq!(params.filter_topics(log.topics()), expected);
+            }
+        }
+
+        let alternatives = decode(json!([[a, b], null]));
+        assert!(!alternatives.matches_topics(&[b]));
+        assert!(alternatives.matches_topics(&[b, a]));
     }
 
     fn topic_filter(topic1: B256, topic2: B256, topic3: B256) -> Filter {
