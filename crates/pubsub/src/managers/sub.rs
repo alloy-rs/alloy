@@ -1,5 +1,5 @@
 use crate::{managers::ActiveSubscription, RawSubscription};
-use alloy_json_rpc::{EthNotification, SerializedRequest, SubId};
+use alloy_json_rpc::{EthNotification, Id, SerializedRequest, SubId};
 use alloy_primitives::B256;
 use bimap::BiBTreeMap;
 use std::collections::BTreeMap;
@@ -78,6 +78,12 @@ impl SubscriptionManager {
         self.local_to_server.get_by_left(local_id)
     }
 
+    /// Get the ID of the request that the subscription was created with, which is also the ID of
+    /// the request that re-subscribes it after a reconnect.
+    pub(crate) fn request_id_for(&self, local_id: &B256) -> Option<&Id> {
+        self.local_to_sub.get_by_left(local_id).map(|sub| sub.request().id())
+    }
+
     /// Drop all server_ids.
     pub(crate) fn drop_server_ids(&mut self) {
         self.local_to_server.clear();
@@ -110,6 +116,16 @@ impl SubscriptionManager {
         let _ = self.local_to_sub.remove_by_left(&local_id);
         let _ = self.local_to_server.remove_by_left(&local_id);
         let _ = self.holders.remove(&local_id);
+    }
+
+    /// Close a subscription, so that its receivers see the channel close, but keep its holders.
+    ///
+    /// The holders have not released the subscription yet, and a new subscription with the same
+    /// params shares the local ID. Resetting the holders would let a holder of the closed
+    /// subscription release the new one.
+    pub(crate) fn close_sub(&mut self, local_id: B256) {
+        let _ = self.local_to_sub.remove_by_left(&local_id);
+        let _ = self.local_to_server.remove_by_left(&local_id);
     }
 
     /// Notify the subscription channel of a new value, if the sub is known,

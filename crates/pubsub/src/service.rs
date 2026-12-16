@@ -175,18 +175,20 @@ impl<T: PubSubConnect> PubSubService<T> {
                 Some(SubResponse::Created(server_id, in_flight)) => {
                     self.handle_sub_response(in_flight, server_id)
                 }
-                Some(SubResponse::Failed { local_id, error }) => {
-                    // A subscription without a server ID has nothing upstream after a failed
-                    // resubscription, so its stream would neither yield nor end. Close it, so
-                    // that its consumers can resubscribe.
-                    if self.subs.contains(&local_id) && self.subs.server_id_for(&local_id).is_none()
+                Some(SubResponse::Failed { id, local_id, error }) => {
+                    // Only the failed resubscription itself leaves a subscription with nothing
+                    // upstream, so its stream would neither yield nor end. Close it, so that its
+                    // consumers can resubscribe. A subscription that got a server ID from another
+                    // subscribe stays open.
+                    if self.subs.server_id_for(&local_id).is_none()
+                        && self.subs.request_id_for(&local_id) == Some(&id)
                     {
                         warn!(
                             %local_id,
                             ?error,
                             "Closing subscription after failed resubscription"
                         );
-                        self.subs.remove_sub(local_id);
+                        self.subs.close_sub(local_id);
                     }
                     Ok(())
                 }

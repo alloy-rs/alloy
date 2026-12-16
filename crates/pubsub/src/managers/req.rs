@@ -59,18 +59,27 @@ impl RequestManager {
     /// If the request created a new subscription, this function returns the
     /// subscription ID and the in-flight request for conversion to an
     /// `ActiveSubscription`. If a subscribe request that nobody waits for
-    /// failed, this function returns its local ID.
+    /// failed, this function returns its request ID and local ID.
     pub(crate) fn handle_response(&mut self, resp: Response) -> Option<SubResponse> {
         let (in_flight, _) = self.reqs.remove(&resp.id)?;
 
-        // The error is lost in `fulfill` when there is no waiter.
-        let no_waiter = in_flight.is_subscription() && in_flight.tx.is_closed();
-        let unawaited =
-            no_waiter.then(|| (in_flight.request.params_hash(), resp.payload.as_error().cloned()));
+        // The error is lost in `fulfill` when there is no waiter. Its data is peer-controlled and
+        // may be large, so only its code and message are kept.
+        let failed = (in_flight.is_subscription() && in_flight.tx.is_closed()).then(|| {
+            SubResponse::Failed {
+                id: in_flight.request.id().clone(),
+                local_id: in_flight.request.params_hash(),
+                error: resp.payload.as_error().map(|error| ErrorPayload {
+                    code: error.code,
+                    message: error.message.clone(),
+                    data: None,
+                }),
+            }
+        });
 
         match in_flight.fulfill(resp) {
             Some((server_id, in_flight)) => Some(SubResponse::Created(server_id, in_flight)),
-            None => unawaited.map(|(local_id, error)| SubResponse::Failed { local_id, error }),
+            None => failed,
         }
     }
 
@@ -119,9 +128,12 @@ pub(crate) enum SubResponse {
     Created(SubId, InFlight),
     /// A subscribe request that nobody waits for failed.
     Failed {
+        /// The ID of the request that failed.
+        id: Id,
         /// The local ID of the subscription that the request belongs to.
         local_id: B256,
-        /// The error that the server responded with, if any.
+        /// The code and message of the error that the server responded with, if any, without its
+        /// data.
         error: Option<ErrorPayload>,
     },
 }
