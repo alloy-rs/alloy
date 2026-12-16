@@ -120,6 +120,9 @@ pub trait RlpEcdsaDecodableTx: RlpEcdsaEncodableTx {
     /// The default transaction type for this transaction.
     const DEFAULT_TX_TYPE: u8;
 
+    /// Whether this representation requires a blob sidecar, rather than a canonical block payload.
+    const REQUIRES_BLOB_SIDECAR: bool = false;
+
     /// Decodes the fields of the transaction from RLP bytes. Do not decode a
     /// header. You may assume the buffer is long enough to contain the
     /// transaction.

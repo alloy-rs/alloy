@@ -3,12 +3,15 @@ use crate::{
     error::ValueError,
     transaction::{
         eip4844::{TxEip4844, TxEip4844Variant},
-        RlpEcdsaEncodableTx, TxHashRef,
+        RlpEcdsaDecodableTx, RlpEcdsaEncodableTx, TxHashRef,
     },
     Signed, TransactionEnvelope, TxEip1559, TxEip2930, TxEip4844WithSidecar, TxEip7702, TxEip8141,
     TxLegacy,
 };
-use alloy_eips::{eip2718::Encodable2718, eip7594::Encodable7594};
+use alloy_eips::{
+    eip2718::{Decodable2718, Eip2718Error, Eip2718Result, Encodable2718},
+    eip7594::Encodable7594,
+};
 use alloy_primitives::{Bytes, Sealed, Signature, B256};
 
 /// The Ethereum [EIP-2718] Transaction Envelope.
@@ -483,6 +486,7 @@ impl TryFrom<EthereumTxEnvelope<TxEip4844Variant<alloy_eips::eip4844::BlobTransa
     alloy_consensus = crate,
     tx_type_name = TxType,
     typed = EthereumTypedTransaction,
+    decode = false,
     arbitrary_cfg(feature = "arbitrary")
 )]
 #[doc(alias = "TransactionEnvelope")]
@@ -511,6 +515,40 @@ pub enum EthereumTxEnvelope<Eip4844> {
     /// A self-authorized [`TxEip8141`] tagged with type 6, without network sidecars.
     #[envelope(ty = 6)]
     Eip8141(Sealed<TxEip8141>),
+}
+
+impl<Eip4844: RlpEcdsaDecodableTx + Send + Sync> Decodable2718 for EthereumTxEnvelope<Eip4844> {
+    fn typed_decode(ty: u8, buf: &mut &[u8]) -> Eip2718Result<Self> {
+        match TxType::try_from(ty).map_err(|_| alloy_rlp::Error::Custom("unexpected tx type"))? {
+            TxType::Legacy => Signed::<TxLegacy>::typed_decode(ty, buf).map(Self::Legacy),
+            TxType::Eip2930 => Signed::<TxEip2930>::typed_decode(ty, buf).map(Self::Eip2930),
+            TxType::Eip1559 => Signed::<TxEip1559>::typed_decode(ty, buf).map(Self::Eip1559),
+            TxType::Eip4844 => Signed::<Eip4844>::typed_decode(ty, buf).map(Self::Eip4844),
+            TxType::Eip7702 => Signed::<TxEip7702>::typed_decode(ty, buf).map(Self::Eip7702),
+            // Frame pooling needs its own network representation; canonical block decoding is
+            // available through TxEip4844 and TxEip4844Variant specializations.
+            TxType::Eip8141 if Eip4844::REQUIRES_BLOB_SIDECAR => {
+                Err(Eip2718Error::UnexpectedType(ty))
+            }
+            TxType::Eip8141 => Sealed::<TxEip8141>::typed_decode(ty, buf).map(Self::Eip8141),
+        }
+    }
+
+    fn fallback_decode(buf: &mut &[u8]) -> Eip2718Result<Self> {
+        let mut candidate = *buf;
+        let tx = Signed::<TxLegacy>::fallback_decode(&mut candidate)
+            .map_err(|_| Eip2718Error::UnexpectedType(0))?;
+        *buf = candidate;
+        Ok(Self::Legacy(tx))
+    }
+}
+
+impl<Eip4844: RlpEcdsaDecodableTx + Send + Sync> alloy_rlp::Decodable
+    for EthereumTxEnvelope<Eip4844>
+{
+    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+        Self::network_decode(buf).map_err(Into::into)
+    }
 }
 
 impl<Eip4844> From<TxEip8141> for EthereumTxEnvelope<Eip4844> {
@@ -956,7 +994,8 @@ pub mod serde_bincode_compat {
     /// Bincode-compatible [`super::EthereumTxEnvelope`] serde implementation.
     ///
     /// The optional signature changes the binary representation of the previous, ECDSA-only
-    /// adapter. Existing encoded envelopes must be migrated before using this representation.
+    /// adapter, including existing ECDSA variants. Existing encoded envelopes must be migrated
+    /// before using this representation.
     ///
     /// Intended to use with the [`serde_with::serde_as`] macro in the following way:
     /// ```rust

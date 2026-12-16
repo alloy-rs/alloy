@@ -16,9 +16,9 @@ pub use eip2930::TxEip2930;
 mod eip7702;
 pub use eip7702::TxEip7702;
 
-/// Standalone [EIP-8141] frame transaction type.
+/// [EIP-8141] frame transaction type and network wrappers.
 ///
-/// This deliberately does not extend Alloy's general transaction-envelope enums.
+/// Canonical frames are included in [`TxEnvelope`] and [`TypedTransaction`] as type 6.
 ///
 /// [EIP-8141]: https://eips.ethereum.org/EIPS/eip-8141
 pub mod eip8141;

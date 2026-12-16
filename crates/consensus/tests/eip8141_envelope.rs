@@ -43,6 +43,37 @@ fn frame_transaction() -> TxEip8141 {
 }
 
 #[test]
+fn pooled_frame_envelope_decoding_rejects_frames() {
+    use alloy_consensus::{
+        transaction::PooledTransaction, EthereumTxEnvelope, TxEip4844, TxEip4844WithSidecar,
+    };
+    use alloy_eips::eip7594::BlobTransactionSidecarVariant;
+    type CrossForkPooled = EthereumTxEnvelope<TxEip4844WithSidecar<BlobTransactionSidecarVariant>>;
+
+    for has_blobs in [true, false] {
+        let tx = TxEip8141 {
+            chain_id: 1,
+            frames: vec![Frame::default()],
+            blob_versioned_hashes: if has_blobs { vec![B256::repeat_byte(1)] } else { vec![] },
+            ..Default::default()
+        };
+        tx.validate().unwrap();
+        let envelope = TxEnvelope::from(tx.clone());
+        let bytes = envelope.encoded_2718();
+        let network = alloy_rlp::encode(&envelope);
+        assert_eq!(TxEnvelope::decode_2718_exact(&bytes).unwrap(), envelope);
+        assert_eq!(TxEnvelope::network_decode(&mut network.as_slice()).unwrap(), envelope);
+        assert_eq!(EthereumTxEnvelope::<TxEip4844>::decode_2718_exact(&bytes).unwrap(), tx.into());
+        assert!(envelope.try_into_pooled().is_err());
+        assert!(PooledTransaction::decode_2718_exact(&bytes).is_err());
+        assert!(PooledTransaction::network_decode(&mut network.as_slice()).is_err());
+        assert!(alloy_rlp::decode_exact::<PooledTransaction>(&network).is_err());
+        assert!(CrossForkPooled::decode_2718_exact(&bytes).is_err());
+        assert!(CrossForkPooled::network_decode(&mut network.as_slice()).is_err());
+    }
+}
+
+#[test]
 fn canonical_frame_envelope_roundtrip_and_identity() {
     let tx = frame_transaction();
     let identity = tx.tx_hash();

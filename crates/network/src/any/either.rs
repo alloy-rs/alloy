@@ -359,6 +359,13 @@ impl Encodable2718 for AnyTxEnvelope {
             Self::Unknown(inner) => inner.hash,
         }
     }
+
+    fn canonical_hash(&self) -> B256 {
+        match self {
+            Self::Ethereum(tx) => tx.canonical_hash(),
+            Self::Unknown(inner) => inner.hash,
+        }
+    }
 }
 
 impl Decodable2718 for AnyTxEnvelope {
@@ -391,6 +398,39 @@ mod tests {
 
     fn unknown_envelope() -> AnyTxEnvelope {
         AnyTxEnvelope::Unknown(UnknownTxEnvelope { hash: B256::ZERO, inner: unknown_inner_tx() })
+    }
+
+    #[test]
+    fn frame_envelope_identity_through_any_network() {
+        use alloy_consensus::{transaction::Recovered, TxEip8141};
+        use alloy_eips::eip8141::Frame;
+        use alloy_network_primitives::TransactionResponse;
+
+        let tx = TxEip8141 { chain_id: 1, frames: vec![Frame::default()], ..Default::default() };
+        let identity = tx.tx_hash();
+        let commitment = tx.trie_hash();
+        assert_ne!(identity, commitment);
+        let sender = tx.sender;
+        let envelope = AnyTxEnvelope::Ethereum(tx.into());
+        let rpc = crate::AnyRpcTransaction::new(WithOtherFields::new(
+            alloy_rpc_types_eth::Transaction::from_transaction(
+                Recovered::new_unchecked(envelope.clone(), sender),
+                Default::default(),
+            ),
+        ));
+        assert_eq!(rpc.tx_hash(), identity);
+        assert_eq!(envelope.canonical_hash(), identity);
+        let sealed = Encodable2718::seal(envelope);
+        assert_eq!(sealed.hash(), identity);
+        assert_eq!(sealed.trie_hash(), commitment);
+
+        let stored_hash = B256::repeat_byte(0x7e);
+        let unknown = AnyTxEnvelope::Unknown(UnknownTxEnvelope {
+            hash: stored_hash,
+            inner: unknown_inner_tx(),
+        });
+        assert_eq!(unknown.canonical_hash(), stored_hash);
+        assert_eq!(Encodable2718::seal(unknown).hash(), stored_hash);
     }
 
     #[test]

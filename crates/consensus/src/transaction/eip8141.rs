@@ -1,4 +1,4 @@
-//! Standalone EIP-8141 frame transaction encoding and validation.
+//! EIP-8141 frame transaction encoding and validation.
 
 mod sidecar;
 pub use sidecar::{TxEip8141Variant, TxEip8141WithSidecar};
@@ -28,7 +28,7 @@ use alloy_rlp::{BufMut, Decodable, Encodable, Header};
 
 use super::Transaction;
 
-/// A standalone [EIP-8141] frame transaction.
+/// An [EIP-8141] frame transaction.
 ///
 /// Leading PROOF frames carry claims and their witnesses. RLP encodes the payload, while
 /// [`Encodable2718`] adds the transaction type byte. Decoding does not validate the transaction;
@@ -52,7 +52,7 @@ use super::Transaction;
 /// charged gas and the escrowed budget. Affordability is checked by the execution client, not
 /// by decoding or [`Self::validate`].
 ///
-/// This type is not a variant of [`super::TxEnvelope`] or [`super::TypedTransaction`].
+/// This is the type-6 payload in [`super::TxEnvelope`] and [`super::TypedTransaction`].
 ///
 /// ```
 /// use alloy_consensus::TxEip8141;
