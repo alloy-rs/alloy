@@ -2,7 +2,8 @@
 //!
 //! Serializers emit a "hex encoded unsigned integer", with the special case of zero being `0x0`.
 //! Deserializers also accept decimal strings for compatibility with existing RPC payloads, but a
-//! string always has at least one digit: `"0x"` is not a quantity, while `"0x0"` is zero.
+//! string always has at least one digit: `"0x"` and `"0x_"` are not quantities, while `"0x0"` is
+//! zero.
 //!
 //! A regex for this format is: `^0x([1-9a-f]+[0-9a-f]*|0)$`.
 //!
@@ -410,8 +411,9 @@ mod private {
 
     /// [`Deserialize`] adapter that requires a quantity string to have digits.
     ///
-    /// `ruint`'s visitor reads a string that is only a radix prefix, such as `"0x"`, as zero, while
-    /// a quantity has at least one digit, as go-ethereum's `hexutil` requires.
+    /// `ruint`'s visitor reads a string that is only a radix prefix, such as `"0x"`, as zero, and
+    /// skips `_`, so `"0x_"` is zero too. A quantity has at least one digit, as go-ethereum's
+    /// `hexutil` requires.
     pub(crate) struct Quantity<R>(R);
 
     impl<R> Quantity<R> {
@@ -449,7 +451,8 @@ mod private {
         }
 
         fn visit_str<E: Error>(self, value: &str) -> Result<Self::Value, E> {
-            if digits(value).is_empty() {
+            // `ruint` skips `_`, so a run of only underscores has no digits.
+            if digits(value).bytes().all(|b| b == b'_') {
                 return Err(E::invalid_value(Unexpected::Str(value), &self));
             }
             R::deserialize(value.into_deserializer()).map(Quantity)
@@ -552,8 +555,8 @@ mod tests {
                 .map(|value| value.inner)
         }
 
-        // A prefix with no digits, like a non-hex digit, is not a quantity.
-        for quantity in ["0x", "0x0g"] {
+        // A prefix with no digits, a non-hex digit, or only underscores is not a quantity.
+        for quantity in ["", "0x", "0X", "0x_", "0o_", "0b_", "_", "0x0g"] {
             let err = parse(quantity).unwrap_err();
             assert!(err.is_data(), "{quantity} => {err}");
         }
@@ -561,6 +564,7 @@ mod tests {
         assert_eq!(parse("0x0").unwrap(), 0);
         assert_eq!(parse("0x00").unwrap(), 0);
         assert_eq!(parse("0x10").unwrap(), 16);
+        assert_eq!(parse("0x1_000").unwrap(), 0x1000);
     }
 
     #[test]
@@ -745,6 +749,9 @@ mod tests {
 
         let deserialized: Value = serde_json::from_str(&s).unwrap();
         assert_eq!(val, deserialized);
+
+        let err = serde_json::from_str::<Value>(r#"{"inner":[["0x_"]]}"#).unwrap_err();
+        assert!(err.is_data(), "{err}");
     }
 
     #[test]
