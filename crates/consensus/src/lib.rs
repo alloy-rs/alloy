@@ -69,6 +69,8 @@ pub use indexed::Indexed;
 pub mod constants;
 pub use constants::{EMPTY_OMMER_ROOT_HASH, EMPTY_ROOT_HASH};
 
+#[cfg(feature = "serde")]
+pub use receipt::RpcFrameReceipt;
 mod receipt;
 pub use receipt::{
     Eip2718DecodableReceipt, Eip2718EncodableReceipt, Eip658Value, EthereumReceipt,

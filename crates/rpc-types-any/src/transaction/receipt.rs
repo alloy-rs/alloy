@@ -88,6 +88,8 @@ impl AnyTransactionReceipt {
     }
 
     /// Returns the effective gas price.
+    ///
+    /// Receipt prices above `u128::MAX` are currently rejected during deserialization.
     #[inline]
     pub const fn effective_gas_price(&self) -> u128 {
         self.0.inner.effective_gas_price
@@ -409,5 +411,60 @@ mod test {
         let other: ArbOtherFields = receipt.deserialize_other().unwrap();
         assert_eq!(other.gas_used_for_l1, "0x2c906");
         assert_eq!(other.l1_block_number, "0x1323b96");
+    }
+
+    #[test]
+    fn frame_receipt_rpc_roundtrip_preserves_payer_frames_and_metadata() {
+        let mut json = serde_json::json!({
+            "type": "0x6",
+            "status": "0x1",
+            "cumulativeGasUsed": "0x2a",
+            "logs": [],
+            "logsBloom": alloy_primitives::Bloom::ZERO,
+            "payer": "0x1111111111111111111111111111111111111111",
+            "frameReceipts": [{
+                "status": "0x1",
+                "gasUsed": "0x16",
+                "executionGasUsed": "0x15",
+                "stateGasUsed": "0x1",
+                "logs": [],
+            }],
+            "transactionHash": alloy_primitives::B256::repeat_byte(2),
+            "transactionIndex": "0x0",
+            "blockHash": alloy_primitives::B256::repeat_byte(3),
+            "blockNumber": "0x1",
+            "gasUsed": "0x16",
+            "effectiveGasPrice": "0x7",
+            "from": "0x2222222222222222222222222222222222222222",
+            "to": null,
+            "contractAddress": null,
+        });
+        let log = alloy_rpc_types_eth::Log::default();
+        json["logsBloom"] =
+            serde_json::to_value(alloy_primitives::logs_bloom([&log.inner])).unwrap();
+        let logs = serde_json::to_value([log]).unwrap();
+        json["logs"] = logs.clone();
+        json["frameReceipts"][0]["logs"] = logs;
+        let rpc: TransactionReceipt = serde_json::from_value(json.clone()).unwrap();
+        let any: AnyTransactionReceipt = serde_json::from_str(&json.to_string()).unwrap();
+        assert!(rpc.status());
+        assert!(any.0.inner.status());
+        assert_eq!(serde_json::to_value(&rpc).unwrap(), json);
+        assert_eq!(serde_json::to_value(&any).unwrap(), json);
+        assert_eq!(any.0.inner.inner, AnyReceiptEnvelope::from(rpc.inner));
+        assert_eq!(any.0.inner.transaction_hash, alloy_primitives::B256::repeat_byte(2));
+
+        let mut minimal = json.clone();
+        for field in ["status", "logs", "logsBloom"] {
+            minimal.as_object_mut().unwrap().remove(field);
+        }
+        let rpc: TransactionReceipt = serde_json::from_value(minimal.clone()).unwrap();
+        let any: AnyTransactionReceipt = serde_json::from_str(&minimal.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(rpc).unwrap(), json);
+        assert_eq!(serde_json::to_value(any).unwrap(), json);
+
+        json["frameReceipts"][0]["gasUsed"] = "0x17".into();
+        assert!(serde_json::from_value::<TransactionReceipt>(json.clone()).is_err());
+        assert!(serde_json::from_value::<AnyTransactionReceipt>(json).is_err());
     }
 }

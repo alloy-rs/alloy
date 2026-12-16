@@ -10,8 +10,10 @@ use alloy_eips::eip7594::{
 /// Pooled transaction format for Osaka and later.
 ///
 /// This can contain an [EIP-7594] blob transaction with its cell-proof sidecar or any non-blob
-/// signed Ethereum transaction. For cross-fork [EIP-4844]/[EIP-7594] handling, use
+/// Ethereum transaction, including self-authorized EIP-8141 frames.
+/// For cross-fork [EIP-4844]/[EIP-7594] handling, use
 /// `EthereumTxEnvelope<TxEip4844WithSidecar<BlobTransactionSidecarVariant>>` instead.
+/// Blob-bearing EIP-8141 frames require a separate sidecar representation and are unsupported here.
 ///
 /// The difference between this and the [`EthereumTxEnvelope<TxEip4844Variant<T>>`] is that this
 /// type always requires the [`TxEip4844WithSidecar`] variant, because EIP-4844 transaction can only
@@ -63,6 +65,7 @@ impl<T: Encodable7594> EthereumTxEnvelope<TxEip4844WithSidecar<T>> {
             Self::Eip1559(tx) => tx.into(),
             Self::Eip7702(tx) => tx.into(),
             Self::Eip4844(tx) => tx.into(),
+            Self::Eip8141(tx) => tx.into(),
         }
     }
 }

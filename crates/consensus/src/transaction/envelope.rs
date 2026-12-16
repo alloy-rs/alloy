@@ -3,12 +3,16 @@ use crate::{
     error::ValueError,
     transaction::{
         eip4844::{TxEip4844, TxEip4844Variant},
-        RlpEcdsaEncodableTx, TxHashRef,
+        RlpEcdsaDecodableTx, RlpEcdsaEncodableTx, TxHashRef,
     },
-    Signed, TransactionEnvelope, TxEip1559, TxEip2930, TxEip4844WithSidecar, TxEip7702, TxLegacy,
+    Signed, TransactionEnvelope, TxEip1559, TxEip2930, TxEip4844WithSidecar, TxEip7702, TxEip8141,
+    TxLegacy,
 };
-use alloy_eips::{eip2718::Encodable2718, eip7594::Encodable7594};
-use alloy_primitives::{Bytes, Signature, B256};
+use alloy_eips::{
+    eip2718::{Decodable2718, Eip2718Error, Eip2718Result, Encodable2718},
+    eip7594::Encodable7594,
+};
+use alloy_primitives::{Bytes, Sealed, Signature, B256};
 
 /// The Ethereum [EIP-2718] Transaction Envelope.
 ///
@@ -24,7 +28,7 @@ impl<T: Encodable7594> EthereumTxEnvelope<TxEip4844Variant<T>> {
     /// Attempts to convert the envelope into the pooled variant.
     ///
     /// Returns an error if the envelope's variant is incompatible with the pooled format:
-    /// [`crate::TxEip4844`] without the sidecar.
+    /// [`crate::TxEip4844`] without its sidecar, or a blob-bearing [`TxEip8141`].
     pub fn try_into_pooled(
         self,
     ) -> Result<EthereumTxEnvelope<TxEip4844WithSidecar<T>>, ValueError<Self>> {
@@ -34,6 +38,10 @@ impl<T: Encodable7594> EthereumTxEnvelope<TxEip4844Variant<T>> {
             Self::Eip1559(tx) => Ok(tx.into()),
             Self::Eip4844(tx) => EthereumTxEnvelope::try_from(tx).map_err(ValueError::convert),
             Self::Eip7702(tx) => Ok(tx.into()),
+            Self::Eip8141(tx) if tx.blob_versioned_hashes.is_empty() => Ok(tx.into()),
+            tx @ Self::Eip8141(_) => {
+                Err(ValueError::new_static(tx, "pooled frame transaction requires a blob sidecar"))
+            }
         }
     }
 }
@@ -42,7 +50,7 @@ impl EthereumTxEnvelope<TxEip4844> {
     /// Attempts to convert the envelope into the pooled variant.
     ///
     /// Returns an error if the envelope's variant is incompatible with the pooled format:
-    /// [`crate::TxEip4844`] without the sidecar.
+    /// [`crate::TxEip4844`] without its sidecar, or a blob-bearing [`TxEip8141`].
     pub fn try_into_pooled<T>(
         self,
     ) -> Result<EthereumTxEnvelope<TxEip4844WithSidecar<T>>, ValueError<Self>> {
@@ -54,6 +62,10 @@ impl EthereumTxEnvelope<TxEip4844> {
                 Err(ValueError::new(tx.into(), "pooled transaction requires 4844 sidecar"))
             }
             Self::Eip7702(tx) => Ok(tx.into()),
+            Self::Eip8141(tx) if tx.blob_versioned_hashes.is_empty() => Ok(tx.into()),
+            tx @ Self::Eip8141(_) => {
+                Err(ValueError::new_static(tx, "pooled frame transaction requires a blob sidecar"))
+            }
         }
     }
 
@@ -79,6 +91,7 @@ impl<T> EthereumTxEnvelope<T> {
     /// Creates a new signed transaction from the given transaction, signature and hash.
     ///
     /// Caution: This assumes the given hash is the correct transaction hash.
+    /// For EIP-8141, `signature` is ignored: authorization is carried by the frames.
     pub fn new_unchecked(
         transaction: EthereumTypedTransaction<T>,
         signature: Signature,
@@ -94,6 +107,8 @@ impl<T> EthereumTxEnvelope<T> {
     /// hash.
     ///
     /// Note: this only calculates the hash on the first [`EthereumTxEnvelope::hash`] call.
+    /// For EIP-8141, `signature` is ignored and the transaction is sealed with its identifying
+    /// hash.
     pub fn new_unhashed(transaction: EthereumTypedTransaction<T>, signature: Signature) -> Self
     where
         T: RlpEcdsaEncodableTx + SignableTransaction<Signature>,
@@ -113,21 +128,23 @@ impl<T> EthereumTxEnvelope<T> {
             Self::Eip1559(tx) => EthereumTypedTransaction::Eip1559(tx.into_parts().0),
             Self::Eip4844(tx) => EthereumTypedTransaction::Eip4844(tx.into_parts().0),
             Self::Eip7702(tx) => EthereumTypedTransaction::Eip7702(tx.into_parts().0),
+            Self::Eip8141(tx) => EthereumTypedTransaction::Eip8141(tx.into_inner()),
         }
     }
 
-    /// Returns a mutable reference to the transaction's input.
+    /// Returns a mutable reference to the transaction's input, or `None` for frame transactions.
     #[doc(hidden)]
-    pub fn input_mut(&mut self) -> &mut Bytes
+    pub fn input_mut(&mut self) -> Option<&mut Bytes>
     where
         T: AsMut<TxEip4844>,
     {
         match self {
-            Self::Eip1559(tx) => &mut tx.tx_mut().input,
-            Self::Eip2930(tx) => &mut tx.tx_mut().input,
-            Self::Legacy(tx) => &mut tx.tx_mut().input,
-            Self::Eip7702(tx) => &mut tx.tx_mut().input,
-            Self::Eip4844(tx) => &mut tx.tx_mut().as_mut().input,
+            Self::Eip1559(tx) => Some(&mut tx.tx_mut().input),
+            Self::Eip2930(tx) => Some(&mut tx.tx_mut().input),
+            Self::Legacy(tx) => Some(&mut tx.tx_mut().input),
+            Self::Eip7702(tx) => Some(&mut tx.tx_mut().input),
+            Self::Eip4844(tx) => Some(&mut tx.tx_mut().as_mut().input),
+            Self::Eip8141(_) => None,
         }
     }
 }
@@ -214,6 +231,7 @@ impl<T> EthereumTypedTransaction<TxEip4844Variant<T>> {
                 (EthereumTypedTransaction::Eip4844(tx_variant), sidecar)
             }
             Self::Eip7702(tx) => (EthereumTypedTransaction::Eip7702(tx), None),
+            Self::Eip8141(tx) => (EthereumTypedTransaction::Eip8141(tx), None),
         }
     }
 
@@ -474,6 +492,7 @@ impl TryFrom<EthereumTxEnvelope<TxEip4844Variant<alloy_eips::eip4844::BlobTransa
     alloy_consensus = crate,
     tx_type_name = TxType,
     typed = EthereumTypedTransaction,
+    decode = false,
     arbitrary_cfg(feature = "arbitrary")
 )]
 #[doc(alias = "TransactionEnvelope")]
@@ -499,8 +518,63 @@ pub enum EthereumTxEnvelope<Eip4844> {
     /// A [`TxEip7702`] tagged with type 4.
     #[envelope(ty = 4)]
     Eip7702(Signed<TxEip7702>),
+    /// A self-authorized [`TxEip8141`] tagged with type 6, without network sidecars.
+    #[envelope(ty = 6)]
+    Eip8141(Sealed<TxEip8141>),
 }
 
+impl<Eip4844: RlpEcdsaDecodableTx + Send + Sync> Decodable2718 for EthereumTxEnvelope<Eip4844> {
+    fn typed_decode(ty: u8, buf: &mut &[u8]) -> Eip2718Result<Self> {
+        match TxType::try_from(ty).map_err(|_| alloy_rlp::Error::Custom("unexpected tx type"))? {
+            TxType::Legacy => Signed::<TxLegacy>::typed_decode(ty, buf).map(Self::Legacy),
+            TxType::Eip2930 => Signed::<TxEip2930>::typed_decode(ty, buf).map(Self::Eip2930),
+            TxType::Eip1559 => Signed::<TxEip1559>::typed_decode(ty, buf).map(Self::Eip1559),
+            TxType::Eip4844 => Signed::<Eip4844>::typed_decode(ty, buf).map(Self::Eip4844),
+            TxType::Eip7702 => Signed::<TxEip7702>::typed_decode(ty, buf).map(Self::Eip7702),
+            TxType::Eip8141 => {
+                let tx = TxEip8141::typed_decode(ty, buf)?;
+                if Eip4844::REQUIRES_BLOB_SIDECAR && !tx.blob_versioned_hashes.is_empty() {
+                    return Err(alloy_rlp::Error::Custom(
+                        "pooled frame transaction requires a blob sidecar",
+                    )
+                    .into());
+                }
+                Ok(tx.into())
+            }
+        }
+    }
+
+    fn fallback_decode(buf: &mut &[u8]) -> Eip2718Result<Self> {
+        let mut candidate = *buf;
+        let tx = Signed::<TxLegacy>::fallback_decode(&mut candidate)
+            .map_err(|_| Eip2718Error::UnexpectedType(0))?;
+        *buf = candidate;
+        Ok(Self::Legacy(tx))
+    }
+}
+
+impl<Eip4844: RlpEcdsaDecodableTx + Send + Sync> alloy_rlp::Decodable
+    for EthereumTxEnvelope<Eip4844>
+{
+    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+        Self::network_decode(buf).map_err(Into::into)
+    }
+}
+
+impl<Eip4844> From<TxEip8141> for EthereumTxEnvelope<Eip4844> {
+    fn from(tx: TxEip8141) -> Self {
+        Self::Eip8141(Sealed::new(tx))
+    }
+}
+
+impl<Eip4844> From<Sealed<TxEip8141>> for EthereumTxEnvelope<Eip4844> {
+    fn from(tx: Sealed<TxEip8141>) -> Self {
+        Self::Eip8141(tx)
+    }
+}
+
+/// Converts an ECDSA wrapper, discarding its outer signature for EIP-8141.
+/// This does not verify frame authorization.
 impl<T, Eip4844> From<Signed<T>> for EthereumTxEnvelope<Eip4844>
 where
     EthereumTypedTransaction<Eip4844>: From<T>,
@@ -530,20 +604,25 @@ where
                 let tx = Signed::new_unchecked(tx_eip7702, sig, hash);
                 Self::Eip7702(tx)
             }
+            // The ECDSA wrapper is compatibility input only; frame authorization is unchanged.
+            EthereumTypedTransaction::Eip8141(tx) => Self::Eip8141(Sealed::new_unchecked(tx, hash)),
         }
     }
 }
 
-impl<Eip4844: RlpEcdsaEncodableTx> From<EthereumTxEnvelope<Eip4844>>
+impl<Eip4844: RlpEcdsaEncodableTx> TryFrom<EthereumTxEnvelope<Eip4844>>
     for Signed<EthereumTypedTransaction<Eip4844>>
 where
     EthereumTypedTransaction<Eip4844>: From<Eip4844>,
 {
-    fn from(value: EthereumTxEnvelope<Eip4844>) -> Self {
+    type Error = ValueError<EthereumTxEnvelope<Eip4844>>;
+
+    fn try_from(value: EthereumTxEnvelope<Eip4844>) -> Result<Self, Self::Error> {
         value.into_signed()
     }
 }
 
+/// Converts a transaction and outer signature. EIP-8141 ignores the outer signature.
 impl<Eip4844> From<(EthereumTypedTransaction<Eip4844>, Signature)> for EthereumTxEnvelope<Eip4844>
 where
     Eip4844: RlpEcdsaEncodableTx + SignableTransaction<Signature>,
@@ -583,6 +662,7 @@ impl<Eip4844> EthereumTxEnvelope<Eip4844> {
             Self::Eip1559(tx) => EthereumTxEnvelope::Eip1559(tx),
             Self::Eip4844(tx) => EthereumTxEnvelope::Eip4844(tx.map(f)),
             Self::Eip7702(tx) => EthereumTxEnvelope::Eip7702(tx),
+            Self::Eip8141(tx) => EthereumTxEnvelope::Eip8141(tx),
         }
     }
 
@@ -598,6 +678,7 @@ impl<Eip4844> EthereumTxEnvelope<Eip4844> {
             Self::Eip1559(tx) => Ok(EthereumTxEnvelope::Eip1559(tx)),
             Self::Eip4844(tx) => tx.try_map(f).map(EthereumTxEnvelope::Eip4844),
             Self::Eip7702(tx) => Ok(EthereumTxEnvelope::Eip7702(tx)),
+            Self::Eip8141(tx) => Ok(EthereumTxEnvelope::Eip8141(tx)),
         }
     }
 
@@ -610,20 +691,24 @@ impl<Eip4844> EthereumTxEnvelope<Eip4844> {
             Self::Eip1559(_) => TxType::Eip1559,
             Self::Eip4844(_) => TxType::Eip4844,
             Self::Eip7702(_) => TxType::Eip7702,
+            Self::Eip8141(_) => TxType::Eip8141,
         }
     }
 
-    /// Consumes the type into a [`Signed`]
-    pub fn into_signed(self) -> Signed<EthereumTypedTransaction<Eip4844>>
+    /// Converts an ECDSA transaction into [`Signed`]. Frame transactions have no outer signature.
+    pub fn into_signed(self) -> Result<Signed<EthereumTypedTransaction<Eip4844>>, ValueError<Self>>
     where
         EthereumTypedTransaction<Eip4844>: From<Eip4844>,
     {
         match self {
-            Self::Legacy(tx) => tx.convert(),
-            Self::Eip2930(tx) => tx.convert(),
-            Self::Eip1559(tx) => tx.convert(),
-            Self::Eip4844(tx) => tx.convert(),
-            Self::Eip7702(tx) => tx.convert(),
+            Self::Legacy(tx) => Ok(tx.convert()),
+            Self::Eip2930(tx) => Ok(tx.convert()),
+            Self::Eip1559(tx) => Ok(tx.convert()),
+            Self::Eip4844(tx) => Ok(tx.convert()),
+            Self::Eip7702(tx) => Ok(tx.convert()),
+            tx @ Self::Eip8141(_) => {
+                Err(ValueError::new_static(tx, "frame transactions have no outer signature"))
+            }
         }
     }
 }
@@ -771,17 +856,19 @@ impl<Eip4844: RlpEcdsaEncodableTx> EthereumTxEnvelope<Eip4844> {
             Self::Eip1559(tx) => tx.signature_hash(),
             Self::Eip4844(tx) => tx.signature_hash(),
             Self::Eip7702(tx) => tx.signature_hash(),
+            Self::Eip8141(tx) => tx.signature_hash(),
         }
     }
 
-    /// Return the reference to signature.
-    pub const fn signature(&self) -> &Signature {
+    /// Returns the outer ECDSA signature, or `None` for self-authorized frame transactions.
+    pub const fn signature(&self) -> Option<&Signature> {
         match self {
-            Self::Legacy(tx) => tx.signature(),
-            Self::Eip2930(tx) => tx.signature(),
-            Self::Eip1559(tx) => tx.signature(),
-            Self::Eip4844(tx) => tx.signature(),
-            Self::Eip7702(tx) => tx.signature(),
+            Self::Legacy(tx) => Some(tx.signature()),
+            Self::Eip2930(tx) => Some(tx.signature()),
+            Self::Eip1559(tx) => Some(tx.signature()),
+            Self::Eip4844(tx) => Some(tx.signature()),
+            Self::Eip7702(tx) => Some(tx.signature()),
+            Self::Eip8141(_) => None,
         }
     }
 
@@ -794,6 +881,7 @@ impl<Eip4844: RlpEcdsaEncodableTx> EthereumTxEnvelope<Eip4844> {
             Self::Eip1559(tx) => tx.hash(),
             Self::Eip4844(tx) => tx.hash(),
             Self::Eip7702(tx) => tx.hash(),
+            Self::Eip8141(tx) => tx.hash_ref(),
         }
     }
 
@@ -805,6 +893,7 @@ impl<Eip4844: RlpEcdsaEncodableTx> EthereumTxEnvelope<Eip4844> {
             Self::Eip1559(tx) => tx.hash(),
             Self::Eip7702(tx) => tx.hash(),
             Self::Eip4844(tx) => tx.hash(),
+            Self::Eip8141(tx) => tx.hash_ref(),
         }
     }
 
@@ -816,6 +905,7 @@ impl<Eip4844: RlpEcdsaEncodableTx> EthereumTxEnvelope<Eip4844> {
             Self::Eip1559(t) => t.eip2718_encoded_length(),
             Self::Eip4844(t) => t.eip2718_encoded_length(),
             Self::Eip7702(t) => t.eip2718_encoded_length(),
+            Self::Eip8141(t) => t.encode_2718_len(),
         }
     }
 }
@@ -838,6 +928,7 @@ where
             Self::Eip1559(tx) => crate::transaction::SignerRecoverable::recover_signer(tx),
             Self::Eip4844(tx) => crate::transaction::SignerRecoverable::recover_signer(tx),
             Self::Eip7702(tx) => crate::transaction::SignerRecoverable::recover_signer(tx),
+            Self::Eip8141(_) => Err(crate::crypto::RecoveryError::new()),
         }
     }
 
@@ -858,6 +949,7 @@ where
             Self::Eip7702(tx) => {
                 crate::transaction::SignerRecoverable::recover_signer_unchecked(tx)
             }
+            Self::Eip8141(_) => Err(crate::crypto::RecoveryError::new()),
         }
     }
 
@@ -871,6 +963,7 @@ where
             Self::Eip1559(tx) => crate::transaction::SignerRecoverable::recover_with_buf(tx, buf),
             Self::Eip4844(tx) => crate::transaction::SignerRecoverable::recover_with_buf(tx, buf),
             Self::Eip7702(tx) => crate::transaction::SignerRecoverable::recover_with_buf(tx, buf),
+            Self::Eip8141(_) => Err(crate::crypto::RecoveryError::new()),
         }
     }
 
@@ -894,6 +987,7 @@ where
             Self::Eip7702(tx) => {
                 crate::transaction::SignerRecoverable::recover_unchecked_with_buf(tx, buf)
             }
+            Self::Eip8141(_) => Err(crate::crypto::RecoveryError::new()),
         }
     }
 }
@@ -908,6 +1002,10 @@ pub mod serde_bincode_compat {
     use serde_with::{DeserializeAs, SerializeAs};
 
     /// Bincode-compatible [`super::EthereumTxEnvelope`] serde implementation.
+    ///
+    /// The optional signature changes the binary representation of the previous, ECDSA-only
+    /// adapter, including existing ECDSA variants. Existing encoded envelopes must be migrated
+    /// before using this representation.
     ///
     /// Intended to use with the [`serde_with::serde_as`] macro in the following way:
     /// ```rust
@@ -924,8 +1022,8 @@ pub mod serde_bincode_compat {
     /// ```
     #[derive(Debug, Serialize, Deserialize)]
     pub struct EthereumTxEnvelope<'a, Eip4844: Clone = crate::transaction::TxEip4844> {
-        /// Transaction signature
-        signature: Signature,
+        /// Outer signature, absent for self-authorized frame transactions.
+        signature: Option<Signature>,
         /// bincode compatible transaction
         transaction:
             crate::serde_bincode_compat::transaction::EthereumTypedTransaction<'a, Eip4844>,
@@ -935,57 +1033,79 @@ pub mod serde_bincode_compat {
         fn from(value: &'a super::EthereumTxEnvelope<T>) -> Self {
             match value {
                 super::EthereumTxEnvelope::Legacy(tx) => Self {
-                    signature: *tx.signature(),
+                    signature: Some(*tx.signature()),
                     transaction:
                         crate::serde_bincode_compat::transaction::EthereumTypedTransaction::Legacy(
                             tx.tx().into(),
                         ),
                 },
                 super::EthereumTxEnvelope::Eip2930(tx) => Self {
-                    signature: *tx.signature(),
+                    signature: Some(*tx.signature()),
                     transaction:
                         crate::serde_bincode_compat::transaction::EthereumTypedTransaction::Eip2930(
                             tx.tx().into(),
                         ),
                 },
                 super::EthereumTxEnvelope::Eip1559(tx) => Self {
-                    signature: *tx.signature(),
+                    signature: Some(*tx.signature()),
                     transaction:
                         crate::serde_bincode_compat::transaction::EthereumTypedTransaction::Eip1559(
                             tx.tx().into(),
                         ),
                 },
                 super::EthereumTxEnvelope::Eip4844(tx) => Self {
-                    signature: *tx.signature(),
+                    signature: Some(*tx.signature()),
                     transaction:
                         crate::serde_bincode_compat::transaction::EthereumTypedTransaction::Eip4844(
                             Cow::Borrowed(tx.tx()),
                         ),
                 },
                 super::EthereumTxEnvelope::Eip7702(tx) => Self {
-                    signature: *tx.signature(),
+                    signature: Some(*tx.signature()),
                     transaction:
                         crate::serde_bincode_compat::transaction::EthereumTypedTransaction::Eip7702(
                             tx.tx().into(),
+                        ),
+                },
+                super::EthereumTxEnvelope::Eip8141(tx) => Self {
+                    signature: None,
+                    transaction:
+                        crate::serde_bincode_compat::transaction::EthereumTypedTransaction::Eip8141(
+                            tx.inner().into(),
                         ),
                 },
             }
         }
     }
 
-    impl<'a, T: Clone> From<EthereumTxEnvelope<'a, T>> for super::EthereumTxEnvelope<T> {
-        fn from(value: EthereumTxEnvelope<'a, T>) -> Self {
+    impl<'a, T: Clone> TryFrom<EthereumTxEnvelope<'a, T>> for super::EthereumTxEnvelope<T> {
+        type Error = &'static str;
+
+        fn try_from(value: EthereumTxEnvelope<'a, T>) -> Result<Self, Self::Error> {
             let EthereumTxEnvelope { signature, transaction } = value;
             let transaction: crate::transaction::typed::EthereumTypedTransaction<T> =
                 transaction.into();
-            match transaction {
-                EthereumTypedTransaction::Legacy(tx) => Signed::new_unhashed(tx, signature).into(),
-                EthereumTypedTransaction::Eip2930(tx) => Signed::new_unhashed(tx, signature).into(),
-                EthereumTypedTransaction::Eip1559(tx) => Signed::new_unhashed(tx, signature).into(),
-                EthereumTypedTransaction::Eip4844(tx) => {
-                    Self::Eip4844(Signed::new_unhashed(tx, signature))
+            match (transaction, signature) {
+                (EthereumTypedTransaction::Eip8141(tx), None) => Ok(tx.into()),
+                (EthereumTypedTransaction::Eip8141(_), Some(_)) => {
+                    Err("frame transactions have no outer signature")
                 }
-                EthereumTypedTransaction::Eip7702(tx) => Signed::new_unhashed(tx, signature).into(),
+                (_, None) => Err("missing transaction signature"),
+                (EthereumTypedTransaction::Legacy(tx), Some(sig)) => {
+                    Ok(Signed::new_unhashed(tx, sig).into())
+                }
+                (EthereumTypedTransaction::Eip2930(tx), Some(sig)) => {
+                    Ok(Signed::new_unhashed(tx, sig).into())
+                }
+                (EthereumTypedTransaction::Eip1559(tx), Some(sig)) => {
+                    Ok(Signed::new_unhashed(tx, sig).into())
+                }
+                (EthereumTypedTransaction::Eip4844(tx), Some(sig)) => {
+                    Ok(Self::Eip4844(Signed::new_unhashed(tx, sig)))
+                }
+                (EthereumTypedTransaction::Eip7702(tx), Some(sig)) => {
+                    Ok(Signed::new_unhashed(tx, sig).into())
+                }
             }
         }
     }
@@ -1009,7 +1129,9 @@ pub mod serde_bincode_compat {
         where
             D: Deserializer<'de>,
         {
-            EthereumTxEnvelope::<'_, T>::deserialize(deserializer).map(Into::into)
+            EthereumTxEnvelope::<'_, T>::deserialize(deserializer)?
+                .try_into()
+                .map_err(serde::de::Error::custom)
         }
     }
 
@@ -1950,9 +2072,10 @@ mod tests {
 
         let tx = serde_json::from_str::<TxEnvelope>(raw_tx).unwrap();
 
-        assert_eq!(tx.signature().r(), U256::ZERO);
-        assert_eq!(tx.signature().s(), U256::ZERO);
-        assert!(!tx.signature().v());
+        let signature = tx.signature().unwrap();
+        assert_eq!(signature.r(), U256::ZERO);
+        assert_eq!(signature.s(), U256::ZERO);
+        assert!(!signature.v());
 
         assert_eq!(
             tx.hash(),

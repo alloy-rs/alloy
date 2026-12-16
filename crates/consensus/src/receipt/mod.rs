@@ -8,6 +8,8 @@ pub use envelope::ReceiptEnvelope;
 
 mod frame;
 pub use frame::FrameReceiptEnvelope;
+#[cfg(feature = "serde")]
+pub use frame::RpcFrameReceipt;
 
 pub(crate) mod receipt2;
 pub use receipt2::{EthereumReceipt, TxTy};

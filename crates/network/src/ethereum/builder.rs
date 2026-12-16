@@ -145,6 +145,7 @@ impl NetworkTransactionBuilder<Ethereum> for TransactionRequest {
             TxType::Eip1559 => self.complete_1559(),
             TxType::Eip4844 => self.complete_4844(),
             TxType::Eip7702 => self.complete_7702(),
+            TxType::Eip8141 => Err(vec!["EIP-8141 request building is not supported"]),
         }
     }
 

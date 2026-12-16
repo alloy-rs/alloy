@@ -24,6 +24,9 @@ use std::sync::OnceLock;
 ///
 /// The cached hash is not a live view of the transaction. Mapping or mutating the inner value is
 /// valid only when the signed payload and signature preimage remain unchanged.
+/// For EIP-8141 typed transactions this is a compatibility wrapper: the outer signature does not
+/// authorize frames, and signer recovery is unsupported. Canonical envelopes use [`Sealed`]
+/// instead.
 #[derive(Debug, Clone)]
 pub struct Signed<T, Sig = Signature> {
     #[doc(alias = "transaction")]
@@ -254,6 +257,11 @@ impl<T: SignableTransaction<Signature>> Signed<T, Signature> {
     pub fn recover_signer(
         &self,
     ) -> Result<alloy_primitives::Address, alloy_primitives::SignatureError> {
+        if self.ty() == crate::TxEip8141::tx_type() {
+            return Err(alloy_primitives::SignatureError::FromBytes(
+                "frame transactions have no outer ECDSA signature",
+            ));
+        }
         let sighash = self.tx.signature_hash();
         self.signature.recover_address_from_prehash(&sighash)
     }
@@ -324,6 +332,9 @@ where
     T: SignableTransaction<Signature>,
 {
     fn recover_signer(&self) -> Result<alloy_primitives::Address, crate::crypto::RecoveryError> {
+        if self.ty() == crate::TxEip8141::tx_type() {
+            return Err(crate::crypto::RecoveryError::new());
+        }
         let signature_hash = self.signature_hash();
         crate::crypto::secp256k1::recover_signer(self.signature(), signature_hash)
     }
@@ -331,6 +342,9 @@ where
     fn recover_signer_unchecked(
         &self,
     ) -> Result<alloy_primitives::Address, crate::crypto::RecoveryError> {
+        if self.ty() == crate::TxEip8141::tx_type() {
+            return Err(crate::crypto::RecoveryError::new());
+        }
         let signature_hash = self.signature_hash();
         crate::crypto::secp256k1::recover_signer_unchecked(self.signature(), signature_hash)
     }
@@ -339,6 +353,9 @@ where
         &self,
         buf: &mut alloc::vec::Vec<u8>,
     ) -> Result<alloy_primitives::Address, crate::crypto::RecoveryError> {
+        if self.ty() == crate::TxEip8141::tx_type() {
+            return Err(crate::crypto::RecoveryError::new());
+        }
         buf.clear();
         self.tx.encode_for_signing(buf);
         let signature_hash = alloy_primitives::keccak256(buf);
@@ -349,6 +366,9 @@ where
         &self,
         buf: &mut alloc::vec::Vec<u8>,
     ) -> Result<alloy_primitives::Address, crate::crypto::RecoveryError> {
+        if self.ty() == crate::TxEip8141::tx_type() {
+            return Err(crate::crypto::RecoveryError::new());
+        }
         buf.clear();
         self.tx.encode_for_signing(buf);
         let signature_hash = alloy_primitives::keccak256(buf);
@@ -369,6 +389,15 @@ where
     }
 
     fn trie_hash(&self) -> B256 {
+        // A compatibility ECDSA wrapper does not change a frame transaction's trie preimage.
+        if self.ty() == crate::TxEip8141::tx_type() {
+            alloy_primitives::keccak256(self.encoded_2718())
+        } else {
+            *self.hash()
+        }
+    }
+
+    fn canonical_hash(&self) -> B256 {
         *self.hash()
     }
 }
