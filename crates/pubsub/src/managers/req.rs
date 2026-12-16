@@ -21,14 +21,11 @@ impl RequestManager {
         self.reqs.len()
     }
 
-    /// Retain the requests selected for replay on a new connection.
-    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Id, &mut InFlight) -> bool) {
-        self.reqs.retain(|id, (in_flight, _)| keep(id, in_flight));
-    }
-
-    /// Returns `true` if a request with this ID is in flight.
-    pub(crate) fn contains(&self, id: &Id) -> bool {
-        self.reqs.contains_key(id)
+    /// Discard ordinary requests whose callers are no longer waiting.
+    pub(crate) fn remove_cancelled(&mut self) {
+        // Internal resubscriptions have no response receiver, but still need
+        // their acknowledgement to restore subscription delivery.
+        self.reqs.retain(|_, (req, _)| req.is_subscription() || !req.tx.is_closed());
     }
 
     /// Insert a new in-flight request.
