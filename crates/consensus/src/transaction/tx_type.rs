@@ -44,7 +44,7 @@ impl TxType {
     /// Returns true if the transaction type has dynamic fee.
     #[inline]
     pub const fn is_dynamic_fee(&self) -> bool {
-        matches!(self, Self::Eip1559 | Self::Eip4844 | Self::Eip7702)
+        matches!(self, Self::Eip1559 | Self::Eip4844 | Self::Eip7702 | Self::Eip8141)
     }
 }
 
@@ -56,6 +56,7 @@ impl fmt::Display for TxType {
             Self::Eip1559 => write!(f, "EIP-1559"),
             Self::Eip4844 => write!(f, "EIP-4844"),
             Self::Eip7702 => write!(f, "EIP-7702"),
+            Self::Eip8141 => write!(f, "EIP-8141"),
         }
     }
 }

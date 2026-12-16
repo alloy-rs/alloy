@@ -36,6 +36,10 @@ pub(crate) struct EnvelopeArgs {
     #[darling(default)]
     pub typed: Option<Ident>,
 
+    /// Whether to generate EIP-2718 and RLP decoding implementations.
+    #[darling(default)]
+    pub decode: Option<bool>,
+
     /// The enum data (variants).
     pub data: darling::ast::Data<EnvelopeVariant, ()>,
 }

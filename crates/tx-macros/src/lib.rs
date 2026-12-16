@@ -59,6 +59,8 @@ use syn::{parse_macro_input, parse_quote, DeriveInput, Error, Ident};
 ///   supplied `cfg` predicate.
 /// - `#[envelope(arbitrary_cfg(feature = "arbitrary"))]` similarly gates generated `Arbitrary`
 ///   implementations.
+/// - `#[envelope(decode = false)]` skips the generated EIP-2718 and RLP decoding implementations,
+///   allowing the envelope to provide format-specific decode restrictions.
 ///
 /// Serde or `Arbitrary` code is emitted only when the corresponding `alloy-tx-macros` feature is
 /// enabled; `alloy-consensus` forwards its features. Without a `*_cfg` attribute, emitted
@@ -80,8 +82,9 @@ use syn::{parse_macro_input, parse_quote, DeriveInput, Error, Ident};
 ///
 /// In addition to the named transaction-type enum, the macro implements `Transaction`,
 /// `TransactionEnvelope`, `Typed2718`, `IsTyped2718`, `Encodable2718`, `Decodable2718`, and RLP
-/// encoding and decoding for the envelope. Supplying `typed = ...` creates the corresponding enum
-/// and its transaction/type implementations; see the crate-level example.
+/// encoding and decoding for the envelope (unless decoding is disabled). Supplying `typed = ...`
+/// creates the corresponding enum and its transaction/type implementations; see the crate-level
+/// example.
 #[proc_macro_derive(TransactionEnvelope, attributes(envelope, serde))]
 pub fn derive_transaction_envelope(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -108,6 +111,7 @@ fn expand_transaction_envelope(input: syn::DeriveInput) -> Result<proc_macro2::T
         args.alloy_consensus.clone().unwrap_or_else(|| parse_quote!(::alloy_consensus));
     let generics = args.generics.clone();
     let typed = args.typed.clone();
+    let decode_enabled = args.decode.unwrap_or(true);
     let serde_cfg = match args.serde_cfg.as_ref() {
         Some(syn::Meta::List(list)) => list.tokens.clone(),
         Some(_) => {
@@ -152,6 +156,7 @@ fn expand_transaction_envelope(input: syn::DeriveInput) -> Result<proc_macro2::T
         alloy_rlp,
         variants,
         typed,
+        decode_enabled,
     };
     Ok(expander.expand())
 }

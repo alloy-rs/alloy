@@ -128,13 +128,14 @@ impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for ReceiptEnvelop
 
                 let ty = ty.and_then(|TypeValue(ty)| ty).unwrap_or(LEGACY_TX_TYPE_ID);
                 let ty = TxType::try_from(ty).map_err(Error::custom)?;
-                Ok(ReceiptEnvelope::from_typed(
+                ReceiptEnvelope::from_typed(
                     ty,
                     ReceiptWithBloom {
                         receipt: Receipt { status, cumulative_gas_used, logs },
                         logs_bloom,
                     },
-                ))
+                )
+                .map_err(Error::custom)
             }
         }
 
@@ -155,17 +156,18 @@ impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for ReceiptEnvelop
 }
 
 impl<T> ReceiptEnvelope<T> {
-    /// Creates the envelope for a given type and receipt.
-    pub fn from_typed<R>(tx_type: TxType, receipt: R) -> Self
+    /// Creates the envelope for a supported receipt type. Frame receipts are not supported.
+    pub fn from_typed<R>(tx_type: TxType, receipt: R) -> Eip2718Result<Self>
     where
         R: Into<ReceiptWithBloom<Receipt<T>>>,
     {
         match tx_type {
-            TxType::Legacy => Self::Legacy(receipt.into()),
-            TxType::Eip2930 => Self::Eip2930(receipt.into()),
-            TxType::Eip1559 => Self::Eip1559(receipt.into()),
-            TxType::Eip4844 => Self::Eip4844(receipt.into()),
-            TxType::Eip7702 => Self::Eip7702(receipt.into()),
+            TxType::Legacy => Ok(Self::Legacy(receipt.into())),
+            TxType::Eip2930 => Ok(Self::Eip2930(receipt.into())),
+            TxType::Eip1559 => Ok(Self::Eip1559(receipt.into())),
+            TxType::Eip4844 => Ok(Self::Eip4844(receipt.into())),
+            TxType::Eip7702 => Ok(Self::Eip7702(receipt.into())),
+            TxType::Eip8141 => Err(Eip2718Error::UnexpectedType(6)),
         }
     }
 
@@ -398,6 +400,7 @@ impl Decodable2718 for ReceiptEnvelope {
             TxType::Eip4844 => Ok(Self::Eip4844(receipt)),
             TxType::Eip7702 => Ok(Self::Eip7702(receipt)),
             TxType::Legacy => Err(Eip2718Error::UnexpectedType(0)),
+            TxType::Eip8141 => Err(Eip2718Error::UnexpectedType(6)),
         }
     }
 
@@ -430,6 +433,7 @@ where
 pub(crate) mod serde_bincode_compat {
     use crate::{Receipt, ReceiptWithBloom, TxType};
     use alloc::borrow::Cow;
+    use alloy_eips::eip2718::Eip2718Error;
     use alloy_primitives::{Bloom, Log, U8};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use serde_with::{DeserializeAs, SerializeAs};
@@ -480,8 +484,10 @@ pub(crate) mod serde_bincode_compat {
         }
     }
 
-    impl<'a, T: Clone> From<ReceiptEnvelope<'a, T>> for super::ReceiptEnvelope<T> {
-        fn from(value: ReceiptEnvelope<'a, T>) -> Self {
+    impl<'a, T: Clone> TryFrom<ReceiptEnvelope<'a, T>> for super::ReceiptEnvelope<T> {
+        type Error = Eip2718Error;
+
+        fn try_from(value: ReceiptEnvelope<'a, T>) -> Result<Self, Self::Error> {
             let ReceiptEnvelope { tx_type, success, cumulative_gas_used, logs_bloom, logs } = value;
             let receipt = ReceiptWithBloom {
                 receipt: Receipt {
@@ -514,7 +520,9 @@ pub(crate) mod serde_bincode_compat {
         where
             D: Deserializer<'de>,
         {
-            ReceiptEnvelope::<'_, T>::deserialize(deserializer).map(Into::into)
+            ReceiptEnvelope::<'_, T>::deserialize(deserializer)?
+                .try_into()
+                .map_err(serde::de::Error::custom)
         }
     }
 
@@ -675,6 +683,7 @@ mod test {
             let expected = expected.map(|(ty, status)| {
                 let receipt = Receipt { status, cumulative_gas_used: 1, logs: Vec::<()>::new() };
                 ReceiptEnvelope::from_typed(ty, ReceiptWithBloom { receipt, logs_bloom: bloom })
+                    .unwrap()
             });
 
             let envelope = serde_json::from_str::<ReceiptEnvelope<()>>(&json).ok();

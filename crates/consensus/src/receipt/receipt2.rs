@@ -299,11 +299,13 @@ impl<T, L> From<EthereumReceipt<T, L>> for crate::Receipt<L> {
     }
 }
 
-impl<L> From<EthereumReceipt<TxType, L>> for ReceiptEnvelope<L>
+impl<L> TryFrom<EthereumReceipt<TxType, L>> for ReceiptEnvelope<L>
 where
     L: Send + Sync + Clone + Debug + Eq + AsRef<Log>,
 {
-    fn from(value: EthereumReceipt<TxType, L>) -> Self {
+    type Error = alloy_eips::eip2718::Eip2718Error;
+
+    fn try_from(value: EthereumReceipt<TxType, L>) -> Result<Self, Self::Error> {
         let tx_type = value.tx_type;
         let receipt = value.into_with_bloom().map_receipt(Into::into);
         Self::from_typed(tx_type, receipt)

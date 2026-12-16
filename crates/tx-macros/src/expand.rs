@@ -31,6 +31,8 @@ pub(crate) struct Expander {
     pub(crate) variants: GroupedVariants,
     /// Optional typed transaction enum name.
     pub(crate) typed: Option<Ident>,
+    /// Whether to generate EIP-2718 and RLP decoding implementations.
+    pub(crate) decode_enabled: bool,
 }
 
 impl Expander {
@@ -549,6 +551,9 @@ impl Expander {
 
     /// Generate Decodable2718 implementation.
     fn generate_decodable_impl(&self) -> TokenStream {
+        if !self.decode_enabled {
+            return quote! {};
+        }
         let input_type_name = &self.input_type_name;
         let tx_type_enum_name = &self.tx_type_enum_name;
         let (impl_generics, ty_generics, _) = self.generics.split_for_impl();

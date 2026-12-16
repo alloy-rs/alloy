@@ -27,11 +27,12 @@ fn assert_signed_encoding(envelope: TxEnvelope) {
         EthereumTxEnvelope::Eip1559(tx) => tx.rlp_encode(&mut rlp),
         EthereumTxEnvelope::Eip4844(tx) => tx.rlp_encode(&mut rlp),
         EthereumTxEnvelope::Eip7702(tx) => tx.rlp_encode(&mut rlp),
+        EthereumTxEnvelope::Eip8141(tx) => alloy_rlp::Encodable::encode(tx.inner(), &mut rlp),
     }
     assert_eq!(envelope.encode_2718_len(), eip2718.len());
     assert_eq!(envelope.network_len(), network.len());
 
-    let signed = envelope.into_signed();
+    let signed = envelope.into_signed().unwrap();
     let mut trait_network = Vec::new();
     Encodable2718::network_encode(&signed, &mut trait_network);
     let mut signed_network = Vec::new();
