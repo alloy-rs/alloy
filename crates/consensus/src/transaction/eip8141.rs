@@ -186,7 +186,8 @@ impl TxEip8141 {
         limits.execution.saturating_add(limits.state)
     }
 
-    /// Hash used by frame signatures.
+    /// Canonical signature hash, with the proof bytes of every PROOF frame replaced by their
+    /// length.
     pub fn signature_hash(&self) -> B256 {
         let header = self.signing_header();
         let mut out = Vec::with_capacity(header.length_with_payload() + 1);
@@ -218,7 +219,10 @@ impl TxEip8141 {
         self.blob_versioned_hashes.encode(out);
     }
 
-    /// Canonical transaction hash.
+    /// Identifying transaction hash, which commits to [`Self::signature_hash`] and to the proof
+    /// bytes of every PROOF frame.
+    ///
+    /// This differs from the hash of the encoded transaction, see [`Encodable2718::trie_hash`].
     pub fn tx_hash(&self) -> B256 {
         let mut witnesses = Keccak256::new();
         for frame in self.frames.iter().filter(|frame| frame.mode.is_proof()) {

@@ -857,8 +857,11 @@ impl<N: Network, S: Stream<Item = N::BlockResponse> + Unpin + 'static> Heartbeat
                     },
 
                     // Wake up to handle new blocks.
-                    Some(block) = self.stream.next() => {
-                        self.handle_new_block(block);
+                    block = self.stream.next() => match block {
+                        Some(block) => self.handle_new_block(block),
+                        // No block can confirm a transaction any more. Dropping the watchers
+                        // fails them, instead of letting them wait forever.
+                        None => break 'shutdown,
                     },
 
                     // This arm ensures we always wake up to reap timeouts,
