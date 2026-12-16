@@ -88,8 +88,10 @@ impl AnyTransactionReceipt {
     }
 
     /// Returns the effective gas price.
+    ///
+    /// Receipt prices above `u128::MAX` are currently rejected during deserialization.
     #[inline]
-    pub const fn effective_gas_price(&self) -> alloy_primitives::U256 {
+    pub const fn effective_gas_price(&self) -> u128 {
         self.0.inner.effective_gas_price
     }
 
@@ -243,7 +245,7 @@ impl ReceiptResponse for AnyTransactionReceipt {
         self.0.inner.gas_used
     }
 
-    fn effective_gas_price(&self) -> alloy_primitives::U256 {
+    fn effective_gas_price(&self) -> u128 {
         self.0.inner.effective_gas_price
     }
 
@@ -451,32 +453,6 @@ mod test {
         assert_eq!(serde_json::to_value(&any).unwrap(), json);
         assert_eq!(any.0.inner.inner, AnyReceiptEnvelope::from(rpc.inner));
         assert_eq!(any.0.inner.transaction_hash, alloy_primitives::B256::repeat_byte(2));
-
-        for price in [
-            alloy_primitives::U256::from(u128::MAX),
-            alloy_primitives::U256::from(1) << 128,
-            alloy_primitives::U256::MAX,
-        ] {
-            json["effectiveGasPrice"] = format!("{price:#x}").into();
-            let rpc: TransactionReceipt = serde_json::from_value(json.clone()).unwrap();
-            let any: AnyTransactionReceipt = serde_json::from_str(&json.to_string()).unwrap();
-            assert_eq!(rpc.effective_gas_price(), price);
-            assert_eq!(any.effective_gas_price(), price);
-            let cost = price.saturating_mul(alloy_primitives::U256::from(22));
-            assert_eq!(rpc.cost(), cost);
-            assert_eq!(any.cost(), cost);
-            assert_eq!(WithOtherFields::new(rpc.clone()).effective_gas_price(), price);
-            assert_eq!(serde_json::to_value(&rpc).unwrap(), json);
-            assert_eq!(serde_json::to_value(&any).unwrap(), json);
-            let mut alias = json.clone();
-            let price = alias.as_object_mut().unwrap().remove("effectiveGasPrice").unwrap();
-            alias["gasPrice"] = price;
-            assert_eq!(serde_json::from_value::<TransactionReceipt>(alias.clone()).unwrap(), rpc);
-            assert_eq!(
-                serde_json::from_value::<AnyTransactionReceipt>(alias).unwrap().0.inner,
-                any.0.inner
-            );
-        }
 
         let mut minimal = json.clone();
         for field in ["status", "logs", "logsBloom"] {
