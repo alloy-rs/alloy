@@ -507,3 +507,14 @@ async fn dropping_a_rechecked_watch_releases_the_heartbeat_watcher() {
     settle().await;
     assert!(tx.is_closed(), "the heartbeat watcher outlives the dropped watch");
 }
+
+#[tokio::test(start_paused = true)]
+async fn watcher_fails_once_the_block_stream_has_ended() {
+    let harness = Harness::new();
+    let mut pending = harness.watch(PendingTransactionConfig::new(TX), None).await;
+
+    // No block can confirm the transaction any more.
+    harness.blocks.close_channel();
+    settle().await;
+    assert!(matches!(poll(&mut pending), Some(Err(_))), "the watcher outlives the block stream");
+}

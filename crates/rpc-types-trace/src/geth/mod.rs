@@ -89,9 +89,9 @@ pub struct DefaultFrame {
     /// Optional because older forks and nodes can omit this field; `None` does not mean zero.
     #[serde(
         default,
-        with = "alloy_serde::quantity::opt",
-        rename = "executionGasUsed",
-        alias = "regularGasUsed",
+        deserialize_with = "alloy_serde::quantity::opt::deserialize",
+        rename = "regularGasUsed",
+        alias = "executionGasUsed",
         skip_serializing_if = "Option::is_none"
     )]
     pub execution_gas_used: Option<u64>,
@@ -103,7 +103,7 @@ pub struct DefaultFrame {
     /// See [EIP-8037](https://eips.ethereum.org/EIPS/eip-8037).
     #[serde(
         default,
-        with = "alloy_serde::quantity::opt",
+        deserialize_with = "alloy_serde::quantity::opt::deserialize",
         rename = "stateGasUsed",
         skip_serializing_if = "Option::is_none"
     )]
@@ -116,7 +116,7 @@ pub struct DefaultFrame {
     /// reported.
     #[serde(
         default,
-        with = "alloy_serde::quantity::opt",
+        deserialize_with = "alloy_serde::quantity::opt::deserialize",
         rename = "gasRefund",
         skip_serializing_if = "Option::is_none"
     )]

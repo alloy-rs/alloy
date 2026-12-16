@@ -130,6 +130,16 @@ impl PubSubFrontend {
         debug_assert_ne!(channel_size, 0, "channel size must be non-zero");
         self.channel_size.store(channel_size, Ordering::Relaxed);
     }
+
+    /// Returns a future that resolves once the pubsub service has stopped, for example because
+    /// it failed to reconnect.
+    ///
+    /// The future holds a handle to the service, so the service keeps running while all other
+    /// handles are dropped, until the future is dropped too.
+    pub fn closed(&self) -> impl Future<Output = ()> + Send + 'static {
+        let tx = self.tx.clone();
+        async move { tx.closed().await }
+    }
 }
 
 impl tower::Service<RequestPacket> for PubSubFrontend {

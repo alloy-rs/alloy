@@ -109,10 +109,16 @@ impl<N: Network> NewBlocks<N> {
         // Return a stream that lazily subscribes to `newHeads` on the first poll.
         #[cfg(feature = "pubsub")]
         if let Some(client) = self.client.upgrade() {
-            if client.pubsub_frontend().is_some() {
-                let subscriber = self.into_subscription_stream().map(futures::stream::iter);
-                let subscriber = futures::stream::once(subscriber);
-                return Either::Left(subscriber.flatten().flatten());
+            if let Some(pubsub) = client.pubsub_frontend() {
+                // If the subscription fails, poll instead, so the stream does not end. Polling
+                // retries failed requests, so it ends once the pubsub service stops, as a
+                // subscription does.
+                let closed = pubsub.closed();
+                let subscriber = self.into_subscription_stream().map(|stream| match stream {
+                    Ok(stream) => Either::Left(stream),
+                    Err(this) => Either::Right(this.into_poll_stream().take_until(closed)),
+                });
+                return Either::Left(futures::stream::once(subscriber).flatten());
             }
         }
 
@@ -126,34 +132,35 @@ impl<N: Network> NewBlocks<N> {
     }
 
     #[cfg(feature = "pubsub")]
+    /// Returns `self` back if the subscription fails.
     async fn into_subscription_stream(
         self,
-    ) -> Option<impl Stream<Item = N::BlockResponse> + 'static> {
+    ) -> Result<impl Stream<Item = N::BlockResponse> + 'static, Self> {
         let Some(client) = self.client.upgrade() else {
             debug!("client dropped");
-            return None;
+            return Err(self);
         };
         let Some(pubsub) = client.pubsub_frontend() else {
             error!("pubsub_frontend returned None after being Some");
-            return None;
+            return Err(self);
         };
         let id = match client.request("eth_subscribe", ("newHeads",)).await {
             Ok(id) => id,
             Err(err) => {
-                error!(%err, "failed to subscribe to newHeads");
-                return None;
+                error!(%err, "failed to subscribe to newHeads, polling instead");
+                return Err(self);
             }
         };
         let sub = match pubsub.get_subscription(id).await {
             Ok(sub) => sub,
             Err(err) => {
-                error!(%err, "failed to get subscription");
-                return None;
+                error!(%err, "failed to get subscription, polling instead");
+                return Err(self);
             }
         };
         let stream =
             sub.into_typed::<N::HeaderResponse>().into_stream().map(|header| header.number());
-        Some(self.into_block_stream(stream))
+        Ok(self.into_block_stream(stream))
     }
 
     fn into_poll_stream(self) -> impl Stream<Item = N::BlockResponse> + 'static {
@@ -296,6 +303,35 @@ mod regression_tests {
     use futures::{poll, FutureExt};
     use std::{pin::pin, task::Poll, time::Duration};
 
+    #[cfg(feature = "pubsub")]
+    use alloy_pubsub::{ConnectionHandle, PubSubConnect};
+    #[cfg(feature = "pubsub")]
+    use alloy_rpc_client::RpcClient;
+    #[cfg(feature = "pubsub")]
+    use alloy_transport::{TransportErrorKind, TransportResult};
+    #[cfg(feature = "pubsub")]
+    use std::sync::Mutex;
+
+    /// Gives one connection, which the test drives by hand.
+    #[cfg(feature = "pubsub")]
+    #[derive(Clone, Debug, Default)]
+    struct OneConnection(Arc<Mutex<Option<ConnectionHandle>>>);
+
+    #[cfg(feature = "pubsub")]
+    impl PubSubConnect for OneConnection {
+        fn is_local(&self) -> bool {
+            true
+        }
+
+        async fn connect(&self) -> TransportResult<ConnectionHandle> {
+            self.0
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| TransportErrorKind::non_retryable_str("used"))
+        }
+    }
+
     #[tokio::test]
     async fn paused_wait_returns_immediately_when_unpaused() {
         let paused = Paused::default();
@@ -398,7 +434,11 @@ mod regression_tests {
             tokio::time::timeout(Duration::from_secs(2), canonical).await.unwrap().unwrap(),
             canonical_tx
         );
-        assert!(orphaned.now_or_never().is_none(), "orphaned transaction was confirmed");
+        // The block stream has ended, so the watcher fails instead of resolving.
+        assert!(
+            !matches!(orphaned.now_or_never(), Some(Ok(_))),
+            "orphaned transaction was confirmed"
+        );
     }
 
     #[tokio::test]
@@ -431,6 +471,42 @@ mod regression_tests {
             .await;
         let hash = B256::with_last_byte;
         assert_eq!(yielded, [(0, hash(10)), (1, hash(11)), (1, hash(11))]);
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[tokio::test]
+    async fn new_blocks_polls_when_subscription_fails() {
+        let (handle, mut backend) = ConnectionHandle::new();
+        let connection = OneConnection(Arc::new(Mutex::new(Some(handle))));
+        let client = RpcClient::connect_pubsub(connection).await.unwrap();
+        let mut blocks = pin!(NewBlocks::<Ethereum>::new(client.get_weak()).into_stream());
+
+        let respond = async {
+            let request = backend.recv_from_frontend().await.unwrap();
+            let request: serde_json::Value = serde_json::from_str(request.get()).unwrap();
+            assert_eq!(request["method"], "eth_subscribe");
+            let error = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "error": { "code": -32601, "message": "method not found" },
+            });
+            backend.send_to_frontend(serde_json::from_value(error).unwrap()).unwrap();
+            let request = backend.recv_from_frontend().await.unwrap();
+            serde_json::from_str::<serde_json::Value>(request.get()).unwrap()["method"].clone()
+        };
+
+        // A failed subscription used to end the stream, and with it the heartbeat.
+        tokio::select! {
+            _ = blocks.next() => panic!("the block stream ended after a failed subscription"),
+            method = tokio::time::timeout(Duration::from_secs(5), respond) => {
+                assert_eq!(method.unwrap(), "eth_blockNumber");
+            }
+        }
+
+        // The service cannot reconnect, so it stops, and polling must end with it.
+        drop(backend);
+        let end = tokio::time::timeout(Duration::from_secs(5), blocks.next()).await;
+        assert!(end.unwrap().is_none(), "the block stream polled on after the service stopped");
     }
 }
 
