@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.9.0](https://github.com/alloy-rs/alloy/releases/tag/v2.9.0) - 2026-12-16
+
+### Bug Fixes
+
+- [pubsub] Close rejected resubscriptions ([#4674](https://github.com/alloy-rs/alloy/issues/4674))
+- [provider] Stop heartbeat when block stream ends ([#4668](https://github.com/alloy-rs/alloy/issues/4668))
+- [pubsub] Drop poisoned in-flight requests after repeated reconnects ([#3879](https://github.com/alloy-rs/alloy/issues/3879))
+
+### Other
+
+- "fix(pubsub): reject duplicate in-flight request ids ([#4628](https://github.com/alloy-rs/alloy/issues/4628))" ([#4673](https://github.com/alloy-rs/alloy/issues/4673))
+
 ## [2.8.0](https://github.com/alloy-rs/alloy/releases/tag/v2.8.0) - 2026-12-08
 
 ### Bug Fixes
