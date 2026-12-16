@@ -89,14 +89,17 @@ impl<T: InMemorySize> InMemorySize for alloy_primitives::Log<T> {
 }
 
 impl<T: InMemorySize> InMemorySize for EthereumTxEnvelope<T> {
+    /// Returns the inline size of the envelope, which is sized for its largest variant, plus the
+    /// heap memory of the contained transaction.
     fn size(&self) -> usize {
-        match self {
-            Self::Legacy(tx) => tx.size(),
-            Self::Eip2930(tx) => tx.size(),
-            Self::Eip1559(tx) => tx.size(),
-            Self::Eip4844(tx) => tx.size(),
-            Self::Eip7702(tx) => tx.size(),
-        }
+        let (size, inline) = match self {
+            Self::Legacy(tx) => (tx.tx().size(), core::mem::size_of_val(tx.tx())),
+            Self::Eip2930(tx) => (tx.tx().size(), core::mem::size_of_val(tx.tx())),
+            Self::Eip1559(tx) => (tx.tx().size(), core::mem::size_of_val(tx.tx())),
+            Self::Eip4844(tx) => (tx.tx().size(), core::mem::size_of_val(tx.tx())),
+            Self::Eip7702(tx) => (tx.tx().size(), core::mem::size_of_val(tx.tx())),
+        };
+        core::mem::size_of::<Self>() + size.saturating_sub(inline)
     }
 }
 
@@ -135,6 +138,7 @@ impl InMemorySize for u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Signed;
 
     // ensures we don't have any recursion in the `InMemorySize` impls
     #[test]
@@ -149,5 +153,26 @@ mod tests {
         assert_no_recursion::<TxEip7702>();
         assert_no_recursion::<TxEip8141>();
         assert_no_recursion::<TxEip4844>();
+    }
+
+    #[test]
+    fn envelope_size_is_inline_size_plus_heap() {
+        type Envelope = EthereumTxEnvelope<TxEip4844>;
+        let inline = core::mem::size_of::<Envelope>();
+        let sig = Signature::test_signature();
+
+        let legacy = |input: usize| {
+            let tx = TxLegacy { input: vec![0u8; input].into(), ..Default::default() };
+            Envelope::Legacy(Signed::new_unhashed(tx, sig))
+        };
+        assert_eq!(legacy(0).size(), inline);
+        assert_eq!(legacy(100).size(), inline + 100);
+
+        let eip1559 = |input: usize| {
+            let tx = TxEip1559 { input: vec![0u8; input].into(), ..Default::default() };
+            Envelope::Eip1559(Signed::new_unhashed(tx, sig))
+        };
+        assert_eq!(eip1559(0).size(), inline);
+        assert_eq!(eip1559(100).size(), inline + 100);
     }
 }
