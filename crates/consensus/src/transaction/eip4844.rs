@@ -375,12 +375,16 @@ impl<T: TxEip4844Sidecar> TxEip4844Variant<T> {
     }
 
     /// Calculates a heuristic for the in-memory size of the [TxEip4844Variant] transaction.
+    ///
+    /// This is the inline size of the enum, which is sized for its largest variant, plus the heap
+    /// memory of the contained transaction.
     #[inline]
     pub fn size(&self) -> usize {
-        match self {
-            Self::TxEip4844(tx) => tx.size(),
-            Self::TxEip4844WithSidecar(tx) => tx.size(),
-        }
+        let (size, inline) = match self {
+            Self::TxEip4844(tx) => (tx.size(), size_of_val(tx)),
+            Self::TxEip4844WithSidecar(tx) => (tx.size(), size_of_val(tx)),
+        };
+        size_of::<Self>() + size.saturating_sub(inline)
     }
 }
 
@@ -1031,9 +1035,14 @@ impl<T: TxEip4844Sidecar> TxEip4844WithSidecar<T> {
     }
 
     /// Calculates a heuristic for the in-memory size of the [TxEip4844WithSidecar] transaction.
+    ///
+    /// This is the inline size of the struct plus the heap memory of the transaction and the
+    /// sidecar.
     #[inline]
     pub fn size(&self) -> usize {
-        self.tx.size() + self.sidecar.size()
+        size_of::<Self>()
+            + self.tx.size().saturating_sub(size_of::<TxEip4844>())
+            + self.sidecar.size()
     }
 }
 

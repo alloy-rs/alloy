@@ -174,5 +174,22 @@ mod tests {
         };
         assert_eq!(eip1559(0).size(), inline);
         assert_eq!(eip1559(100).size(), inline + 100);
+
+        let eip4844 = TxEip4844 { input: vec![0u8; 10].into(), ..Default::default() };
+
+        let with_sidecar =
+            EthereumTxEnvelope::<TxEip4844WithSidecar>::Eip4844(Signed::new_unhashed(
+                TxEip4844WithSidecar::from_tx_and_sidecar(eip4844.clone(), Default::default()),
+                sig,
+            ));
+        let inline = core::mem::size_of::<EthereumTxEnvelope<TxEip4844WithSidecar>>();
+        assert_eq!(with_sidecar.size(), inline + 10);
+
+        let variant = EthereumTxEnvelope::<TxEip4844Variant>::Eip4844(Signed::new_unhashed(
+            TxEip4844Variant::TxEip4844(eip4844),
+            sig,
+        ));
+        let inline = core::mem::size_of::<EthereumTxEnvelope<TxEip4844Variant>>();
+        assert_eq!(variant.size(), inline + 10);
     }
 }
