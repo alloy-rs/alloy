@@ -1099,7 +1099,7 @@ impl TransactionRequest {
             TxType::Eip4844 => self.build_4844_variant().map(Into::into),
             TxType::Eip7702 => self.build_7702().map(Into::into),
             TxType::Eip8141 => {
-                Err(ValueError::new(self, "EIP-8141 request building is not supported"))
+                Err(ValueError::new_static(self, "EIP-8141 request building is not supported"))
             }
         }
         .map_err(|e| {

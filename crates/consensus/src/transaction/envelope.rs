@@ -707,7 +707,7 @@ impl<Eip4844> EthereumTxEnvelope<Eip4844> {
             Self::Eip4844(tx) => Ok(tx.convert()),
             Self::Eip7702(tx) => Ok(tx.convert()),
             tx @ Self::Eip8141(_) => {
-                Err(ValueError::new(tx, "frame transactions have no outer signature"))
+                Err(ValueError::new_static(tx, "frame transactions have no outer signature"))
             }
         }
     }

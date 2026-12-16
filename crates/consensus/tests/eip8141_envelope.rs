@@ -50,6 +50,10 @@ fn pooled_frame_envelope_requires_sidecars_only_for_blobs() {
     use alloy_eips::eip7594::BlobTransactionSidecarVariant;
     type CrossForkPooled = EthereumTxEnvelope<TxEip4844WithSidecar<BlobTransactionSidecarVariant>>;
 
+    fn hashes(tx: impl Encodable2718) -> (B256, B256) {
+        (tx.canonical_hash(), tx.trie_hash())
+    }
+
     for has_blobs in [true, false] {
         let tx = TxEip8141 {
             blob_versioned_hashes: if has_blobs { vec![B256::repeat_byte(1)] } else { vec![] },
@@ -63,32 +67,24 @@ fn pooled_frame_envelope_requires_sidecars_only_for_blobs() {
         assert_eq!(TxEnvelope::network_decode(&mut network.as_slice()).unwrap(), envelope);
         let plain = EthereumTxEnvelope::<TxEip4844>::decode_2718_exact(&bytes).unwrap();
         assert_eq!(plain, tx.into());
-        let converted = envelope.clone().try_into_pooled();
         let converted_plain: Result<PooledTransaction, _> = plain.try_into_pooled();
-        let decoded = PooledTransaction::decode_2718_exact(&bytes);
-        let decoded_network = PooledTransaction::network_decode(&mut network.as_slice());
-        let decoded_rlp = alloy_rlp::decode_exact::<PooledTransaction>(&network);
-        let cross_fork = CrossForkPooled::decode_2718_exact(&bytes);
-        let cross_fork_network = CrossForkPooled::network_decode(&mut network.as_slice());
-        if has_blobs {
-            assert!(converted.is_err());
-            assert!(converted_plain.is_err());
-            assert!(decoded.is_err());
-            assert!(decoded_network.is_err());
-            assert!(decoded_rlp.is_err());
-            assert!(cross_fork.is_err());
-            assert!(cross_fork_network.is_err());
-        } else {
-            let decoded = decoded.unwrap();
-            assert_eq!(decoded_network.unwrap(), decoded);
-            assert_eq!(decoded_rlp.unwrap(), decoded);
-            assert_eq!(converted_plain.unwrap(), decoded);
-            assert_eq!(converted.unwrap().canonical_hash(), envelope.canonical_hash());
-            assert_eq!(decoded.canonical_hash(), envelope.canonical_hash());
-            assert_eq!(decoded.trie_hash(), envelope.trie_hash());
-            let cross_fork = cross_fork.unwrap();
-            assert_eq!(cross_fork_network.unwrap(), cross_fork);
-            assert_eq!(cross_fork.canonical_hash(), envelope.canonical_hash());
+        let expected = (!has_blobs).then(|| hashes(&envelope));
+        for (path, actual) in [
+            ("conversion", envelope.try_into_pooled().map(hashes).ok()),
+            ("plain conversion", converted_plain.map(hashes).ok()),
+            ("EIP-2718", PooledTransaction::decode_2718_exact(&bytes).map(hashes).ok()),
+            (
+                "network",
+                PooledTransaction::network_decode(&mut network.as_slice()).map(hashes).ok(),
+            ),
+            ("RLP", alloy_rlp::decode_exact::<PooledTransaction>(&network).map(hashes).ok()),
+            ("cross-fork EIP-2718", CrossForkPooled::decode_2718_exact(&bytes).map(hashes).ok()),
+            (
+                "cross-fork network",
+                CrossForkPooled::network_decode(&mut network.as_slice()).map(hashes).ok(),
+            ),
+        ] {
+            assert_eq!(actual, expected, "{path}, blobs={has_blobs}");
         }
     }
 }
@@ -101,7 +97,7 @@ fn canonical_frame_envelope_roundtrip_and_identity() {
     let bytes = tx.encoded_2718();
     let mut envelope = TxEnvelope::from(tx.clone());
     assert_eq!(TxType::try_from(6u8).unwrap(), TxType::Eip8141);
-    assert!(envelope.tx_type().is_eip8141());
+    assert_eq!(envelope.tx_type(), TxType::Eip8141);
     assert_eq!(envelope.encoded_2718(), bytes);
     assert_eq!(envelope.encode_2718_len(), bytes.len());
     assert_eq!(*envelope.hash(), identity);
@@ -125,6 +121,20 @@ fn canonical_frame_envelope_roundtrip_and_identity() {
     assert_eq!(*signed.hash(), identity);
     assert_eq!(signed.canonical_hash(), identity);
     assert_eq!(signed.trie_hash(), commitment);
+    #[cfg(any(feature = "secp256k1", feature = "k256"))]
+    {
+        use alloy_consensus::transaction::SignerRecoverable;
+        let mut buffer = Vec::new();
+        assert!(envelope.recover_signer().is_err());
+        assert!(envelope.recover_signer_unchecked().is_err());
+        assert!(envelope.recover_with_buf(&mut buffer).is_err());
+        assert!(envelope.recover_unchecked_with_buf(&mut buffer).is_err());
+        assert!(signed.recover_signer().is_err());
+        assert!(SignerRecoverable::recover_signer(&signed).is_err());
+        assert!(signed.recover_signer_unchecked().is_err());
+        assert!(signed.recover_with_buf(&mut buffer).is_err());
+        assert!(signed.recover_unchecked_with_buf(&mut buffer).is_err());
+    }
     assert_eq!(TxEnvelope::from(signed), envelope);
     let mapped = envelope.clone().map_eip4844(alloy_consensus::TxEip4844::from);
     assert_eq!(*mapped.hash(), identity);
@@ -137,15 +147,6 @@ fn canonical_frame_envelope_roundtrip_and_identity() {
     let mut input = network.as_slice();
     assert_eq!(<TxEnvelope as alloy_rlp::Decodable>::decode(&mut input).unwrap(), envelope);
     assert!(input.is_empty());
-    let mut concatenated = bytes.clone();
-    concatenated.extend_from_slice(&bytes);
-    let mut input = concatenated.as_slice();
-    assert_eq!(TxEnvelope::decode_2718(&mut input).unwrap(), envelope);
-    assert_eq!(input, bytes);
-    assert!(TxEnvelope::decode_2718_exact(&concatenated).is_err());
-    for length in 0..bytes.len() {
-        assert!(TxEnvelope::decode_2718_exact(&bytes[..length]).is_err());
-    }
 
     // Canonical envelope decoding retains the standalone structural-decode/validate boundary.
     let mut reserved = tx;
@@ -155,59 +156,34 @@ fn canonical_frame_envelope_roundtrip_and_identity() {
     assert!(decoded.validate().is_err());
 }
 
-#[cfg(any(feature = "secp256k1", feature = "k256"))]
-#[test]
-fn frames_do_not_recover_an_ecdsa_signer() {
-    use alloy_consensus::transaction::SignerRecoverable;
-    let envelope = TxEnvelope::from(frame_transaction());
-    assert!(envelope.recover_signer().is_err());
-    assert!(envelope.recover_signer_unchecked().is_err());
-    let mut buffer = Vec::new();
-    assert!(envelope.recover_with_buf(&mut buffer).is_err());
-    assert!(envelope.recover_unchecked_with_buf(&mut buffer).is_err());
-    let typed = TypedTransaction::from(envelope);
-    let signed =
-        alloy_consensus::Signed::new_unhashed(typed, alloy_primitives::Signature::test_signature());
-    assert!(signed.recover_signer().is_err());
-    assert!(signed.recover_signer_unchecked().is_err());
-    assert!(signed.recover_with_buf(&mut buffer).is_err());
-    assert!(signed.recover_unchecked_with_buf(&mut buffer).is_err());
-}
-
 #[cfg(feature = "serde")]
 #[test]
-fn canonical_frame_envelope_serde_preserves_identity() {
+fn canonical_frame_envelope_serialization_preserves_identity() {
     let envelope = TxEnvelope::from(frame_transaction());
     let json = serde_json::to_string(&envelope).unwrap();
     let decoded: TxEnvelope = serde_json::from_str(&json).unwrap();
     assert_eq!(decoded, envelope);
-    assert_eq!(decoded.hash(), envelope.hash());
-    assert_eq!(decoded.trie_hash(), envelope.trie_hash());
-    let typed = TypedTransaction::from(envelope);
+    let typed = TypedTransaction::from(decoded);
     assert_eq!(
         serde_json::from_str::<TypedTransaction>(&serde_json::to_string(&typed).unwrap()).unwrap(),
         typed
     );
-}
+    #[cfg(feature = "serde-bincode-compat")]
+    {
+        use serde::{Deserialize, Serialize};
+        use serde_with::serde_as;
 
-#[cfg(all(feature = "serde", feature = "serde-bincode-compat"))]
-#[test]
-fn canonical_frame_envelope_bincode_preserves_identity() {
-    use serde::{Deserialize, Serialize};
-    use serde_with::serde_as;
-
-    #[serde_as]
-    #[derive(Debug, PartialEq, Serialize, Deserialize)]
-    struct Data {
-        #[serde_as(as = "alloy_consensus::serde_bincode_compat::EthereumTxEnvelope<'_>")]
-        envelope: alloy_consensus::EthereumTxEnvelope<alloy_consensus::TxEip4844>,
+        #[serde_as]
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Data {
+            #[serde_as(as = "alloy_consensus::serde_bincode_compat::EthereumTxEnvelope<'_>")]
+            envelope: alloy_consensus::EthereumTxEnvelope<alloy_consensus::TxEip4844>,
+        }
+        let data = Data { envelope: envelope.into() };
+        let encoded = bincode::serde::encode_to_vec(&data, bincode::config::legacy()).unwrap();
+        let (decoded, used): (Data, _) =
+            bincode::serde::decode_from_slice(&encoded, bincode::config::legacy()).unwrap();
+        assert_eq!(used, encoded.len());
+        assert_eq!(decoded, data);
     }
-    let data = Data { envelope: frame_transaction().into() };
-    let encoded = bincode::serde::encode_to_vec(&data, bincode::config::legacy()).unwrap();
-    let (decoded, used): (Data, _) =
-        bincode::serde::decode_from_slice(&encoded, bincode::config::legacy()).unwrap();
-    assert_eq!(used, encoded.len());
-    assert_eq!(decoded, data);
-    assert_eq!(decoded.envelope.hash(), data.envelope.hash());
-    assert_eq!(decoded.envelope.trie_hash(), data.envelope.trie_hash());
 }

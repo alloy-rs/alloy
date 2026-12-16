@@ -41,12 +41,6 @@ impl TxType {
         matches!(self, Self::Eip7702)
     }
 
-    /// Returns true if the transaction type is EIP-8141.
-    #[inline]
-    pub const fn is_eip8141(&self) -> bool {
-        matches!(self, Self::Eip8141)
-    }
-
     /// Returns true if the transaction type has dynamic fee.
     #[inline]
     pub const fn is_dynamic_fee(&self) -> bool {
