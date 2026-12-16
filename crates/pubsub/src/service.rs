@@ -1,7 +1,7 @@
 use crate::{
     handle::ConnectionHandle,
     ix::PubSubInstruction,
-    managers::{InFlight, RequestManager, SubscriptionManager},
+    managers::{InFlight, RequestManager, SubResponse, SubscriptionManager},
     PubSubConnect, PubSubFrontend, RawSubscription,
 };
 use alloy_json_rpc::{PubSubItem, Request, Response, ResponsePayload, RpcError, SubId};
@@ -172,7 +172,24 @@ impl<T: PubSubConnect> PubSubService<T> {
     fn handle_item(&mut self, item: PubSubItem) -> TransportResult<()> {
         match item {
             PubSubItem::Response(resp) => match self.in_flights.handle_response(resp) {
-                Some((server_id, in_flight)) => self.handle_sub_response(in_flight, server_id),
+                Some(SubResponse::Created(server_id, in_flight)) => {
+                    self.handle_sub_response(in_flight, server_id)
+                }
+                Some(SubResponse::Failed { local_id, error }) => {
+                    // A subscription without a server ID has nothing upstream after a failed
+                    // resubscription, so its stream would neither yield nor end. Close it, so
+                    // that its consumers can resubscribe.
+                    if self.subs.contains(&local_id) && self.subs.server_id_for(&local_id).is_none()
+                    {
+                        warn!(
+                            %local_id,
+                            ?error,
+                            "Closing subscription after failed resubscription"
+                        );
+                        self.subs.remove_sub(local_id);
+                    }
+                    Ok(())
+                }
                 None => Ok(()),
             },
             PubSubItem::Notification(notification) => {

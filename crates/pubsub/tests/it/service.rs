@@ -12,6 +12,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio::sync::broadcast::error::RecvError;
 
 const MAX_RETRIES: u32 = 3;
 
@@ -55,6 +56,12 @@ impl Backend {
 
     fn respond(&self, id: u64, result: Value) {
         self.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+    }
+
+    fn respond_err(&self, id: u64, code: i64, message: &str) {
+        self.send(
+            json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }),
+        );
     }
 
     fn notify(&self, server_id: &str, result: Value) {
@@ -166,6 +173,44 @@ async fn unacknowledged_resubscription_is_sent_once_per_backend() {
     third.respond(1, json!("0xbbb"));
     third.notify("0xbbb", json!(1));
     assert_eq!(within(sub.recv()).await.unwrap().get(), "1");
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejected_resubscription_closes_subscription() {
+    let (frontend, _, [mut first, mut second]) = spawn_service().await;
+    let local_id = subscribe(&frontend, &mut first, 1, json!(["newHeads"]), "0xaaa").await;
+    let mut sub = frontend.get_subscription(local_id).await.unwrap();
+
+    first.close();
+    assert_eq!(second.recv().await["method"], "eth_subscribe");
+    second.respond_err(1, -32600, "rejected");
+
+    assert_eq!(within(sub.recv()).await.unwrap_err(), RecvError::Closed);
+    assert!(frontend.get_subscription(local_id).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_unawaited_subscribe_keeps_live_subscription() {
+    let (frontend, _, [mut backend]) = spawn_service().await;
+    let local_id = subscribe(&frontend, &mut backend, 1, json!(["newHeads"]), "0xaaa").await;
+    let mut sub = frontend.get_subscription(local_id).await.unwrap();
+
+    // The same subscribe, whose caller stops waiting, fails. The subscription keeps its server ID.
+    let abandoned = tokio::spawn(frontend.send(request("eth_subscribe", 2, json!(["newHeads"]))));
+    assert_eq!(backend.recv().await["id"], 2);
+    abandoned.abort();
+    assert!(within(abandoned).await.unwrap_err().is_cancelled());
+    backend.respond_err(2, -32600, "rejected");
+
+    // The service has handled the error once it handled the response that follows it.
+    let resp = tokio::spawn(frontend.send(request("eth_blockNumber", 3, json!([]))));
+    assert_eq!(backend.recv().await["method"], "eth_blockNumber");
+    backend.respond(3, json!("0x10"));
+    within(resp).await.unwrap().unwrap();
+
+    backend.notify("0xaaa", json!(1));
+    assert_eq!(within(sub.recv()).await.unwrap().get(), "1");
+    assert!(frontend.get_subscription(local_id).await.unwrap().same_channel(&sub));
 }
 
 #[tokio::test(start_paused = true)]

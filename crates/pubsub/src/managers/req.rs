@@ -1,5 +1,5 @@
 use crate::managers::InFlight;
-use alloy_json_rpc::{Id, Response, SubId};
+use alloy_json_rpc::{ErrorPayload, Id, Response, SubId};
 use alloy_primitives::{map::HashMap, B256};
 use alloy_transport::{TransportErrorKind, TransportResult};
 use serde_json::value::RawValue;
@@ -58,12 +58,20 @@ impl RequestManager {
     ///
     /// If the request created a new subscription, this function returns the
     /// subscription ID and the in-flight request for conversion to an
-    /// `ActiveSubscription`.
-    pub(crate) fn handle_response(&mut self, resp: Response) -> Option<(SubId, InFlight)> {
-        if let Some((in_flight, _)) = self.reqs.remove(&resp.id) {
-            return in_flight.fulfill(resp);
+    /// `ActiveSubscription`. If a subscribe request that nobody waits for
+    /// failed, this function returns its local ID.
+    pub(crate) fn handle_response(&mut self, resp: Response) -> Option<SubResponse> {
+        let (in_flight, _) = self.reqs.remove(&resp.id)?;
+
+        // The error is lost in `fulfill` when there is no waiter.
+        let no_waiter = in_flight.is_subscription() && in_flight.tx.is_closed();
+        let unawaited =
+            no_waiter.then(|| (in_flight.request.params_hash(), resp.payload.as_error().cloned()));
+
+        match in_flight.fulfill(resp) {
+            Some((server_id, in_flight)) => Some(SubResponse::Created(server_id, in_flight)),
+            None => unawaited.map(|(local_id, error)| SubResponse::Failed { local_id, error }),
         }
-        None
     }
 
     /// Re-issue each in-flight request through `dispatch`, bumping its reconnect
@@ -102,6 +110,20 @@ impl RequestManager {
 
         result
     }
+}
+
+/// The outcome of a response that concerns a subscription.
+#[derive(Debug)]
+pub(crate) enum SubResponse {
+    /// The request created a subscription with this server ID.
+    Created(SubId, InFlight),
+    /// A subscribe request that nobody waits for failed.
+    Failed {
+        /// The local ID of the subscription that the request belongs to.
+        local_id: B256,
+        /// The error that the server responded with, if any.
+        error: Option<ErrorPayload>,
+    },
 }
 
 #[cfg(test)]
