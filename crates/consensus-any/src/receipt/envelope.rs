@@ -46,7 +46,11 @@ impl<'de, T: serde::Deserialize<'de> + Clone> serde::Deserialize<'de> for AnyRec
             #[serde(rename = "type", with = "alloy_serde::quantity")]
             ty: u8,
             #[serde(flatten)]
-            receipt: ReceiptWithBloom<Receipt<T>>,
+            status: Option<Eip658Value>,
+            #[serde(with = "alloy_serde::quantity")]
+            cumulative_gas_used: u64,
+            logs: Option<Vec<T>>,
+            logs_bloom: Option<Bloom>,
             payer: Option<alloy_primitives::Address>,
             frame_receipts: Option<Vec<alloy_consensus::RpcFrameReceipt<T>>>,
         }
@@ -60,17 +64,29 @@ impl<'de, T: serde::Deserialize<'de> + Clone> serde::Deserialize<'de> for AnyRec
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(serde::de::Error::custom)?;
             let payload = alloy_eips::eip8141::FrameReceiptPayload {
-                cumulative_gas_used: fields.receipt.receipt.cumulative_gas_used,
+                cumulative_gas_used: fields.cumulative_gas_used,
                 payer: fields.payer.ok_or_else(|| serde::de::Error::missing_field("payer"))?,
                 frame_receipts,
             };
             return Ok(Self::Ethereum(ReceiptEnvelope::Eip8141(payload.into())));
         }
+        let receipt = ReceiptWithBloom {
+            receipt: Receipt {
+                status: fields
+                    .status
+                    .ok_or_else(|| serde::de::Error::missing_field("status or root"))?,
+                cumulative_gas_used: fields.cumulative_gas_used,
+                logs: fields.logs.ok_or_else(|| serde::de::Error::missing_field("logs"))?,
+            },
+            logs_bloom: fields
+                .logs_bloom
+                .ok_or_else(|| serde::de::Error::missing_field("logsBloom"))?,
+        };
         match TxType::try_from(fields.ty) {
-            Ok(ty) => ReceiptEnvelope::from_typed(ty, fields.receipt)
+            Ok(ty) => ReceiptEnvelope::from_typed(ty, receipt)
                 .map(Self::Ethereum)
                 .map_err(|_| serde::de::Error::custom("frame receipt requires a frame payload")),
-            Err(_) => Ok(Self::Other { inner: fields.receipt, r#type: fields.ty }),
+            Err(_) => Ok(Self::Other { inner: receipt, r#type: fields.ty }),
         }
     }
 }
@@ -293,6 +309,24 @@ mod tests {
             AnyReceiptEnvelope::network_decode(&mut tagged_network.as_slice()),
             Err(Eip2718Error::UnexpectedType(0))
         ));
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn conventional_json_still_requires_aggregate_fields() {
+        for ty in [0u8, 0x7e] {
+            let json = serde_json::to_value(envelope(ty)).unwrap();
+            for field in ["status", "logs", "logsBloom"] {
+                let mut missing = json.clone();
+                missing.as_object_mut().unwrap().remove(field);
+                assert!(serde_json::from_value::<AnyReceiptEnvelope>(missing).is_err());
+            }
+            let mut historical = json;
+            historical.as_object_mut().unwrap().remove("status");
+            historical["root"] = alloy_primitives::B256::repeat_byte(1).to_string().into();
+            let parsed: AnyReceiptEnvelope = serde_json::from_value(historical.clone()).unwrap();
+            assert_eq!(serde_json::to_value(parsed).unwrap(), historical);
+        }
     }
 
     #[test]

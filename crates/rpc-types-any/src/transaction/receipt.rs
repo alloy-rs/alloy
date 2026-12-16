@@ -89,7 +89,7 @@ impl AnyTransactionReceipt {
 
     /// Returns the effective gas price.
     #[inline]
-    pub const fn effective_gas_price(&self) -> u128 {
+    pub const fn effective_gas_price(&self) -> alloy_primitives::U256 {
         self.0.inner.effective_gas_price
     }
 
@@ -243,7 +243,7 @@ impl ReceiptResponse for AnyTransactionReceipt {
         self.0.inner.gas_used
     }
 
-    fn effective_gas_price(&self) -> u128 {
+    fn effective_gas_price(&self) -> alloy_primitives::U256 {
         self.0.inner.effective_gas_price
     }
 
@@ -415,13 +415,13 @@ mod test {
     fn frame_receipt_rpc_roundtrip_preserves_payer_frames_and_metadata() {
         let mut json = serde_json::json!({
             "type": "0x6",
-            "status": "0x0",
+            "status": "0x1",
             "cumulativeGasUsed": "0x2a",
             "logs": [],
             "logsBloom": alloy_primitives::Bloom::ZERO,
             "payer": "0x1111111111111111111111111111111111111111",
             "frameReceipts": [{
-                "status": "0x2",
+                "status": "0x1",
                 "gasUsed": "0x16",
                 "executionGasUsed": "0x15",
                 "stateGasUsed": "0x1",
@@ -437,14 +437,55 @@ mod test {
             "to": null,
             "contractAddress": null,
         });
+        let log = alloy_rpc_types_eth::Log::default();
+        json["logsBloom"] =
+            serde_json::to_value(alloy_primitives::logs_bloom([&log.inner])).unwrap();
+        let logs = serde_json::to_value([log]).unwrap();
+        json["logs"] = logs.clone();
+        json["frameReceipts"][0]["logs"] = logs;
         let rpc: TransactionReceipt = serde_json::from_value(json.clone()).unwrap();
         let any: AnyTransactionReceipt = serde_json::from_str(&json.to_string()).unwrap();
-        assert!(!rpc.status());
-        assert!(!any.0.inner.status());
+        assert!(rpc.status());
+        assert!(any.0.inner.status());
         assert_eq!(serde_json::to_value(&rpc).unwrap(), json);
         assert_eq!(serde_json::to_value(&any).unwrap(), json);
         assert_eq!(any.0.inner.inner, AnyReceiptEnvelope::from(rpc.inner));
         assert_eq!(any.0.inner.transaction_hash, alloy_primitives::B256::repeat_byte(2));
+
+        for price in [
+            alloy_primitives::U256::from(u128::MAX),
+            alloy_primitives::U256::from(1) << 128,
+            alloy_primitives::U256::MAX,
+        ] {
+            json["effectiveGasPrice"] = format!("{price:#x}").into();
+            let rpc: TransactionReceipt = serde_json::from_value(json.clone()).unwrap();
+            let any: AnyTransactionReceipt = serde_json::from_str(&json.to_string()).unwrap();
+            assert_eq!(rpc.effective_gas_price(), price);
+            assert_eq!(any.effective_gas_price(), price);
+            let cost = price.saturating_mul(alloy_primitives::U256::from(22));
+            assert_eq!(rpc.cost(), cost);
+            assert_eq!(any.cost(), cost);
+            assert_eq!(WithOtherFields::new(rpc.clone()).effective_gas_price(), price);
+            assert_eq!(serde_json::to_value(&rpc).unwrap(), json);
+            assert_eq!(serde_json::to_value(&any).unwrap(), json);
+            let mut alias = json.clone();
+            let price = alias.as_object_mut().unwrap().remove("effectiveGasPrice").unwrap();
+            alias["gasPrice"] = price;
+            assert_eq!(serde_json::from_value::<TransactionReceipt>(alias.clone()).unwrap(), rpc);
+            assert_eq!(
+                serde_json::from_value::<AnyTransactionReceipt>(alias).unwrap().0.inner,
+                any.0.inner
+            );
+        }
+
+        let mut minimal = json.clone();
+        for field in ["status", "logs", "logsBloom"] {
+            minimal.as_object_mut().unwrap().remove(field);
+        }
+        let rpc: TransactionReceipt = serde_json::from_value(minimal.clone()).unwrap();
+        let any: AnyTransactionReceipt = serde_json::from_str(&minimal.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(rpc).unwrap(), json);
+        assert_eq!(serde_json::to_value(any).unwrap(), json);
 
         json["frameReceipts"][0]["gasUsed"] = "0x17".into();
         assert!(serde_json::from_value::<TransactionReceipt>(json.clone()).is_err());

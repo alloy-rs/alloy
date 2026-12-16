@@ -45,6 +45,11 @@ impl<T> FrameReceiptEnvelope<T> {
         &self.payload
     }
 
+    /// Sets cumulative gas without changing frame receipts or cached logs.
+    pub const fn set_cumulative_gas_used(&mut self, cumulative_gas_used: u64) {
+        self.payload.cumulative_gas_used = cumulative_gas_used;
+    }
+
     /// Returns the logs of all frames in frame execution order.
     pub const fn logs(&self) -> &[T] {
         self.logs.as_slice()
@@ -316,6 +321,15 @@ mod tests {
 
         let decoded = FrameReceiptEnvelope::<Log>::decode(&mut encoded.as_slice()).unwrap();
         assert_eq!(decoded, envelope);
+
+        let mut updated = decoded;
+        let cached_logs = updated.logs().as_ptr();
+        updated.set_cumulative_gas_used(43);
+        let mut expected = payload;
+        expected.cumulative_gas_used = 43;
+        assert_eq!(updated.payload(), &expected);
+        assert_eq!(updated.logs().as_ptr(), cached_logs);
+        assert_eq!(alloy_rlp::encode(&updated), alloy_rlp::encode(&expected));
     }
 
     #[test]
