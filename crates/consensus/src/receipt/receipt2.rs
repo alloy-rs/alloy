@@ -1,4 +1,5 @@
 use crate::{
+    error::ValueError,
     proofs::ordered_trie_root_with_encoder,
     receipt::{
         Eip2718DecodableReceipt, Eip2718EncodableReceipt, Eip658Value, RlpDecodableReceipt,
@@ -274,18 +275,26 @@ impl<T: TxTy> InMemorySize for EthereumReceipt<T> {
     }
 }
 
-impl<T> From<ReceiptEnvelope<T>> for EthereumReceipt<TxType>
+impl<T> TryFrom<ReceiptEnvelope<T>> for EthereumReceipt<TxType>
 where
     T: Into<Log>,
 {
-    fn from(value: ReceiptEnvelope<T>) -> Self {
+    type Error = ValueError<ReceiptEnvelope<T>>;
+
+    fn try_from(value: ReceiptEnvelope<T>) -> Result<Self, Self::Error> {
+        if matches!(value, ReceiptEnvelope::Eip8141(_)) {
+            return Err(ValueError::new_static(
+                value,
+                "EIP-8141 receipts cannot be represented by EthereumReceipt",
+            ));
+        }
         let value = value.into_primitives_receipt();
-        Self {
+        Ok(Self {
             tx_type: value.tx_type(),
             success: value.is_success(),
             cumulative_gas_used: value.cumulative_gas_used(),
             logs: value.into_logs(),
-        }
+        })
     }
 }
 
@@ -520,5 +529,33 @@ mod tests {
             &mut network_framed(&rlp_zero_tagged).as_slice()
         )
         .is_err());
+    }
+    #[test]
+    fn ethereum_receipt_conversions_reject_frame_receipts() {
+        let envelope = ReceiptEnvelope::<Log>::Eip8141(
+            alloy_eips::eip8141::FrameReceiptPayload::default().into(),
+        );
+        assert!(EthereumReceipt::try_from(envelope).is_err());
+
+        let receipt = EthereumReceipt {
+            tx_type: TxType::Eip8141,
+            success: true,
+            cumulative_gas_used: 0,
+            logs: Vec::<Log>::new(),
+        };
+        assert!(ReceiptEnvelope::try_from(receipt).is_err());
+    }
+
+    #[test]
+    fn ethereum_receipt_standard_conversion_roundtrip() {
+        let receipt = EthereumReceipt {
+            tx_type: TxType::Eip1559,
+            success: true,
+            cumulative_gas_used: 21_000,
+            logs: Vec::<Log>::new(),
+        };
+
+        let envelope = ReceiptEnvelope::try_from(receipt.clone()).unwrap();
+        assert_eq!(EthereumReceipt::try_from(envelope).unwrap(), receipt);
     }
 }

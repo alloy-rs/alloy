@@ -187,6 +187,42 @@ where
     }
 }
 
+/// Per-frame fields in the JSON representation of an EIP-8141 receipt.
+#[cfg(feature = "serde")]
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcFrameReceipt<T> {
+    #[serde(with = "alloy_serde::quantity")]
+    status: u8,
+    #[serde(with = "alloy_serde::quantity")]
+    gas_used: u64,
+    #[serde(with = "alloy_serde::quantity")]
+    execution_gas_used: u64,
+    #[serde(with = "alloy_serde::quantity")]
+    state_gas_used: u64,
+    logs: Vec<T>,
+}
+
+#[cfg(feature = "serde")]
+impl<T> TryFrom<RpcFrameReceipt<T>> for FrameReceipt<T> {
+    type Error = &'static str;
+
+    fn try_from(receipt: RpcFrameReceipt<T>) -> Result<Self, Self::Error> {
+        let RpcFrameReceipt { status, gas_used, execution_gas_used, state_gas_used, logs } =
+            receipt;
+        let status =
+            FrameStatus::try_from_u8(status).ok_or("invalid EIP-8141 frame receipt status")?;
+        if execution_gas_used.checked_add(state_gas_used) != Some(gas_used) {
+            return Err("inconsistent frame gas used");
+        }
+        Ok(Self {
+            status,
+            gas_used: FrameGasUsed { execution: execution_gas_used, state: state_gas_used },
+            logs,
+        })
+    }
+}
+
 #[cfg(feature = "serde")]
 impl<'de, T> serde::Deserialize<'de> for FrameReceiptEnvelope<T>
 where
@@ -195,44 +231,20 @@ where
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase")]
-        struct FrameReceiptHelper<T> {
-            status: FrameStatus,
-            #[serde(with = "alloy_serde::quantity")]
-            gas_used: u64,
-            #[serde(with = "alloy_serde::quantity")]
-            execution_gas_used: u64,
-            #[serde(with = "alloy_serde::quantity")]
-            state_gas_used: u64,
-            logs: Vec<T>,
-        }
-
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase")]
         struct Helper<T> {
             #[serde(with = "alloy_serde::quantity")]
             cumulative_gas_used: u64,
             payer: Address,
-            frame_receipts: Vec<FrameReceiptHelper<T>>,
+            frame_receipts: Vec<RpcFrameReceipt<T>>,
         }
 
         let Helper { cumulative_gas_used, payer, frame_receipts } =
             Helper::<T>::deserialize(deserializer)?;
         let frame_receipts = frame_receipts
             .into_iter()
-            .map(|receipt| {
-                let FrameReceiptHelper {
-                    status,
-                    gas_used,
-                    execution_gas_used: execution,
-                    state_gas_used: state,
-                    logs,
-                } = receipt;
-                if gas_used != execution.saturating_add(state) {
-                    return Err(serde::de::Error::custom("inconsistent frame gas used"));
-                }
-                Ok(FrameReceipt { status, gas_used: FrameGasUsed { execution, state }, logs })
-            })
-            .collect::<Result<_, D::Error>>()?;
+            .map(TryInto::try_into)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(serde::de::Error::custom)?;
 
         Ok(FrameReceiptPayload { cumulative_gas_used, payer, frame_receipts }.into())
     }
@@ -434,6 +446,10 @@ mod tests {
         assert_eq!(err.to_string(), "inconsistent frame gas used");
 
         serde_json::from_value::<FrameReceiptEnvelope>(receipt("0x3", "0x3")).unwrap_err();
+        let mut overflow = receipt("0x1", "0xffffffffffffffff");
+        overflow["frameReceipts"][0]["executionGasUsed"] = "0xffffffffffffffff".into();
+        overflow["frameReceipts"][0]["stateGasUsed"] = "0x1".into();
+        assert!(serde_json::from_value::<FrameReceiptEnvelope>(overflow).is_err());
     }
 
     #[cfg(feature = "borsh")]
