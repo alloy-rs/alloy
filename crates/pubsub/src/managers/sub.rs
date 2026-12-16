@@ -113,8 +113,7 @@ impl SubscriptionManager {
 
     /// Remove a subscription by its local_id.
     pub(crate) fn remove_sub(&mut self, local_id: B256) {
-        let _ = self.local_to_sub.remove_by_left(&local_id);
-        let _ = self.local_to_server.remove_by_left(&local_id);
+        self.close_sub(local_id);
         let _ = self.holders.remove(&local_id);
     }
 
@@ -123,6 +122,10 @@ impl SubscriptionManager {
     /// The holders have not released the subscription yet, and a new subscription with the same
     /// params shares the local ID. Resetting the holders would let a holder of the closed
     /// subscription release the new one.
+    ///
+    /// Holders are counted, not identified. A holder that resubscribes without releasing the
+    /// closed subscription is counted twice, so a single unsubscribe no longer cancels the new
+    /// subscription on the server, which keeps it until the connection closes.
     pub(crate) fn close_sub(&mut self, local_id: B256) {
         let _ = self.local_to_sub.remove_by_left(&local_id);
         let _ = self.local_to_server.remove_by_left(&local_id);
