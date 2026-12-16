@@ -454,7 +454,7 @@ impl<T: TransactionTrait> TransactionTrait for Transaction<T> {
 
 impl<T: TransactionTrait + Encodable2718> TransactionResponse for Transaction<T> {
     fn tx_hash(&self) -> B256 {
-        self.inner.trie_hash()
+        self.inner.canonical_hash()
     }
 
     fn block_hash(&self) -> Option<BlockHash> {
@@ -601,6 +601,8 @@ mod tests {
         tx.fees.max_fee = (U256::from(u128::MAX) + U256::from(1)) * U256::from(tx.gas_limit());
         tx.fees.max_priority_fee_per_gas = U256::MAX;
         let expected = tx.effective_gas_price(Some(1));
+        let expected_hash = tx.tx_hash();
+        assert_ne!(tx.trie_hash(), expected_hash);
         assert_eq!(tx.effective_tip_per_gas(1), Some(u128::MAX));
         let rpc = Transaction::from_transaction(
             Recovered::new_unchecked(tx, Address::ZERO),
@@ -609,6 +611,7 @@ mod tests {
         assert_eq!(rpc.effective_gas_price, Some(expected));
         assert_eq!(expected, u128::MAX);
         assert_eq!(rpc.effective_tip_per_gas(1), Some(u128::MAX));
+        assert_eq!(rpc.tx_hash(), expected_hash);
     }
 
     #[test]

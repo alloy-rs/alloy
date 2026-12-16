@@ -183,6 +183,13 @@ where
             Self::Other(tx) => tx.trie_hash(),
         }
     }
+
+    fn canonical_hash(&self) -> B256 {
+        match self {
+            Self::BuiltIn(envelope) => envelope.canonical_hash(),
+            Self::Other(tx) => tx.canonical_hash(),
+        }
+    }
 }
 
 impl<B, T> Encodable for Extended<B, T>

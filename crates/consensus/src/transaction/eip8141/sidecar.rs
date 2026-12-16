@@ -131,6 +131,10 @@ impl<T: Encodable7594 + Send + Sync> Encodable2718 for TxEip8141Variant<T> {
     }
 
     fn trie_hash(&self) -> B256 {
+        self.tx().trie_hash()
+    }
+
+    fn canonical_hash(&self) -> B256 {
         self.tx().tx_hash()
     }
 }
@@ -232,6 +236,10 @@ impl<T: Encodable7594 + Send + Sync> Encodable2718 for TxEip8141WithSidecar<T> {
     }
 
     fn trie_hash(&self) -> B256 {
+        self.tx.trie_hash()
+    }
+
+    fn canonical_hash(&self) -> B256 {
         self.tx.tx_hash()
     }
 }
