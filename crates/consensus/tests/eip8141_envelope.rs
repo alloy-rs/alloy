@@ -43,7 +43,7 @@ fn frame_transaction() -> TxEip8141 {
 }
 
 #[test]
-fn pooled_frame_envelope_decoding_rejects_frames() {
+fn pooled_frame_envelope_requires_sidecars_only_for_blobs() {
     use alloy_consensus::{
         transaction::PooledTransaction, EthereumTxEnvelope, TxEip4844, TxEip4844WithSidecar,
     };
@@ -52,10 +52,8 @@ fn pooled_frame_envelope_decoding_rejects_frames() {
 
     for has_blobs in [true, false] {
         let tx = TxEip8141 {
-            chain_id: 1,
-            frames: vec![Frame::default()],
             blob_versioned_hashes: if has_blobs { vec![B256::repeat_byte(1)] } else { vec![] },
-            ..Default::default()
+            ..frame_transaction()
         };
         tx.validate().unwrap();
         let envelope = TxEnvelope::from(tx.clone());
@@ -63,13 +61,35 @@ fn pooled_frame_envelope_decoding_rejects_frames() {
         let network = alloy_rlp::encode(&envelope);
         assert_eq!(TxEnvelope::decode_2718_exact(&bytes).unwrap(), envelope);
         assert_eq!(TxEnvelope::network_decode(&mut network.as_slice()).unwrap(), envelope);
-        assert_eq!(EthereumTxEnvelope::<TxEip4844>::decode_2718_exact(&bytes).unwrap(), tx.into());
-        assert!(envelope.try_into_pooled().is_err());
-        assert!(PooledTransaction::decode_2718_exact(&bytes).is_err());
-        assert!(PooledTransaction::network_decode(&mut network.as_slice()).is_err());
-        assert!(alloy_rlp::decode_exact::<PooledTransaction>(&network).is_err());
-        assert!(CrossForkPooled::decode_2718_exact(&bytes).is_err());
-        assert!(CrossForkPooled::network_decode(&mut network.as_slice()).is_err());
+        let plain = EthereumTxEnvelope::<TxEip4844>::decode_2718_exact(&bytes).unwrap();
+        assert_eq!(plain, tx.into());
+        let converted = envelope.clone().try_into_pooled();
+        let converted_plain: Result<PooledTransaction, _> = plain.try_into_pooled();
+        let decoded = PooledTransaction::decode_2718_exact(&bytes);
+        let decoded_network = PooledTransaction::network_decode(&mut network.as_slice());
+        let decoded_rlp = alloy_rlp::decode_exact::<PooledTransaction>(&network);
+        let cross_fork = CrossForkPooled::decode_2718_exact(&bytes);
+        let cross_fork_network = CrossForkPooled::network_decode(&mut network.as_slice());
+        if has_blobs {
+            assert!(converted.is_err());
+            assert!(converted_plain.is_err());
+            assert!(decoded.is_err());
+            assert!(decoded_network.is_err());
+            assert!(decoded_rlp.is_err());
+            assert!(cross_fork.is_err());
+            assert!(cross_fork_network.is_err());
+        } else {
+            let decoded = decoded.unwrap();
+            assert_eq!(decoded_network.unwrap(), decoded);
+            assert_eq!(decoded_rlp.unwrap(), decoded);
+            assert_eq!(converted_plain.unwrap(), decoded);
+            assert_eq!(converted.unwrap().canonical_hash(), envelope.canonical_hash());
+            assert_eq!(decoded.canonical_hash(), envelope.canonical_hash());
+            assert_eq!(decoded.trie_hash(), envelope.trie_hash());
+            let cross_fork = cross_fork.unwrap();
+            assert_eq!(cross_fork_network.unwrap(), cross_fork);
+            assert_eq!(cross_fork.canonical_hash(), envelope.canonical_hash());
+        }
     }
 }
 

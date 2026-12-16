@@ -28,7 +28,7 @@ impl<T: Encodable7594> EthereumTxEnvelope<TxEip4844Variant<T>> {
     /// Attempts to convert the envelope into the pooled variant.
     ///
     /// Returns an error if the envelope's variant is incompatible with the pooled format:
-    /// [`crate::TxEip4844`] without the sidecar.
+    /// [`crate::TxEip4844`] without its sidecar, or a blob-bearing [`TxEip8141`].
     pub fn try_into_pooled(
         self,
     ) -> Result<EthereumTxEnvelope<TxEip4844WithSidecar<T>>, ValueError<Self>> {
@@ -38,7 +38,10 @@ impl<T: Encodable7594> EthereumTxEnvelope<TxEip4844Variant<T>> {
             Self::Eip1559(tx) => Ok(tx.into()),
             Self::Eip4844(tx) => EthereumTxEnvelope::try_from(tx).map_err(ValueError::convert),
             Self::Eip7702(tx) => Ok(tx.into()),
-            tx @ Self::Eip8141(_) => Err(ValueError::new(tx, "frame pooling is not supported")),
+            Self::Eip8141(tx) if tx.blob_versioned_hashes.is_empty() => Ok(tx.into()),
+            tx @ Self::Eip8141(_) => {
+                Err(ValueError::new_static(tx, "pooled frame transaction requires a blob sidecar"))
+            }
         }
     }
 }
@@ -47,7 +50,7 @@ impl EthereumTxEnvelope<TxEip4844> {
     /// Attempts to convert the envelope into the pooled variant.
     ///
     /// Returns an error if the envelope's variant is incompatible with the pooled format:
-    /// [`crate::TxEip4844`] without the sidecar.
+    /// [`crate::TxEip4844`] without its sidecar, or a blob-bearing [`TxEip8141`].
     pub fn try_into_pooled<T>(
         self,
     ) -> Result<EthereumTxEnvelope<TxEip4844WithSidecar<T>>, ValueError<Self>> {
@@ -59,7 +62,10 @@ impl EthereumTxEnvelope<TxEip4844> {
                 Err(ValueError::new(tx.into(), "pooled transaction requires 4844 sidecar"))
             }
             Self::Eip7702(tx) => Ok(tx.into()),
-            tx @ Self::Eip8141(_) => Err(ValueError::new(tx, "frame pooling is not supported")),
+            Self::Eip8141(tx) if tx.blob_versioned_hashes.is_empty() => Ok(tx.into()),
+            tx @ Self::Eip8141(_) => {
+                Err(ValueError::new_static(tx, "pooled frame transaction requires a blob sidecar"))
+            }
         }
     }
 
@@ -525,12 +531,16 @@ impl<Eip4844: RlpEcdsaDecodableTx + Send + Sync> Decodable2718 for EthereumTxEnv
             TxType::Eip1559 => Signed::<TxEip1559>::typed_decode(ty, buf).map(Self::Eip1559),
             TxType::Eip4844 => Signed::<Eip4844>::typed_decode(ty, buf).map(Self::Eip4844),
             TxType::Eip7702 => Signed::<TxEip7702>::typed_decode(ty, buf).map(Self::Eip7702),
-            // Frame pooling needs its own network representation; canonical block decoding is
-            // available through TxEip4844 and TxEip4844Variant specializations.
-            TxType::Eip8141 if Eip4844::REQUIRES_BLOB_SIDECAR => {
-                Err(Eip2718Error::UnexpectedType(ty))
+            TxType::Eip8141 => {
+                let tx = TxEip8141::typed_decode(ty, buf)?;
+                if Eip4844::REQUIRES_BLOB_SIDECAR && !tx.blob_versioned_hashes.is_empty() {
+                    return Err(alloy_rlp::Error::Custom(
+                        "pooled frame transaction requires a blob sidecar",
+                    )
+                    .into());
+                }
+                Ok(tx.into())
             }
-            TxType::Eip8141 => Sealed::<TxEip8141>::typed_decode(ty, buf).map(Self::Eip8141),
         }
     }
 
