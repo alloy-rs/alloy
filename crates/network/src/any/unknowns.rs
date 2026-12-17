@@ -207,7 +207,9 @@ impl alloy_consensus::Transaction for UnknownTypedTransaction {
 
     #[inline]
     fn is_dynamic_fee(&self) -> bool {
-        self.fields.contains_key("maxFeePerGas") || self.fields.contains_key("maxFeePerBlobGas")
+        // A `null` fee field is treated as absent.
+        let is_set = |key| self.fields.get(key).is_some_and(|value| !value.is_null());
+        is_set("maxFeePerGas") || is_set("maxFeePerBlobGas")
     }
 
     #[inline]
@@ -527,6 +529,30 @@ mod tests {
         assert!(tx.is_dynamic_fee());
         assert_eq!(tx.max_fee_per_gas(), 5);
         assert_eq!(tx.effective_tip_per_gas(2), Some(1));
+    }
+
+    #[test]
+    fn null_dynamic_fee_fields_are_absent() {
+        // A `null` fee field is treated like a missing one, as a `null` `to` is.
+        let tx: UnknownTypedTransaction = serde_json::from_value(serde_json::json!({
+            "type": "0x7e",
+            "gasPrice": "0x3b9aca00",
+            "maxFeePerGas": null,
+            "maxPriorityFeePerGas": null,
+            "maxFeePerBlobGas": null,
+        }))
+        .unwrap();
+
+        assert!(!tx.is_dynamic_fee());
+        assert_eq!(tx.max_fee_per_gas(), 1_000_000_000);
+        assert_eq!(tx.max_priority_fee_per_gas(), None);
+        assert_eq!(tx.max_fee_per_blob_gas(), None);
+        assert_eq!(tx.effective_tip_per_gas(400_000_000), Some(600_000_000));
+
+        let request = TransactionRequest::from_transaction(tx);
+        assert_eq!(request.gas_price, Some(1_000_000_000));
+        assert_eq!(request.max_fee_per_gas, None);
+        assert_eq!(request.max_priority_fee_per_gas, None);
     }
 
     /// <https://github.com/alloy-rs/alloy/issues/2842>
