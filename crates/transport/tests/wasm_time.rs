@@ -41,6 +41,14 @@ async fn sleep_and_timeout() {
     assert!(elapsed >= Duration::from_millis(20) && elapsed < Duration::from_millis(500));
     sleep_until(start).await;
 
+    // Sleeps end strictly after their deadline. The browser clock is coarse, so a caller that
+    // re-sleeps until a deadline equal to `now` must yield instead of completing in place.
+    for _ in 0..100 {
+        let deadline = Instant::now();
+        sleep_until(deadline).await;
+        assert!(Instant::now() > deadline);
+    }
+
     assert_eq!(timeout(Duration::ZERO, ready(42)).await.unwrap(), 42);
     assert!(timeout(Duration::from_millis(5), pending::<()>()).await.is_err());
     assert_eq!(timeout(Duration::from_secs(1), async { 7 }).await.unwrap(), 7);
@@ -56,7 +64,9 @@ async fn sleep_and_timeout() {
 #[wasm_bindgen_test]
 async fn interval_schedule() {
     let period = Duration::from_millis(10);
-    assert!(interval(period).tick().now_or_never().is_some());
+    let start = Instant::now();
+    interval(period).tick().await;
+    assert!(start.elapsed() < period);
 
     let start = Instant::now() + period;
     let mut delayed = interval_at(start, period);

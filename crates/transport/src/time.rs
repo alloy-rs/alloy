@@ -160,11 +160,15 @@ mod browser {
         fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
             let this = self.get_mut();
             loop {
-                let remaining = this.deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
+                // Complete strictly after the deadline, as Tokio does. The browser clock is
+                // coarse, and a caller that re-sleeps until a deadline equal to `now` would
+                // otherwise spin without yielding until the clock ticks.
+                let now = Instant::now();
+                if now > this.deadline {
                     this.timer = None;
                     return Poll::Ready(());
                 }
+                let remaining = this.deadline.saturating_duration_since(now);
                 // A fired timer before the deadline ended a chunk or fired early: re-arm.
                 let timer = match this.timer.take() {
                     Some(timer) if !timer.shared.fired.load(Ordering::Acquire) => timer,
