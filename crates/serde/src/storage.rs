@@ -64,15 +64,20 @@ impl From<U256> for JsonStorageKey {
 impl FromStr for JsonStorageKey {
     type Err = ParseError;
 
+    /// Parses the key like [`Deserialize`]: hex digits with an optional `0x` prefix, at most 64
+    /// digits, where 63 or 64 digits give [`Hash`](Self::Hash).
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s.len() > 65 && !(s.len() == 66 && s.starts_with("0x")) {
+        let digits = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+        if digits.len() > 64 {
             return Err(ParseError::BaseConvertError(BaseConvertError::Overflow));
         }
-
-        if let Ok(hash) = B256::from_str(s) {
-            return Ok(Self::Hash(hash));
+        if let Some(c) = digits.chars().find(|c| !c.is_ascii_hexdigit()) {
+            return Err(ParseError::InvalidDigit(c));
         }
-        s.parse().map(Self::Number)
+        let mut padded = [b'0'; 64];
+        padded[64 - digits.len()..].copy_from_slice(digits.as_bytes());
+        let key = B256::from_hex(padded).expect("64 hex digits");
+        Ok(if digits.len() >= 63 { Self::Hash(key) } else { Self::Number(key.into()) })
     }
 }
 
@@ -104,18 +109,12 @@ impl<'de> Deserialize<'de> for JsonStorageKey {
             }
 
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                let digits = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")).unwrap_or(v);
-                if digits.len() > 64 {
-                    return Err(E::invalid_length(digits.len(), &self));
-                }
-                let mut padded = [b'0'; 64];
-                padded[64 - digits.len()..].copy_from_slice(digits.as_bytes());
-                let key = B256::from_hex(padded)
-                    .map_err(|_| E::invalid_value(de::Unexpected::Str(v), &self))?;
-                Ok(if digits.len() >= 63 {
-                    JsonStorageKey::Hash(key)
-                } else {
-                    JsonStorageKey::Number(key.into())
+                JsonStorageKey::from_str(v).map_err(|err| match err {
+                    ParseError::BaseConvertError(BaseConvertError::Overflow) => {
+                        let digits = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X"));
+                        E::invalid_length(digits.unwrap_or(v).len(), &self)
+                    }
+                    _ => E::invalid_value(de::Unexpected::Str(v), &self),
                 })
             }
         }
@@ -258,11 +257,11 @@ mod tests {
 
     #[test]
     fn test_from_str_length_boundaries() {
-        // 0x + 63 hex chars = 65 total — valid U256
+        // 0x + 63 hex chars = 65 total — full width, as when deserializing
         let key_63 = "0x".to_string() + &"f".repeat(63);
         let result = JsonStorageKey::from_str(&key_63);
-        assert!(result.is_ok(), "0x + 63 hex chars should be a valid U256 storage key");
-        assert!(matches!(result.unwrap(), JsonStorageKey::Number(_)));
+        assert!(result.is_ok(), "0x + 63 hex chars should be a valid B256 storage key");
+        assert!(matches!(result.unwrap(), JsonStorageKey::Hash(_)));
 
         // 0x + 64 hex chars = 66 total — valid B256
         let key_64 = "0x".to_string() + &"f".repeat(64);
@@ -283,6 +282,21 @@ mod tests {
         // 65 bare hex chars — overflow
         let bare_65 = "f".repeat(65);
         assert!(JsonStorageKey::from_str(&bare_65).is_err());
+    }
+
+    #[test]
+    fn test_from_str_matches_deserialize() {
+        let key_63 = "0x".to_string() + &"f".repeat(63);
+        let key_65 = "0x".to_string() + &"0".repeat(65);
+        for input in ["123", "ff", "0x", "0X1f", "0x_1", "0xzz", "", &key_63, &key_65] {
+            let deserialized = serde_json::from_value::<JsonStorageKey>(json!(input)).ok();
+            assert_eq!(JsonStorageKey::from_str(input).ok(), deserialized, "{input:?}");
+        }
+        // Digits are hex even without the `0x` prefix.
+        assert_eq!(
+            JsonStorageKey::from_str("123").unwrap(),
+            JsonStorageKey::Number(U256::from(0x123))
+        );
     }
 
     #[test]
