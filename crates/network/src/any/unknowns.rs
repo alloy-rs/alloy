@@ -161,8 +161,10 @@ impl alloy_consensus::Transaction for UnknownTypedTransaction {
         self.fields
             .get_deserialized::<U128>("maxFeePerGas")
             .and_then(Result::ok)
+            .map(|v| v.to())
+            // Legacy fee transactions only set `gasPrice`, which is also their fee cap.
+            .or_else(|| self.gas_price())
             .unwrap_or_default()
-            .to()
     }
 
     #[inline]
@@ -205,7 +207,9 @@ impl alloy_consensus::Transaction for UnknownTypedTransaction {
 
     #[inline]
     fn is_dynamic_fee(&self) -> bool {
-        self.fields.contains_key("maxFeePerGas") || self.fields.contains_key("maxFeePerBlobGas")
+        // A `null` fee field is treated as absent.
+        let is_set = |key| self.fields.get(key).is_some_and(|value| !value.is_null());
+        is_set("maxFeePerGas") || is_set("maxFeePerBlobGas")
     }
 
     #[inline]
@@ -315,6 +319,7 @@ impl alloy_consensus::Transaction for UnknownTxEnvelope {
 #[cfg(test)]
 mod tests {
     use alloy_consensus::Transaction;
+    use alloy_rpc_types_eth::TransactionRequest;
 
     use crate::{AnyRpcTransaction, AnyTxEnvelope};
 
@@ -482,6 +487,72 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&tx).unwrap()).unwrap();
 
         assert_eq!(tx, roundrip_tx);
+    }
+
+    #[test]
+    fn legacy_fee_falls_back_to_gas_price() {
+        let tx: AnyRpcTransaction = serde_json::from_value(serde_json::json!({
+            "type": "0x7e",
+            "hash": B256::ZERO,
+            "from": Address::ZERO,
+            "to": Address::ZERO,
+            "nonce": "0x1",
+            "gas": "0x5208",
+            "gasPrice": "0x3b9aca00",
+            "value": "0x0",
+            "input": "0x",
+        }))
+        .unwrap();
+
+        assert!(!tx.is_dynamic_fee());
+        assert_eq!(tx.max_priority_fee_per_gas(), None);
+        assert_eq!(tx.max_fee_per_gas(), 1_000_000_000);
+        assert_eq!(tx.effective_tip_per_gas(400_000_000), Some(600_000_000));
+        assert_eq!(tx.effective_tip_per_gas(1_000_000_001), None);
+
+        let request = TransactionRequest::from_transaction(tx);
+        assert_eq!(request.gas_price, Some(1_000_000_000));
+        assert_eq!(request.max_fee_per_gas, None);
+    }
+
+    #[test]
+    fn dynamic_fee_takes_precedence_over_gas_price() {
+        // Mined dynamic fee transactions report their effective gas price as `gasPrice`.
+        let tx: UnknownTypedTransaction = serde_json::from_value(serde_json::json!({
+            "type": "0x7e",
+            "gasPrice": "0x3",
+            "maxFeePerGas": "0x5",
+            "maxPriorityFeePerGas": "0x1",
+        }))
+        .unwrap();
+
+        assert!(tx.is_dynamic_fee());
+        assert_eq!(tx.max_fee_per_gas(), 5);
+        assert_eq!(tx.effective_tip_per_gas(2), Some(1));
+    }
+
+    #[test]
+    fn null_dynamic_fee_fields_are_absent() {
+        // A `null` fee field is treated like a missing one, as a `null` `to` is.
+        let tx: UnknownTypedTransaction = serde_json::from_value(serde_json::json!({
+            "type": "0x7e",
+            "gasPrice": "0x3b9aca00",
+            "maxFeePerGas": null,
+            "maxPriorityFeePerGas": null,
+            "maxFeePerBlobGas": null,
+        }))
+        .unwrap();
+
+        assert!(!tx.is_dynamic_fee());
+        assert_eq!(tx.max_fee_per_gas(), 1_000_000_000);
+        assert_eq!(tx.max_priority_fee_per_gas(), None);
+        assert_eq!(tx.max_fee_per_blob_gas(), None);
+        assert_eq!(tx.effective_tip_per_gas(400_000_000), Some(600_000_000));
+
+        let request = TransactionRequest::from_transaction(tx);
+        assert_eq!(request.gas_price, Some(1_000_000_000));
+        assert_eq!(request.max_fee_per_gas, None);
+        assert_eq!(request.max_priority_fee_per_gas, None);
     }
 
     /// <https://github.com/alloy-rs/alloy/issues/2842>
