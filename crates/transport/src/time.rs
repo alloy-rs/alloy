@@ -17,7 +17,7 @@ mod browser {
         collections::HashMap,
         fmt,
         future::Future,
-        ops::{Add, AddAssign, Sub, SubAssign},
+        ops::Add,
         pin::Pin,
         sync::{
             atomic::{AtomicBool, AtomicU64, Ordering},
@@ -41,7 +41,7 @@ mod browser {
     }
 
     /// A monotonic clock reading.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     pub struct Instant(Duration);
 
     impl Instant {
@@ -57,16 +57,6 @@ mod browser {
             self.0.saturating_sub(earlier.0)
         }
 
-        /// See [`std::time::Instant::duration_since`].
-        pub const fn duration_since(&self, earlier: Self) -> Duration {
-            self.saturating_duration_since(earlier)
-        }
-
-        /// See [`std::time::Instant::checked_duration_since`].
-        pub const fn checked_duration_since(&self, earlier: Self) -> Option<Duration> {
-            self.0.checked_sub(earlier.0)
-        }
-
         /// See [`std::time::Instant::elapsed`].
         pub fn elapsed(&self) -> Duration {
             Self::now().saturating_duration_since(*self)
@@ -76,11 +66,6 @@ mod browser {
         pub fn checked_add(&self, duration: Duration) -> Option<Self> {
             self.0.checked_add(duration).map(Self)
         }
-
-        /// See [`std::time::Instant::checked_sub`].
-        pub fn checked_sub(&self, duration: Duration) -> Option<Self> {
-            self.0.checked_sub(duration).map(Self)
-        }
     }
 
     impl Add<Duration> for Instant {
@@ -88,34 +73,6 @@ mod browser {
 
         fn add(self, rhs: Duration) -> Self {
             self.checked_add(rhs).expect("overflow when adding duration to instant")
-        }
-    }
-
-    impl AddAssign<Duration> for Instant {
-        fn add_assign(&mut self, rhs: Duration) {
-            *self = *self + rhs;
-        }
-    }
-
-    impl Sub<Duration> for Instant {
-        type Output = Self;
-
-        fn sub(self, rhs: Duration) -> Self {
-            self.checked_sub(rhs).expect("overflow when subtracting duration from instant")
-        }
-    }
-
-    impl SubAssign<Duration> for Instant {
-        fn sub_assign(&mut self, rhs: Duration) {
-            *self = *self - rhs;
-        }
-    }
-
-    impl Sub for Instant {
-        type Output = Duration;
-
-        fn sub(self, rhs: Self) -> Duration {
-            self.saturating_duration_since(rhs)
         }
     }
 
@@ -197,13 +154,6 @@ mod browser {
         Sleep { deadline, timer: None }
     }
 
-    impl Sleep {
-        /// Returns the instant at which this future completes.
-        pub const fn deadline(&self) -> Instant {
-            self.deadline
-        }
-    }
-
     impl Future for Sleep {
         type Output = ();
 
@@ -231,7 +181,7 @@ mod browser {
     }
 
     /// Error returned when a [`Timeout`] expires.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq)]
     pub struct Elapsed(());
 
     impl fmt::Display for Elapsed {
@@ -322,11 +272,6 @@ mod browser {
             let deadline = self.delay.deadline;
             self.delay = sleep_until(deadline.checked_add(self.period).unwrap_or(Instant::MAX));
             Poll::Ready(deadline)
-        }
-
-        /// Returns the period of the interval.
-        pub const fn period(&self) -> Duration {
-            self.period
         }
     }
 }

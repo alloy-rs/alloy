@@ -64,8 +64,10 @@ async fn interval_schedule() {
     assert_eq!(delayed.tick().await, start);
     assert_eq!(delayed.tick().await, start + period);
 
-    let mut late = interval_at(Instant::now() - 5 * period, period);
-    for _ in 0..4 {
+    // Missed ticks fire back to back.
+    let mut late = interval(period);
+    sleep(5 * period).await;
+    for _ in 0..5 {
         assert!(late.tick().now_or_never().is_some());
     }
 }
@@ -77,7 +79,7 @@ async fn cancelled_timers_do_not_stall_others() {
         assert!((&mut t).now_or_never().is_none());
     }
 
-    // wasmtimer 0.4.5 stopped firing all timers after ~20 iterations of this loop.
+    // Short timers must keep firing while a long one is pending.
     let mut long = Box::pin(sleep(Duration::from_secs(50)));
     assert!((&mut long).now_or_never().is_none());
     let short = Box::pin(async {
