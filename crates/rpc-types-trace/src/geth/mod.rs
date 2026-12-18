@@ -856,6 +856,8 @@ fn serialize_string_storage_map_opt<S: Serializer>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parity::{CallOutput, TraceOutput};
+    use alloy_primitives::bytes;
     use similar_asserts::assert_eq;
 
     #[test]
@@ -1112,5 +1114,27 @@ mod tests {
             let opts = serde_json::from_value::<GethDebugTracingOptions>(options).unwrap();
             assert!(!opts.records_call_logs(), "{opts:?}");
         }
+    }
+
+    #[test]
+    fn decodes_reverted_create_in_flat_call_trace() {
+        // Captured with debug_traceCall at go-ethereum 849a9dfaabc9875c506b10bde7d0c64a3bfa26af.
+        let captured = include_str!("../../test_data/flat_call_tracer/reverted_create2.json");
+        let frames = serde_json::from_str::<FlatCallFrame>(captured).unwrap();
+        assert!(frames[0].trace.result.is_none());
+        assert_eq!(
+            frames[1].trace.result,
+            Some(TraceOutput::Call(CallOutput { gas_used: 0x10, output: bytes!("ab") }))
+        );
+
+        let trace = serde_json::from_str::<GethTrace>(captured).unwrap();
+        assert_eq!(trace, GethTrace::FlatCallTracer(frames));
+
+        let mux = serde_json::from_str::<MuxFrame>(&format!(r#"{{"flatCallTracer":{captured}}}"#))
+            .unwrap();
+        assert_eq!(mux.0.values().next(), Some(&trace));
+
+        let serialized = serde_json::to_string(&trace).unwrap();
+        assert_eq!(serde_json::from_str::<GethTrace>(&serialized).unwrap(), trace);
     }
 }
