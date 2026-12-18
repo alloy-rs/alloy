@@ -151,9 +151,10 @@ jobs:
       - name: timer tests (Node, headless Chrome)
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
-          CHROMEDRIVER: ${{ env.CHROMEWEBDRIVER }}/chromedriver
         run: |
           set -o pipefail
+          # The runner image sets CHROMEWEBDRIVER in the shell, not in the `env` context.
+          export CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver"
           cargo test --locked -p alloy-transport --target wasm32-unknown-unknown --test wasm_time | tee node.log
           grep -q '^test result: ok\.' node.log
           WASM_BINDGEN_USE_BROWSER=1 cargo test --locked -p alloy-transport --target wasm32-unknown-unknown --test wasm_time | tee chrome.log
