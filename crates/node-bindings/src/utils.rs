@@ -4,7 +4,7 @@ use std::{
     borrow::Cow,
     future::Future,
     io::{self, BufRead, BufReader, Read},
-    net::{SocketAddr, TcpListener},
+    net::{Ipv6Addr, SocketAddr, TcpListener},
     ops::{Deref, DerefMut},
     path::PathBuf,
     process::Child,
@@ -157,6 +157,15 @@ pub(crate) fn unused_port() -> u16 {
     local_addr.port()
 }
 
+/// Formats an RPC endpoint, adding brackets to a bare IPv6 host.
+pub(crate) fn format_endpoint(scheme: &str, host: &str, port: u16) -> String {
+    if host.parse::<Ipv6Addr>().is_ok() {
+        format!("{scheme}://[{host}]:{port}")
+    } else {
+        format!("{scheme}://{host}:{port}")
+    }
+}
+
 /// Extracts the value for the given key from the line of text.
 ///
 /// It supports keys that end with '=' or ': '.
@@ -234,6 +243,66 @@ mod tests {
         std::fs::write(&program, format!("#!/bin/sh\n{body}")).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         program
+    }
+
+    #[test]
+    fn format_endpoint_hosts() {
+        for (scheme, host, expected) in [
+            ("http", "::1", "http://[::1]:8545"),
+            ("ws", "::1", "ws://[::1]:8545"),
+            ("http", "[::1]", "http://[::1]:8545"),
+            ("http", "localhost", "http://localhost:8545"),
+            ("http", "127.0.0.1", "http://127.0.0.1:8545"),
+        ] {
+            assert_eq!(format_endpoint(scheme, host, 8545), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn anvil_ipv6_endpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = script(dir.path(), "anvil", "echo 'Listening on [::1]:8545'\n");
+        let anvil = Anvil::at(&program).host("::1").try_spawn().unwrap();
+
+        assert_eq!(anvil.endpoint(), "http://[::1]:8545");
+        assert_eq!(anvil.ws_endpoint(), "ws://[::1]:8545");
+        assert_eq!(anvil.endpoint_url().as_str(), "http://[::1]:8545/");
+        assert_eq!(anvil.ws_endpoint_url().as_str(), "ws://[::1]:8545/");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn geth_ipv6_endpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = script(
+            dir.path(),
+            "geth",
+            "echo 'HTTP server started endpoint=[::1]:8545 auth=false' >&2\n",
+        );
+        let geth = Geth::at(&program).host("::1").try_spawn().unwrap();
+
+        assert_eq!(geth.endpoint(), "http://[::1]:8545");
+        assert_eq!(geth.ws_endpoint(), "ws://[::1]:8545");
+        assert_eq!(geth.endpoint_url().as_str(), "http://[::1]:8545/");
+        assert_eq!(geth.ws_endpoint_url().as_str(), "ws://[::1]:8545/");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reth_ipv6_endpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = script(
+            dir.path(),
+            "reth",
+            "printf 'RPC HTTP server started url=[::1]:8545\\nRPC WS server started url=[::1]:8546\\nRPC auth server started url=[::1]:8551\\n'\n",
+        );
+        let reth = Reth::at(&program).host("::1").disable_discovery().try_spawn().unwrap();
+
+        assert_eq!(reth.endpoint(), "http://[::1]:8545");
+        assert_eq!(reth.ws_endpoint(), "ws://[::1]:8546");
+        assert_eq!(reth.endpoint_url().as_str(), "http://[::1]:8545/");
+        assert_eq!(reth.ws_endpoint_url().as_str(), "ws://[::1]:8546/");
     }
 
     #[cfg(unix)]
