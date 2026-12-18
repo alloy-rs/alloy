@@ -140,6 +140,25 @@ jobs:
             --exclude alloy-signer-trezor \
             --exclude alloy-signer-turnkey \
             --exclude alloy-transport-ipc
+      # Must match the `wasm-bindgen` version in Cargo.lock.
+      - name: Install wasm-bindgen-test-runner
+        uses: tempoxyz/gh-actions/vendor/taiki-e/install-action@2ab28a31ae569be9f780c7675b684471060afa40 # 2026-10-09T21-43-19Z-2ab28a31
+        with:
+          tool: wasm-bindgen@0.2.129
+          checksum: true
+          fallback: none
+      # A stalled JS timer lets the runner exit successfully without reporting, so require the summary.
+      - name: timer tests (Node, headless Chrome)
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+        run: |
+          set -o pipefail
+          # The runner image sets CHROMEWEBDRIVER in the shell, not in the `env` context.
+          export CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver"
+          cargo test --locked -p alloy-transport --target wasm32-unknown-unknown --test wasm_time | tee node.log
+          grep -q '^test result: ok\.' node.log
+          WASM_BINDGEN_USE_BROWSER=1 cargo test --locked -p alloy-transport --target wasm32-unknown-unknown --test wasm_time | tee chrome.log
+          grep -q '^test result: ok\.' chrome.log
 
   wasm-wasi:
     runs-on: ubuntu-latest

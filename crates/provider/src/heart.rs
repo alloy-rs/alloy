@@ -25,10 +25,7 @@ use tokio::{
 };
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use wasmtimer::{
-    std::Instant,
-    tokio::{interval, sleep_until},
-};
+use alloy_transport::time::{interval, sleep_until, Instant};
 
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use {
@@ -246,7 +243,8 @@ impl<N: Network> PendingTransactionBuilder<N> {
         let mut interval = if required_confirmations > 1 {
             None
         } else {
-            Some(interval(self.provider.client().poll_interval()))
+            // `interval` panics on a zero period, which `set_poll_interval` allows.
+            Some(interval(self.provider.client().poll_interval().max(Duration::from_millis(1))))
         };
 
         loop {
