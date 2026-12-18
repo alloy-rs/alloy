@@ -61,6 +61,20 @@ mod tests {
     }
 
     #[test]
+    fn test_omitted_and_null_optional_fields() {
+        for input in [json!({}), json!({ "should_be_none": null })] {
+            let result: TestStruct = serde_json::from_value(input).unwrap();
+            assert_eq!(
+                result,
+                TestStruct {
+                    value: vec![],
+                    should_be_none: None
+                }
+            );
+        }
+    }
+
+    #[test]
     fn test_reject_if_some_with_some() {
         let json_data = json!({ "should_be_none": "unexpected value" });
         let result: Result<TestStruct, _> = serde_json::from_value(json_data);
