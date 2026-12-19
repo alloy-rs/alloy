@@ -108,11 +108,12 @@ impl<T> EthereumTxEnvelope<T> {
         T: RlpEcdsaEncodableTx,
     {
         match self {
-            Self::Legacy(tx) => EthereumTypedTransaction::Legacy(tx.into_parts().0),
-            Self::Eip2930(tx) => EthereumTypedTransaction::Eip2930(tx.into_parts().0),
-            Self::Eip1559(tx) => EthereumTypedTransaction::Eip1559(tx.into_parts().0),
+            Self::Legacy(tx) => EthereumTypedTransaction::Legacy(tx.strip_signature()),
+            Self::Eip2930(tx) => EthereumTypedTransaction::Eip2930(tx.strip_signature()),
+            Self::Eip1559(tx) => EthereumTypedTransaction::Eip1559(tx.strip_signature()),
+            // Preserve generic `T` hash evaluation behavior on the EIP-4844 arm.
             Self::Eip4844(tx) => EthereumTypedTransaction::Eip4844(tx.into_parts().0),
-            Self::Eip7702(tx) => EthereumTypedTransaction::Eip7702(tx.into_parts().0),
+            Self::Eip7702(tx) => EthereumTypedTransaction::Eip7702(tx.strip_signature()),
         }
     }
 
