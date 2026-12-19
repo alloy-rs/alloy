@@ -852,6 +852,17 @@ impl BlobTransactionSidecarEip7594 {
         blob_versioned_hashes: &[B256],
         proof_settings: &c_kzg::KzgSettings,
     ) -> Result<(), BlobTransactionValidationError> {
+        self.validate_and_compute_cells(blob_versioned_hashes, proof_settings).map(drop)
+    }
+
+    /// Like [`Self::validate`], but returns the cells computed to verify the proofs, in the order
+    /// of [`Self::compute_cells`], so callers can keep them instead of computing them again.
+    #[cfg(feature = "kzg")]
+    pub fn validate_and_compute_cells(
+        &self,
+        blob_versioned_hashes: &[B256],
+        proof_settings: &c_kzg::KzgSettings,
+    ) -> Result<Vec<crate::eip7594::Cell>, BlobTransactionValidationError> {
         // Ensure the versioned hashes and commitments have the same length.
         if blob_versioned_hashes.len() != self.commitments.len() {
             return Err(c_kzg::Error::MismatchLength(format!(
@@ -918,7 +929,7 @@ impl BlobTransactionSidecarEip7594 {
             Bytes48::slice_as_ckzg(self.cell_proofs.as_slice()),
         )?;
 
-        res.then_some(()).ok_or(BlobTransactionValidationError::InvalidProof)
+        res.then_some(cells).ok_or(BlobTransactionValidationError::InvalidProof)
     }
 
     /// Returns an iterator over the versioned hashes of the commitments.
@@ -1818,7 +1829,12 @@ mod tests {
             SidecarBuilder::<SimpleCoder>::from_slice(b"Blobs are fun!").build_7594().unwrap();
         let versioned_hashes = sidecar.versioned_hashes().collect::<Vec<_>>();
 
-        sidecar.validate(&versioned_hashes, EnvKzgSettings::Default.get()).unwrap();
+        let settings = EnvKzgSettings::Default.get();
+        sidecar.validate(&versioned_hashes, settings).unwrap();
+        assert_eq!(
+            sidecar.validate_and_compute_cells(&versioned_hashes, settings).unwrap(),
+            sidecar.compute_cells_with_settings(settings).unwrap()
+        );
     }
 
     #[test]

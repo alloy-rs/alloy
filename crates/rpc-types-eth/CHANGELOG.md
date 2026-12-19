@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.9.0](https://github.com/alloy-rs/alloy/releases/tag/v2.9.0) - 2026-12-16
+
+### Bug Fixes
+
+- [rpc-types-eth] Preserve trailing topic wildcards ([#4676](https://github.com/alloy-rs/alloy/issues/4676))
+- [consensus] Align EIP-8141 proof transactions ([#4646](https://github.com/alloy-rs/alloy/issues/4646))
+
+### Performance
+
+- [rpc-types] Decode subscription params without a JSON value ([#4651](https://github.com/alloy-rs/alloy/issues/4651))
+- [rpc-types] Decode filter criteria without buffering ([#4650](https://github.com/alloy-rs/alloy/issues/4650))
+
+### Refactor
+
+- [rpc-types-eth] Skip unknown pubsub params fields with IgnoredAny ([#4664](https://github.com/alloy-rs/alloy/issues/4664))
+
+### Testing
+
+- [rpc-types-eth] Expect serde_json to reject the RawValue marker ([#4654](https://github.com/alloy-rs/alloy/issues/4654))
+
 ## [2.8.0](https://github.com/alloy-rs/alloy/releases/tag/v2.8.0) - 2026-12-08
 
 ## [2.7.0](https://github.com/alloy-rs/alloy/releases/tag/v2.7.0) - 2026-12-01

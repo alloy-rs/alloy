@@ -52,8 +52,14 @@ tokio = { workspace = true, features = ["rt", "time", "sync", "macros"] }
 # wasm32-unknown-unknown (Browser)
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 wasm-bindgen-futures = { version = "0.4", optional = true }
-wasmtimer.workspace = true
+wasm-bindgen = "0.2"
+pin-project.workspace = true
 
 [features]
 wasm-bindgen = ["dep:wasm-bindgen-futures"]
 throttle = ["dep:governor"]
+
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dev-dependencies]
+wasm-bindgen-test = "0.3"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
