@@ -64,8 +64,7 @@ impl fmt::Debug for ActiveSubscription {
 
 impl ActiveSubscription {
     /// Create a new active subscription.
-    pub(crate) fn new(request: SerializedRequest, channel_size: usize) -> Self {
-        let local_id = request.params_hash();
+    pub(crate) fn new(local_id: B256, request: SerializedRequest, channel_size: usize) -> Self {
         let (tx, rx) = broadcast::channel(channel_size);
         Self { request, local_id, tx, rx: Mutex::new(Some(rx)) }
     }
@@ -92,6 +91,14 @@ impl ActiveSubscription {
         RawSubscription {
             rx: self.rx.lock().deref_mut().take().unwrap_or_else(|| self.tx.subscribe()),
             local_id: self.local_id,
+        }
+    }
+
+    /// Drops the parked initial receiver when pending notifications already exist, matching the
+    /// side effect of calling and immediately dropping [`Self::subscribe`].
+    pub(crate) fn drop_pending_initial_rx(&self) {
+        if !self.tx.is_empty() {
+            let _ = self.rx.lock().take();
         }
     }
 

@@ -231,7 +231,7 @@ impl<T: PubSubConnect> PubSubService<T> {
         {
             let _ = self.dispatch_unsubscribe(&replaced);
         }
-        self.subs.upsert(request, server_id, in_flight.channel_size);
+        self.subs.upsert(local_id, request, server_id, in_flight.channel_size);
 
         // Serialized B256 is always a valid serialized U256 too.
         let ser_alias = to_json_raw_value(&local_id)?;
