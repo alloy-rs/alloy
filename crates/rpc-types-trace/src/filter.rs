@@ -565,6 +565,7 @@ mod tests {
                 address: addr1,
                 code: Bytes::new(),
                 gas_used: 1025,
+                state_gas_used: None,
             })),
             ..Default::default()
         };

@@ -342,6 +342,13 @@ pub struct CallAction {
     /// The gas available for executing the call.
     #[serde(with = "alloy_serde::quantity")]
     pub gas: u64,
+    /// EIP-8037 state gas reservoir available when this frame is entered.
+    ///
+    /// Reported on every Amsterdam frame, including zero; omitted before activation. `None`
+    /// means not reported. See [EIP-8037](https://eips.ethereum.org/EIPS/eip-8037) and the
+    /// [trace schema proposal](https://github.com/ethereum/execution-apis/pull/895).
+    #[serde(default, with = "alloy_serde::quantity::opt", skip_serializing_if = "Option::is_none")]
+    pub state_gas_reservoir: Option<u64>,
     /// The input data provided to the call.
     pub input: Bytes,
     /// Address of the destination/target account.
@@ -374,6 +381,13 @@ pub struct CreateAction {
     /// The gas available for the creation init code.
     #[serde(with = "alloy_serde::quantity")]
     pub gas: u64,
+    /// EIP-8037 state gas reservoir available when this frame is entered.
+    ///
+    /// Reported on every Amsterdam frame, including zero; omitted before activation. `None`
+    /// means not reported. See [EIP-8037](https://eips.ethereum.org/EIPS/eip-8037) and the
+    /// [trace schema proposal](https://github.com/ethereum/execution-apis/pull/895).
+    #[serde(default, with = "alloy_serde::quantity::opt", skip_serializing_if = "Option::is_none")]
+    pub state_gas_reservoir: Option<u64>,
     /// The init code.
     pub init: Bytes,
     /// The value with which the new account is endowed.
@@ -445,6 +459,15 @@ pub struct CallOutput {
     /// Gas used by the call.
     #[serde(with = "alloy_serde::quantity")]
     pub gas_used: u64,
+    /// Net EIP-8037 state gas used by this frame and its descendants.
+    ///
+    /// Signed: negative when state refills exceed charges, serialized with a leading minus sign
+    /// (for example `-0x5`). Zero for a reverted frame. Includes state charges funded by
+    /// execution gas, and is not part of `gas_used`. Omitted before Amsterdam; `None` means not
+    /// reported. See [EIP-8037](https://eips.ethereum.org/EIPS/eip-8037) and the
+    /// [trace schema proposal](https://github.com/ethereum/execution-apis/pull/895).
+    #[serde(default, with = "signed_quantity_opt", skip_serializing_if = "Option::is_none")]
+    pub state_gas_used: Option<i64>,
     /// The output data of the call.
     #[serde(default, deserialize_with = "alloy_serde::null_as_default")]
     pub output: Bytes,
@@ -461,6 +484,15 @@ pub struct CreateOutput {
     /// Gas used by the call.
     #[serde(with = "alloy_serde::quantity")]
     pub gas_used: u64,
+    /// Net EIP-8037 state gas used by this frame and its descendants.
+    ///
+    /// Signed: negative when state refills exceed charges, serialized with a leading minus sign
+    /// (for example `-0x5`). Zero for a reverted frame. Includes state charges funded by
+    /// execution gas, and is not part of `gas_used`. Omitted before Amsterdam; `None` means not
+    /// reported. See [EIP-8037](https://eips.ethereum.org/EIPS/eip-8037) and the
+    /// [trace schema proposal](https://github.com/ethereum/execution-apis/pull/895).
+    #[serde(default, with = "signed_quantity_opt", skip_serializing_if = "Option::is_none")]
+    pub state_gas_used: Option<i64>,
 }
 
 /// Represents the output of a trace.
@@ -485,19 +517,23 @@ impl<'de> Deserialize<'de> for TraceOutput {
             code: Option<Bytes>,
             #[serde(with = "alloy_serde::quantity")]
             gas_used: u64,
+            #[serde(default, with = "signed_quantity_opt")]
+            state_gas_used: Option<i64>,
             output: Option<Bytes>,
         }
 
-        let OutputFields { address, code, gas_used, output } =
+        let OutputFields { address, code, gas_used, state_gas_used, output } =
             OutputFields::deserialize(deserializer)?;
 
         match (address, code) {
             (Some(address), Some(code)) => {
-                Ok(Self::Create(CreateOutput { address, code, gas_used }))
+                Ok(Self::Create(CreateOutput { address, code, gas_used, state_gas_used }))
             }
-            (None, None) => {
-                Ok(Self::Call(CallOutput { gas_used, output: output.unwrap_or_default() }))
-            }
+            (None, None) => Ok(Self::Call(CallOutput {
+                gas_used,
+                state_gas_used,
+                output: output.unwrap_or_default(),
+            })),
             (Some(_), None) => Err(de::Error::missing_field("code")),
             (None, Some(_)) => Err(de::Error::missing_field("address")),
         }
@@ -722,6 +758,13 @@ impl VmTrace {
 pub struct VmInstruction {
     /// The gas cost for this instruction.
     pub cost: u64,
+    /// Net EIP-8037 state gas charged by this instruction before any child frame executes.
+    ///
+    /// Positive for a charge, negative for a state refill. Omitted when zero and before
+    /// Amsterdam. See [EIP-8037](https://eips.ethereum.org/EIPS/eip-8037) and the
+    /// [trace schema proposal](https://github.com/ethereum/execution-apis/pull/895).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_gas_cost: Option<i64>,
     /// Information concerning the execution of the operation.
     pub ex: Option<VmExecutedOperation>,
     /// The program counter.
@@ -742,6 +785,13 @@ pub struct VmInstruction {
 pub struct VmExecutedOperation {
     /// The total gas used.
     pub used: u64,
+    /// The EIP-8037 state gas reservoir remaining after this operation.
+    ///
+    /// Omitted when zero and before Amsterdam. See
+    /// [EIP-8037](https://eips.ethereum.org/EIPS/eip-8037) and the
+    /// [trace schema proposal](https://github.com/ethereum/execution-apis/pull/895).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_used: Option<u64>,
     /// The stack item placed, if any.
     pub push: Vec<U256>,
     /// If altered, the memory delta.
@@ -770,6 +820,63 @@ pub struct StorageDelta {
     pub val: U256,
 }
 
+/// (De)serializes an optional `i64` as a hex quantity with a leading minus sign for negative
+/// values, e.g. `0x17e80` or `-0x5`, as used by the signed state gas fields of the
+/// [trace schema proposal](https://github.com/ethereum/execution-apis/pull/895).
+///
+/// Deserialization also accepts a JSON integer.
+mod signed_quantity_opt {
+    use serde::{de, Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &Option<i64>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(v) if *v < 0 => serializer.collect_str(&format_args!("-{:#x}", v.unsigned_abs())),
+            Some(v) => serializer.collect_str(&format_args!("{v:#x}")),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<i64>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr<'a> {
+            Int(i64),
+            #[serde(borrow)]
+            Str(std::borrow::Cow<'a, str>),
+        }
+
+        match Option::<Repr<'_>>::deserialize(deserializer)? {
+            None => Ok(None),
+            Some(Repr::Int(v)) => Ok(Some(v)),
+            Some(Repr::Str(s)) => parse(&s).map(Some).map_err(de::Error::custom),
+        }
+    }
+
+    fn parse(s: &str) -> Result<i64, String> {
+        let (negative, unsigned) = match s.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, s),
+        };
+        let digits = unsigned
+            .strip_prefix("0x")
+            .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| format!("invalid signed quantity {s:?}: expected (-)0x-prefixed hex"))?;
+        let magnitude = u64::from_str_radix(digits, 16)
+            .map_err(|err| format!("invalid signed quantity {s:?}: {err}"))?;
+        let value = if negative {
+            0i64.checked_sub_unsigned(magnitude)
+        } else {
+            i64::try_from(magnitude).ok()
+        };
+        value.ok_or_else(|| format!("signed quantity {s:?} does not fit in an i64"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -777,12 +884,185 @@ mod tests {
     use similar_asserts::assert_eq;
     use std::str::FromStr;
 
+    // From the `trace-call-amsterdam-state-gas` fixture of
+    // <https://github.com/ethereum/execution-apis/pull/895>, with the vmTrace ops trimmed.
+    #[test]
+    fn amsterdam_state_gas_trace_results_roundtrip() {
+        let expected = json!({
+            "output": "0x",
+            "trace": [{
+                "action": {
+                    "callType": "call",
+                    "from": "0x0000000000000000000000000000000000000000",
+                    "to": "0x7dcd17433742f4c0ca53122ab541d0ba67fc27df",
+                    "gas": "0x1c988d8",
+                    "stateGasReservoir": "0x0",
+                    "input": "0x01",
+                    "value": "0x0"
+                },
+                "result": { "gasUsed": "0x64b0", "stateGasUsed": "0x17e80", "output": "0x" },
+                "subtraces": 0,
+                "traceAddress": [],
+                "type": "call"
+            }],
+            "stateDiff": null,
+            "vmTrace": {
+                "code": "0x3680600080376000206000548082558060010160005560005263656d697460206000a2",
+                "ops": [
+                    {
+                        "pc": 14, "cost": 12100, "stateGasCost": 97920,
+                        "ex": {
+                            "used": 29872796, "push": [], "mem": null,
+                            "store": {
+                                "key": "0x5fe7f977e71dba2ea1a68e21057beebb9be2ac30c6410aa38d4f3fbe41dcffd2",
+                                "val": "0x33"
+                            }
+                        },
+                        "sub": null, "op": "SSTORE"
+                    },
+                    {
+                        "pc": 21, "cost": 10100,
+                        "ex": {
+                            "used": 29862684, "push": [], "mem": null,
+                            "store": { "key": "0x0", "val": "0x34" }
+                        },
+                        "sub": null, "op": "SSTORE"
+                    }
+                ]
+            }
+        });
+
+        let results: TraceResults = serde_json::from_value(expected.clone()).unwrap();
+        let trace = &results.trace[0];
+        let Action::Call(action) = &trace.action else { panic!("expected a call action") };
+        assert_eq!(action.state_gas_reservoir, Some(0));
+        let Some(TraceOutput::Call(output)) = &trace.result else {
+            panic!("expected a call output")
+        };
+        assert_eq!(output.gas_used, 0x64b0);
+        assert_eq!(output.state_gas_used, Some(0x17e80));
+
+        let ops = &results.vm_trace.as_ref().unwrap().ops;
+        assert_eq!(ops[0].state_gas_cost, Some(97920));
+        assert_eq!(ops[0].ex.as_ref().unwrap().state_used, None);
+        assert_eq!(ops[1].state_gas_cost, None);
+
+        assert_eq!(serde_json::to_value(&results).unwrap(), expected);
+    }
+
+    #[test]
+    fn state_gas_fields_are_omitted_when_not_reported() {
+        let action = serde_json::to_value(CallAction::default()).unwrap();
+        assert!(action.get("stateGasReservoir").is_none());
+        let action = serde_json::to_value(CreateAction::default()).unwrap();
+        assert!(action.get("stateGasReservoir").is_none());
+
+        let output: TraceOutput =
+            serde_json::from_value(json!({ "gasUsed": "0x1", "output": "0x" })).unwrap();
+        assert_eq!(output.as_call().unwrap().state_gas_used, None);
+        assert!(serde_json::to_value(&output).unwrap().get("stateGasUsed").is_none());
+
+        let instruction: VmInstruction = serde_json::from_value(json!({
+            "pc": 0, "cost": 3,
+            "ex": { "used": 7, "push": [], "mem": null, "store": null },
+            "sub": null
+        }))
+        .unwrap();
+        assert_eq!(instruction.state_gas_cost, None);
+        assert_eq!(instruction.ex.as_ref().unwrap().state_used, None);
+        let json = serde_json::to_value(&instruction).unwrap();
+        assert!(json.get("stateGasCost").is_none());
+        assert!(json["ex"].get("stateUsed").is_none());
+    }
+
+    #[test]
+    fn create_trace_state_gas_roundtrip() {
+        let expected = json!({
+            "action": {
+                "from": "0x0000000000000000000000000000000000000001",
+                "gas": "0x10000",
+                "stateGasReservoir": "0x2a",
+                "init": "0x00",
+                "value": "0x0",
+                "creationMethod": "create"
+            },
+            "result": {
+                "address": "0x0000000000000000000000000000000000000002",
+                "code": "0x00",
+                "gasUsed": "0x100",
+                "stateGasUsed": "-0x5"
+            },
+            "subtraces": 0,
+            "traceAddress": [0],
+            "type": "create"
+        });
+        let trace: TransactionTrace = serde_json::from_value(expected.clone()).unwrap();
+        let Action::Create(action) = &trace.action else { panic!("expected a create action") };
+        assert_eq!(action.state_gas_reservoir, Some(42));
+        let Some(TraceOutput::Create(output)) = &trace.result else {
+            panic!("expected a create output")
+        };
+        assert_eq!(output.state_gas_used, Some(-5));
+        assert_eq!(serde_json::to_value(&trace).unwrap(), expected);
+    }
+
+    #[test]
+    fn vm_trace_state_used_roundtrip() {
+        let expected = json!({
+            "pc": 3, "cost": 5000, "stateGasCost": -97920,
+            "ex": { "used": 100, "stateUsed": 97920, "push": [], "mem": null, "store": null },
+            "sub": null
+        });
+        let instruction: VmInstruction = serde_json::from_value(expected.clone()).unwrap();
+        assert_eq!(instruction.state_gas_cost, Some(-97920));
+        assert_eq!(instruction.ex.as_ref().unwrap().state_used, Some(97920));
+        assert_eq!(serde_json::to_value(&instruction).unwrap(), expected);
+    }
+
+    #[test]
+    fn signed_quantity_serde() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Wrapper(#[serde(with = "signed_quantity_opt")] Option<i64>);
+
+        for (value, encoded) in [
+            (0, "0x0"),
+            (1, "0x1"),
+            (0x17e80, "0x17e80"),
+            (-5, "-0x5"),
+            (i64::MAX, "0x7fffffffffffffff"),
+            (i64::MIN, "-0x8000000000000000"),
+        ] {
+            assert_eq!(serde_json::to_value(Wrapper(Some(value))).unwrap(), json!(encoded));
+            assert_eq!(serde_json::from_value::<Wrapper>(json!(encoded)).unwrap().0, Some(value));
+        }
+
+        assert_eq!(serde_json::from_value::<Wrapper>(json!(-7)).unwrap().0, Some(-7));
+        assert_eq!(serde_json::from_value::<Wrapper>(json!(null)).unwrap().0, None);
+
+        for invalid in [
+            "",
+            "0x",
+            "-0x",
+            "5",
+            "-5",
+            "0xg",
+            "0x+5",
+            "-0x-5",
+            "0x8000000000000000",
+            "-0x8000000000000001",
+        ] {
+            assert!(serde_json::from_value::<Wrapper>(json!(invalid)).is_err(), "{invalid}");
+        }
+    }
+
     #[test]
     fn vm_trace_storage_writes() {
         let write = |pc, key, val| VmInstruction {
             cost: 0,
+            state_gas_cost: None,
             ex: Some(VmExecutedOperation {
                 used: 0,
+                state_used: None,
                 push: Vec::new(),
                 mem: None,
                 store: Some(StorageDelta { key: U256::from(key), val: U256::from(val) }),
@@ -902,12 +1182,13 @@ mod tests {
                             from: "0x4f4495243837681061c4743b74b3eedf548d56a5".parse::<Address>().unwrap(),
                             call_type: CallType::DelegateCall,
                             gas: 3148955,
+                            state_gas_reservoir: None,
                             input: Bytes::from_str("0x585a9fd40000000000000000000000000000000000000000000000000000000000000040a47c5ad9a4af285720eae6cc174a9c75c5bbaf973b00f1a0c191327445b6581000000000000000000000000000000000000000000000000000000000000001e000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000140000000000000000000000000ce16f69375520ab01377ce7b88f5ba8c48f8d666f61490331372e432315cd97447e3bc452d6c73a6e0536260a88ddab46f85c88d00000000000000000000000000000000000000000000000000000000000001a0000000000000000000000000000000000000000000000000000000000aab8cf0fbfb038751339cb61161fa11789b41a78f1b7b0e12cf8e467d403590b7a5f26f0000000000000000000000000000000000000000000000000000000000000008000000000000000000000000000000000000000000000000000000000000000646616e746f6d0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002a3078636531364636393337353532306162303133373763653742383866354241384334384638443636360000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000045553444300000000000000000000000000000000000000000000000000000000").unwrap(),
                             to:  "0x99b5fa03a5ea4315725c43346e55a6a6fbd94098".parse::<Address>().unwrap(),
                             value: U256::from(0),
                         }),
                         error: None,
-                        result: Some(TraceOutput::Call(CallOutput { gas_used: 32364, output: Bytes::new() })),
+                        result: Some(TraceOutput::Call(CallOutput { gas_used: 32364, state_gas_used: None, output: Bytes::new() })),
                         subtraces: 0,
                         trace_address: vec![0, 10, 0],
                     },
@@ -949,11 +1230,12 @@ mod tests {
                             from: "0x4f4495243837681061c4743b74b3eedf548d56a5".parse::<Address>().unwrap(),
                             creation_method: CreationMethod::Create,
                             gas: 3438907,
+                            state_gas_reservoir: None,
                             init: Bytes::from_str("0x6080604052600160005534801561001557600080fd5b50610324806100256000396000f3fe608060405234801561001057600080fd5b50600436106100355760003560e01c8062f55d9d1461003a5780631cff79cd1461004f575b600080fd5b61004d6100483660046101da565b610079565b005b61006261005d3660046101fc565b6100bb565b60405161007092919061027f565b60405180910390f35b6002600054141561009d5760405163caa30f5560e01b815260040160405180910390fd5b600260005573ffffffffffffffffffffffffffffffffffffffff8116ff5b60006060600260005414156100e35760405163caa30f5560e01b815260040160405180910390fd5b600260005573ffffffffffffffffffffffffffffffffffffffff85163b610136576040517f6f7c43f100000000000000000000000000000000000000000000000000000000815260040160405180910390fd5b8473ffffffffffffffffffffffffffffffffffffffff16848460405161015d9291906102de565b6000604051808303816000865af19150503d806000811461019a576040519150601f19603f3d011682016040523d82523d6000602084013e61019f565b606091505b50600160005590969095509350505050565b803573ffffffffffffffffffffffffffffffffffffffff811681146101d557600080fd5b919050565b6000602082840312156101ec57600080fd5b6101f5826101b1565b9392505050565b60008060006040848603121561021157600080fd5b61021a846101b1565b9250602084013567ffffffffffffffff8082111561023757600080fd5b818601915086601f83011261024b57600080fd5b81358181111561025a57600080fd5b87602082850101111561026c57600080fd5b6020830194508093505050509250925092565b821515815260006020604081840152835180604085015260005b818110156102b557858101830151858201606001528201610299565b818111156102c7576000606083870101525b50601f01601f191692909201606001949350505050565b818382376000910190815291905056fea264697066735822122032cb5e746816b7fac95205c068b30da37bd40119a57265be331c162cae74712464736f6c63430008090033").unwrap(),
                             value: U256::from(0),
                         }),
                         error: None,
-                        result: Some(TraceOutput::Create(CreateOutput { gas_used: 183114, address: "0x7eb6c6c1db08c0b9459a68cfdcedab64f319c138".parse::<Address>().unwrap(), code: Bytes::from_str("0x608060405234801561001057600080fd5b50600436106100355760003560e01c8062f55d9d1461003a5780631cff79cd1461004f575b600080fd5b61004d6100483660046101da565b610079565b005b61006261005d3660046101fc565b6100bb565b60405161007092919061027f565b60405180910390f35b6002600054141561009d5760405163caa30f5560e01b815260040160405180910390fd5b600260005573ffffffffffffffffffffffffffffffffffffffff8116ff5b60006060600260005414156100e35760405163caa30f5560e01b815260040160405180910390fd5b600260005573ffffffffffffffffffffffffffffffffffffffff85163b610136576040517f6f7c43f100000000000000000000000000000000000000000000000000000000815260040160405180910390fd5b8473ffffffffffffffffffffffffffffffffffffffff16848460405161015d9291906102de565b6000604051808303816000865af19150503d806000811461019a576040519150601f19603f3d011682016040523d82523d6000602084013e61019f565b606091505b50600160005590969095509350505050565b803573ffffffffffffffffffffffffffffffffffffffff811681146101d557600080fd5b919050565b6000602082840312156101ec57600080fd5b6101f5826101b1565b9392505050565b60008060006040848603121561021157600080fd5b61021a846101b1565b9250602084013567ffffffffffffffff8082111561023757600080fd5b818601915086601f83011261024b57600080fd5b81358181111561025a57600080fd5b87602082850101111561026c57600080fd5b6020830194508093505050509250925092565b821515815260006020604081840152835180604085015260005b818110156102b557858101830151858201606001528201610299565b818111156102c7576000606083870101525b50601f01601f191692909201606001949350505050565b818382376000910190815291905056fea264697066735822122032cb5e746816b7fac95205c068b30da37bd40119a57265be331c162cae74712464736f6c63430008090033").unwrap() })),
+                        result: Some(TraceOutput::Create(CreateOutput { gas_used: 183114, state_gas_used: None, address: "0x7eb6c6c1db08c0b9459a68cfdcedab64f319c138".parse::<Address>().unwrap(), code: Bytes::from_str("0x608060405234801561001057600080fd5b50600436106100355760003560e01c8062f55d9d1461003a5780631cff79cd1461004f575b600080fd5b61004d6100483660046101da565b610079565b005b61006261005d3660046101fc565b6100bb565b60405161007092919061027f565b60405180910390f35b6002600054141561009d5760405163caa30f5560e01b815260040160405180910390fd5b600260005573ffffffffffffffffffffffffffffffffffffffff8116ff5b60006060600260005414156100e35760405163caa30f5560e01b815260040160405180910390fd5b600260005573ffffffffffffffffffffffffffffffffffffffff85163b610136576040517f6f7c43f100000000000000000000000000000000000000000000000000000000815260040160405180910390fd5b8473ffffffffffffffffffffffffffffffffffffffff16848460405161015d9291906102de565b6000604051808303816000865af19150503d806000811461019a576040519150601f19603f3d011682016040523d82523d6000602084013e61019f565b606091505b50600160005590969095509350505050565b803573ffffffffffffffffffffffffffffffffffffffff811681146101d557600080fd5b919050565b6000602082840312156101ec57600080fd5b6101f5826101b1565b9392505050565b60008060006040848603121561021157600080fd5b61021a846101b1565b9250602084013567ffffffffffffffff8082111561023757600080fd5b818601915086601f83011261024b57600080fd5b81358181111561025a57600080fd5b87602082850101111561026c57600080fd5b6020830194508093505050509250925092565b821515815260006020604081840152835180604085015260005b818110156102b557858101830151858201606001528201610299565b818111156102c7576000606083870101525b50601f01601f191692909201606001949350505050565b818382376000910190815291905056fea264697066735822122032cb5e746816b7fac95205c068b30da37bd40119a57265be331c162cae74712464736f6c63430008090033").unwrap() })),
                         subtraces: 0,
                         trace_address: vec![0, 7, 0, 0],
                     },
@@ -1067,6 +1349,7 @@ mod tests {
                 from: Address::from_str("0x1234567890123456789012345678901234567890").unwrap(),
                 call_type: CallType::Call,
                 gas: 100000,
+                state_gas_reservoir: None,
                 input: Bytes::from_str("0x1234").unwrap(),
                 to: Address::from_str("0x0987654321098765432109876543210987654321").unwrap(),
                 value: U256::from(0),
