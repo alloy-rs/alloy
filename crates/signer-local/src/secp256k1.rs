@@ -139,8 +139,9 @@ impl LocalSigner<Secp256k1Credential> {
     /// Creates a new random keypair seeded with the provided RNG.
     #[inline]
     pub fn random_with<R: Rng + CryptoRng>(rng: &mut R) -> Self {
-        let (secret_key, _) = SECP256K1.generate_keypair(rng);
-        Self::from_secp256k1(secret_key)
+        let (secret_key, public_key) = SECP256K1.generate_keypair(rng);
+        let address = raw_public_key_to_address(&public_key.serialize_uncompressed()[1..]);
+        Self::new_with_credential(Secp256k1Credential::new(secret_key), address, None)
     }
 
     /// Serializes this [`LocalSigner`]'s [`SecretKey`] as a [`B256`] byte array.
@@ -547,5 +548,22 @@ mod tests {
             sig1.recover_address_from_msg(message).unwrap(),
             sig2.recover_address_from_msg(message).unwrap()
         );
+    }
+
+    #[test]
+    fn test_random_with_matches_from_secp256k1_and_rng_stream() {
+        use rand::{RngCore, SeedableRng};
+        let mut rng_a = rand::rngs::StdRng::seed_from_u64(0x5eed_cafe);
+        let mut rng_b = rng_a.clone();
+
+        let direct = LocalSigner::<Secp256k1Credential>::random_with(&mut rng_a);
+        let (sk, _) = SECP256K1.generate_keypair(&mut rng_b);
+        let expected = LocalSigner::from_secp256k1(sk);
+
+        assert_eq!(direct.to_bytes(), expected.to_bytes());
+        assert_eq!(direct.public_key(), expected.public_key());
+        assert_eq!(direct.address(), expected.address());
+        assert_eq!(direct.chain_id(), expected.chain_id());
+        assert_eq!(rng_a.next_u64(), rng_b.next_u64());
     }
 }
