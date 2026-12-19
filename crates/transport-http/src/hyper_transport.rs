@@ -90,6 +90,44 @@ impl<B, S> HyperClient<B, S> {
     }
 }
 
+/// Tracing may format a field more than once.
+struct MethodNames<'a>(&'a RequestPacket);
+
+impl std::fmt::Display for MethodNames<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names = self.0.method_names().take(3).format(", ");
+        if f.width().is_none() && f.precision().is_none() {
+            write!(f, "{names}")
+        } else {
+            f.pad(&names.to_string())
+        }
+    }
+}
+
+fn packet_into_bytes(packet: RequestPacket) -> Vec<u8> {
+    match packet {
+        RequestPacket::Single(req) => {
+            Box::<str>::from(req.take_request()).into_string().into_bytes()
+        }
+        RequestPacket::Batch(batch) => {
+            // Each entry is already serialized JSON, including any raw parameter values.
+            let size = batch.iter().map(|req| req.serialized().get().len()).sum::<usize>()
+                + 2
+                + batch.len().saturating_sub(1);
+            let mut body = Vec::with_capacity(size);
+            body.push(b'[');
+            for (index, req) in batch.iter().enumerate() {
+                if index != 0 {
+                    body.push(b',');
+                }
+                body.extend_from_slice(req.serialized().get().as_bytes());
+            }
+            body.push(b']');
+            body
+        }
+    }
+}
+
 impl<B, S, ResBody> Http<HyperClient<B, S>>
 where
     S: Service<Request<B>, Response = Response<ResBody>> + Clone + Send + Sync + 'static,
@@ -100,7 +138,7 @@ where
     ResBody::Error: std::error::Error + Send + Sync + 'static,
     ResBody::Data: Send,
 {
-    #[instrument(name = "request", skip_all, fields(method_names = %req.method_names().take(3).format(", ").to_string()))]
+    #[instrument(name = "request", skip_all, fields(method_names = %MethodNames(&req)))]
     async fn do_hyper(self, req: RequestPacket) -> TransportResult<ResponsePacket> {
         debug!(count = req.len(), "sending request packet to server");
 
@@ -109,15 +147,26 @@ where
             .uri(self.url.as_str())
             .header(header::CONTENT_TYPE, header::HeaderValue::from_static("application/json"));
 
-        // Add any additional headers from the request packet.
-        for (name, value) in req.headers().iter() {
-            builder = builder.header(name, value);
+        // Avoid creating an intermediate header map for a single request. Batches
+        // still use the packet's merge order for repeated headers.
+        if let RequestPacket::Single(single) = &req {
+            if let Some(headers) = single.headers() {
+                for (name, value) in headers {
+                    builder = builder.header(name, value);
+                }
+            }
+        } else {
+            for (name, value) in req.headers().iter() {
+                builder = builder.header(name, value);
+            }
         }
 
         // Hyper does not send the URL userinfo, so send it as basic auth unless the request
         // already carries credentials.
         if let Some(headers) = builder.headers_mut() {
-            if !headers.contains_key(header::AUTHORIZATION) {
+            if (!self.url.username().is_empty() || self.url.password().is_some())
+                && !headers.contains_key(header::AUTHORIZATION)
+            {
                 if let Some(auth) = Authorization::extract_from_url(&self.url) {
                     let mut value = header::HeaderValue::try_from(auth.to_string())
                         .map_err(TransportErrorKind::custom)?;
@@ -127,9 +176,7 @@ where
             }
         }
 
-        let ser = req.serialize().map_err(TransportError::ser_err)?;
-        // convert the Box<RawValue> into a hyper request<B>
-        let body = ser.get().as_bytes().to_owned().into();
+        let body = packet_into_bytes(req).into();
 
         let req = builder.body(body).map_err(TransportErrorKind::custom)?;
 
@@ -211,5 +258,129 @@ where
             port = this.url.port_or_known_default(),
         );
         Box::pin(this.do_hyper(req).instrument(span.or_current()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_json_rpc::{Request, SerializedRequest};
+    use serde_json::value::RawValue;
+
+    fn make_req(id: u64, method: &'static str, raw_params: &str) -> SerializedRequest {
+        let params = RawValue::from_string(raw_params.to_owned()).unwrap();
+        Request::new(method, id.into(), params).serialize().unwrap()
+    }
+
+    #[test]
+    fn method_names_preserves_width_precision_and_repeat_formatting() {
+        let packet = RequestPacket::Batch(vec![
+            make_req(1, "eth_call", "[]"),
+            make_req(2, "eth_blockNumber", "[]"),
+            make_req(3, "eth_chainId", "[]"),
+            make_req(4, "net_version", "[]"),
+        ]);
+        let display = MethodNames(&packet);
+        let expected = "eth_call, eth_blockNumber, eth_chainId";
+        assert_eq!(format!("{display}"), expected);
+        assert_eq!(format!("{display}"), expected);
+        assert_eq!(format!("{display:>12.3}"), "         eth");
+        assert_eq!(format!("{display:<6.3}"), "eth   ");
+    }
+
+    #[test]
+    fn packet_into_bytes_matches_packet_serialize() {
+        let single =
+            RequestPacket::Single(make_req(1, "eth_call", r#"  [ "β€🚀", { "k":1, "k":2 } ]  "#));
+        let empty = RequestPacket::Batch(vec![]);
+        let singleton = RequestPacket::Batch(vec![make_req(1, "eth_chainId", "[]")]);
+        let multi = RequestPacket::Batch(vec![
+            make_req(1, "eth_call", r#"["α"]"#),
+            make_req(2, "eth_getLogs", r#"[{"a":1,"a":2}]"#),
+        ]);
+
+        for packet in [single, empty, singleton, multi] {
+            let expected = packet.clone().serialize().unwrap().get().as_bytes().to_vec();
+            assert_eq!(packet_into_bytes(packet), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn do_hyper_preserves_repeated_headers_and_auth_precedence() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct CaptureService {
+            captured: Arc<Mutex<Vec<hyper::HeaderMap>>>,
+        }
+
+        impl Service<hyper::Request<Vec<u8>>> for CaptureService {
+            type Response = hyper::Response<http_body_util::Full<Bytes>>;
+            type Error = std::io::Error;
+            type Future = std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+            >;
+
+            fn poll_ready(
+                &mut self,
+                _cx: &mut task::Context<'_>,
+            ) -> task::Poll<Result<(), Self::Error>> {
+                task::Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: hyper::Request<Vec<u8>>) -> Self::Future {
+                self.captured.lock().unwrap().push(req.headers().clone());
+                let body = br#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#.to_vec();
+                let resp = hyper::Response::new(http_body_util::Full::new(Bytes::from(body)));
+                Box::pin(async move { Ok(resp) })
+            }
+        }
+
+        let svc = CaptureService::default();
+        let url: url::Url = "http://user:pass@localhost:8545".parse().unwrap();
+        let client = HyperClient::with_service(svc.clone());
+
+        // Single request: repeated custom headers preserved, URL userinfo supplies basic auth.
+        let mut req1 = make_req(1, "eth_blockNumber", "[]");
+        req1.headers_mut().append("x-custom", header::HeaderValue::from_static("a"));
+        req1.headers_mut().append("x-custom", header::HeaderValue::from_static("b"));
+        Http::with_client(client.clone(), url.clone())
+            .do_hyper(RequestPacket::Single(req1))
+            .await
+            .unwrap();
+
+        // Single request with explicit Authorization: must take precedence over URL userinfo.
+        let mut req2 = make_req(2, "eth_blockNumber", "[]");
+        req2.headers_mut()
+            .insert(header::AUTHORIZATION, header::HeaderValue::from_static("Bearer explicit"));
+        Http::with_client(client.clone(), url.clone())
+            .do_hyper(RequestPacket::Single(req2))
+            .await
+            .unwrap();
+
+        // Batch request: repeated headers across entries preserved in packet merge order.
+        let mut b1 = make_req(1, "eth_blockNumber", "[]");
+        b1.headers_mut().append("x-custom", header::HeaderValue::from_static("first"));
+        let mut b2 = make_req(2, "eth_chainId", "[]");
+        b2.headers_mut().append("x-custom", header::HeaderValue::from_static("second"));
+        Http::with_client(client, url).do_hyper(RequestPacket::Batch(vec![b1, b2])).await.unwrap();
+
+        let captured = svc.captured.lock().unwrap();
+        assert_eq!(captured.len(), 3);
+
+        let custom1: Vec<&str> =
+            captured[0].get_all("x-custom").iter().map(|v| v.to_str().unwrap()).collect();
+        assert_eq!(custom1, vec!["a", "b"]);
+        let auth1 = captured[0].get(header::AUTHORIZATION).unwrap();
+        assert_eq!(auth1, "Basic dXNlcjpwYXNz");
+        assert!(auth1.is_sensitive());
+
+        assert_eq!(captured[1].get(header::AUTHORIZATION).unwrap(), "Bearer explicit");
+        assert_eq!(captured[1].get_all(header::AUTHORIZATION).iter().count(), 1);
+
+        let custom_batch: Vec<&str> =
+            captured[2].get_all("x-custom").iter().map(|v| v.to_str().unwrap()).collect();
+        assert_eq!(custom_batch, vec!["first", "second"]);
+        assert_eq!(captured[2].get(header::AUTHORIZATION).unwrap(), "Basic dXNlcjpwYXNz");
     }
 }
