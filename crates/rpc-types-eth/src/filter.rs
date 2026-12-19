@@ -1028,6 +1028,51 @@ impl serde::Serialize for Filter {
     {
         use serde::ser::SerializeStruct;
 
+        struct SerializeFilterSetValue<'a, T: Eq + Hash>(&'a FilterSet<T>);
+
+        impl<T: Eq + Hash + serde::Serialize> serde::Serialize for SerializeFilterSetValue<'_, T> {
+            #[inline]
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                if self.0.len() == 1 {
+                    if let Some(val) = self.0.iter().next() {
+                        return val.serialize(serializer);
+                    }
+                }
+                serializer.collect_seq(self.0.iter())
+            }
+        }
+
+        struct SerializeFilterSetOpt<'a, T: Eq + Hash>(&'a FilterSet<T>);
+
+        impl<T: Eq + Hash + serde::Serialize> serde::Serialize for SerializeFilterSetOpt<'_, T> {
+            #[inline]
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                if self.0.is_empty() {
+                    serializer.serialize_none()
+                } else {
+                    serializer.serialize_some(&SerializeFilterSetValue(self.0))
+                }
+            }
+        }
+
+        struct SerializeTopics<'a>(&'a [Topic]);
+
+        impl serde::Serialize for SerializeTopics<'_> {
+            #[inline]
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                serializer.collect_seq(self.0.iter().map(SerializeFilterSetOpt))
+            }
+        }
+
         let mut s = serializer.serialize_struct("Filter", 5)?;
         match self.block_option {
             FilterBlockOption::Range { from_block, to_block } => {
@@ -1043,13 +1088,11 @@ impl serde::Serialize for Filter {
             FilterBlockOption::AtBlockHash(ref h) => s.serialize_field("blockHash", h)?,
         }
 
-        if let Some(address) = self.address.to_value_or_array() {
-            s.serialize_field("address", &address)?;
+        if !self.address.is_empty() {
+            s.serialize_field("address", &SerializeFilterSetValue(&self.address))?;
         }
 
-        let filtered_topics =
-            self.required_topics().iter().map(Topic::to_value_or_array).collect::<Vec<_>>();
-        s.serialize_field("topics", &filtered_topics)?;
+        s.serialize_field("topics", &SerializeTopics(self.required_topics()))?;
 
         s.end()
     }
