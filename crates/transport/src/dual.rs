@@ -29,6 +29,9 @@ where
 /// This is useful for building clients that abstract over multiple backends or protocols,
 /// routing requests flexibly without having to commit to a single transport implementation.
 ///
+/// Both transports have to be ready before the handler picks one, so they must not share a
+/// concurrency limit: one could hold the permit that the other is waiting for.
+///
 /// All higher-level types can use  [`DualTransport`] internally to support multiple transport
 /// strategies.
 #[derive(Debug, Clone)]
