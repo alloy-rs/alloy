@@ -4,7 +4,14 @@ use tower::Service;
 
 /// Trait that determines how to dispatch a request given two transports.
 pub trait DualTransportHandler<L, R> {
-    /// The type of the future returned by the transport.
+    /// Dispatches the request and returns the response future.
+    ///
+    /// Both transports have been polled ready, so each can be called once without polling it
+    /// again. Every further call needs its own [`Service::poll_ready`].
+    ///
+    /// A transport keeps the capacity it reserved until it is called or dropped. Drop the unused
+    /// transport before waiting for the response, and don't send the request through a clone while
+    /// holding on to the original.
     fn call(&self, request: RequestPacket, left: L, right: R) -> TransportFut<'static>;
 }
 
@@ -25,6 +32,9 @@ where
 ///
 /// This is useful for building clients that abstract over multiple backends or protocols,
 /// routing requests flexibly without having to commit to a single transport implementation.
+///
+/// Both transports have to be ready before the handler picks one, so they must not share a
+/// concurrency limit: one could hold the permit that the other is waiting for.
 ///
 /// All higher-level types can use  [`DualTransport`] internally to support multiple transport
 /// strategies.
@@ -88,17 +98,27 @@ where
 
     #[inline]
     fn call(&mut self, req: RequestPacket) -> Self::Future {
-        self.handler.call(req, self.left.clone(), self.right.clone())
+        // Readiness belongs to the instances that were polled, clones start out unready.
+        let left = self.left.clone();
+        let left = std::mem::replace(&mut self.left, left);
+        let right = self.right.clone();
+        let right = std::mem::replace(&mut self.right, right);
+        self.handler.call(req, left, right)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BoxTransport;
     use alloy_json_rpc::{Id, Request, Response, ResponsePayload};
     use alloy_primitives::B256;
     use serde_json::value::RawValue;
-    use std::task::{Context, Poll};
+    use std::{
+        task::{Context, Poll},
+        time::Duration,
+    };
+    use tower::{limit::ConcurrencyLimit, ServiceExt};
 
     /// Helper function that transforms a closure to a alloy transport service
     fn request_fn<T>(f: T) -> RequestFn<T>
@@ -192,5 +212,34 @@ mod tests {
         let _ = dual_transport.call(req_odd).await.unwrap();
 
         assert!(rx.try_recv().is_err(), "Received unexpected request for odd ID");
+    }
+
+    #[tokio::test]
+    async fn handler_gets_the_polled_transports() {
+        // Panics when it is called without the permit that `poll_ready` acquires.
+        let limited = || {
+            let inner = request_fn(|_| Box::pin(async { Ok(make_hash_response()) }));
+            BoxTransport::new(ServiceExt::<RequestPacket>::map_future(
+                ConcurrencyLimit::new(inner, 1),
+                |future| -> TransportFut<'static> { Box::pin(future) },
+            ))
+        };
+        let handler = |req: RequestPacket, mut left: BoxTransport, mut right: BoxTransport| {
+            if req.method_names().any(|method| method == "left") {
+                left.call(req)
+            } else {
+                right.call(req)
+            }
+        };
+        let mut transport = DualTransport::new(limited(), limited(), handler);
+
+        // The transport outlives each request, so a permit it kept on either side would block the
+        // next one.
+        for method in ["left", "right", "left"] {
+            let request = Request::new(method, Id::Number(1), ()).serialize().unwrap();
+            let ready = tokio::time::timeout(Duration::from_secs(5), transport.ready());
+            let response = ready.await.unwrap().unwrap().call(RequestPacket::Single(request));
+            response.await.unwrap();
+        }
     }
 }
