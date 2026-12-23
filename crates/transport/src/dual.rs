@@ -8,6 +8,10 @@ pub trait DualTransportHandler<L, R> {
     ///
     /// Both transports have been polled ready, so each can be called once without polling it
     /// again. Every further call needs its own [`Service::poll_ready`].
+    ///
+    /// A transport keeps the capacity it reserved until it is called or dropped. Drop the unused
+    /// transport before waiting for the response, and don't send the request through a clone while
+    /// holding on to the original.
     fn call(&self, request: RequestPacket, left: L, right: R) -> TransportFut<'static>;
 }
 
