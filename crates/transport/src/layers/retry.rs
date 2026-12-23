@@ -12,7 +12,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tower::{Layer, Service};
+use tower::{Layer, Service, ServiceExt};
 use tracing::trace;
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -352,6 +352,10 @@ where
                     );
 
                     sleep(total_backoff).await;
+
+                    // The caller's `poll_ready` only covers the first attempt. A service that
+                    // fails to become ready must be discarded, so its error is not retried.
+                    inner.ready().await?;
                 } else {
                     // An error payload is returned as received, so the other responses of a
                     // batch still reach their callers.
@@ -399,6 +403,7 @@ fn compute_unit_offset_in_secs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tower::limit::ConcurrencyLimit;
 
     #[tokio::test]
     async fn backoff_hint_receives_retry_number() {
@@ -616,5 +621,83 @@ mod tests {
 
         drop(future);
         assert_eq!(Arc::strong_count(&state), 2);
+    }
+
+    #[tokio::test]
+    async fn retries_wait_for_inner_readiness() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let inner_calls = calls.clone();
+        let inner = tower::service_fn(move |_| -> TransportFut<'static> {
+            inner_calls.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async {
+                // Holds the permit while the other request asks for it.
+                tokio::task::yield_now().await;
+                Err(TransportErrorKind::http_error(429, "rate limited".to_owned()))
+            })
+        });
+        // Panics when it is called without the permit that `poll_ready` acquires.
+        let inner = ConcurrencyLimit::new(inner, 1)
+            .map_future(|future| -> TransportFut<'static> { Box::pin(future) });
+        let service = RetryBackoffLayer::new(2, 0, u64::MAX).layer(inner);
+        let request = RequestPacket::Single(
+            alloy_json_rpc::Request::new("test", alloy_json_rpc::Id::Number(1), ())
+                .serialize()
+                .unwrap(),
+        );
+
+        // Both requests compete for the only permit, so retries have to wait for it.
+        let (first, second) =
+            tokio::join!(service.clone().oneshot(request.clone()), service.oneshot(request));
+        for result in [first, second] {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "Max retries exceeded HTTP error 429 with body: rate limited"
+            );
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 6);
+    }
+
+    #[tokio::test]
+    async fn readiness_error_ends_retries() {
+        /// Fails every call, and is no longer ready after the first one.
+        #[derive(Clone, Default)]
+        struct ClosesAfterCall {
+            calls: Arc<AtomicU32>,
+        }
+
+        impl Service<RequestPacket> for ClosesAfterCall {
+            type Response = ResponsePacket;
+            type Error = TransportError;
+            type Future = TransportFut<'static>;
+
+            fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(if self.calls.load(Ordering::Relaxed) == 0 {
+                    Ok(())
+                } else {
+                    Err(TransportErrorKind::http_error(503, "closed".to_owned()))
+                })
+            }
+
+            fn call(&mut self, _request: RequestPacket) -> Self::Future {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async {
+                    Err(TransportErrorKind::http_error(429, "rate limited".to_owned()))
+                })
+            }
+        }
+
+        let inner = ClosesAfterCall::default();
+        let calls = inner.calls.clone();
+        let service = RetryBackoffLayer::new(3, 0, 10).layer(inner);
+        let request = RequestPacket::Single(
+            alloy_json_rpc::Request::new("test", alloy_json_rpc::Id::Number(1), ())
+                .serialize()
+                .unwrap(),
+        );
+
+        // The policy would retry a 503 returned by `call`.
+        let err = service.oneshot(request).await.unwrap_err();
+        assert_eq!(err.to_string(), "HTTP error 503 with body: closed");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 }
