@@ -146,11 +146,9 @@ where
             Ok(token) => {
                 req.headers_mut().insert(AUTHORIZATION, token);
 
-                let mut this = self.clone();
+                let response = self.inner.call(req);
 
-                Box::pin(
-                    async move { this.inner.call(req).await.map_err(TransportErrorKind::custom) },
-                )
+                Box::pin(async move { response.await.map_err(TransportErrorKind::custom) })
             }
             Err(e) => Box::pin(async move { Err(e) }),
         }
@@ -196,10 +194,12 @@ mod tests {
     use crate::Http;
     use alloy_json_rpc::{Id, Request as RpcRequest, SerializedRequest};
     use alloy_transport::BoxTransport;
+    use std::{io, time::Duration};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+    use tower::{limit::ConcurrencyLimit, ServiceExt};
 
     fn request(id: u64) -> SerializedRequest {
         RpcRequest::new("eth_chainId", Id::Number(id), ()).serialize().unwrap()
@@ -246,5 +246,23 @@ mod tests {
             .collect::<Vec<_>>();
         let [value] = values.as_slice() else { panic!("{values:?}") };
         secret.validate(value.strip_prefix("Bearer ").unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn calls_the_polled_inner_service() {
+        let inner = tower::service_fn(|request: Request<Vec<u8>>| async move {
+            assert!(request.headers().contains_key(AUTHORIZATION));
+            Ok::<_, io::Error>(Response::new(()))
+        });
+        // Panics when it is called without the permit that `poll_ready` acquires.
+        let inner = ConcurrencyLimit::new(inner, 1);
+        let mut service = AuthLayer::new(JwtSecret::random()).layer(inner);
+
+        // The service outlives each request, so a permit it kept would block the next one.
+        for _ in 0..2 {
+            let request = Request::new(Vec::new());
+            let response = async { service.ready().await?.call(request).await };
+            tokio::time::timeout(Duration::from_secs(5), response).await.unwrap().unwrap();
+        }
     }
 }
