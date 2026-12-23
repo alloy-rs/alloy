@@ -260,9 +260,9 @@ mod tests {
 
         // The service outlives each request, so a permit it kept would block the next one.
         for _ in 0..2 {
-            let ready = ServiceExt::<Request<Vec<u8>>>::ready(&mut service);
-            let ready = tokio::time::timeout(Duration::from_secs(5), ready).await.unwrap();
-            ready.unwrap().call(Request::new(Vec::new())).await.unwrap();
+            let request = Request::new(Vec::new());
+            let response = async { service.ready().await?.call(request).await };
+            tokio::time::timeout(Duration::from_secs(5), response).await.unwrap().unwrap();
         }
     }
 }

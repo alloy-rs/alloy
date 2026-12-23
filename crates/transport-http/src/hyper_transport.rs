@@ -237,8 +237,9 @@ mod tests {
 
         // The transport outlives each request, so a permit it kept would block the next one.
         for _ in 0..2 {
-            let ready = tokio::time::timeout(Duration::from_secs(5), transport.ready());
-            let err = ready.await.unwrap().unwrap().call(request.clone()).await.unwrap_err();
+            let response = async { transport.ready().await?.call(request.clone()).await };
+            let response = tokio::time::timeout(Duration::from_secs(5), response).await.unwrap();
+            let err = response.unwrap_err();
             assert_eq!(err.to_string(), "unreachable");
         }
     }
