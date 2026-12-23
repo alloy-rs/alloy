@@ -196,14 +196,16 @@ where
     type Future = TransportFut<'static>;
 
     #[inline]
-    fn poll_ready(&mut self, _cx: &mut task::Context<'_>) -> task::Poll<Result<(), Self::Error>> {
-        // `hyper` always returns `Ok(())`.
-        task::Poll::Ready(Ok(()))
+    fn poll_ready(&mut self, cx: &mut task::Context<'_>) -> task::Poll<Result<(), Self::Error>> {
+        // `hyper` is always ready, but the layers applied to the client may not be.
+        self.client.service.poll_ready(cx).map_err(TransportErrorKind::custom)
     }
 
     #[inline]
     fn call(&mut self, req: RequestPacket) -> Self::Future {
+        // Readiness belongs to the instance that was polled, a clone starts out unready.
         let this = self.clone();
+        let this = std::mem::replace(self, this);
         let span = debug_span!(
             "HyperTransport",
             scheme = this.url.scheme(),
@@ -211,5 +213,33 @@ where
             port = this.url.port_or_known_default(),
         );
         Box::pin(this.do_hyper(req).instrument(span.or_current()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_json_rpc::Id;
+    use std::{io, time::Duration};
+    use tower::{limit::ConcurrencyLimit, ServiceExt};
+
+    #[tokio::test]
+    async fn calls_the_polled_inner_service() {
+        let inner = tower::service_fn(|_: Request<Full<Bytes>>| async {
+            Err::<HyperResponse, _>(io::Error::other("unreachable"))
+        });
+        // Panics when it is called without the permit that `poll_ready` acquires.
+        let client = HyperClient::with_service(ConcurrencyLimit::new(inner, 1));
+        let mut transport = Http::with_client(client, "http://localhost".parse().unwrap());
+        let request = RequestPacket::Single(
+            alloy_json_rpc::Request::new("test", Id::Number(1), ()).serialize().unwrap(),
+        );
+
+        // The transport outlives each request, so a permit it kept would block the next one.
+        for _ in 0..2 {
+            let ready = tokio::time::timeout(Duration::from_secs(5), transport.ready());
+            let err = ready.await.unwrap().unwrap().call(request.clone()).await.unwrap_err();
+            assert_eq!(err.to_string(), "unreachable");
+        }
     }
 }
