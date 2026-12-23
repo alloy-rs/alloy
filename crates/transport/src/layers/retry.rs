@@ -629,7 +629,11 @@ mod tests {
         let inner_calls = calls.clone();
         let inner = tower::service_fn(move |_| -> TransportFut<'static> {
             inner_calls.fetch_add(1, Ordering::Relaxed);
-            Box::pin(async { Err(TransportErrorKind::http_error(429, "rate limited".to_owned())) })
+            Box::pin(async {
+                // Holds the permit while the other request asks for it.
+                tokio::task::yield_now().await;
+                Err(TransportErrorKind::http_error(429, "rate limited".to_owned()))
+            })
         });
         // Panics when it is called without the permit that `poll_ready` acquires.
         let inner = ConcurrencyLimit::new(inner, 1)
@@ -641,7 +645,7 @@ mod tests {
                 .unwrap(),
         );
 
-        // Both requests compete for the only permit on every attempt.
+        // Both requests compete for the only permit, so retries have to wait for it.
         let (first, second) =
             tokio::join!(service.clone().oneshot(request.clone()), service.oneshot(request));
         for result in [first, second] {
