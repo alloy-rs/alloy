@@ -2,8 +2,8 @@
 
 use crate::{
     utils::{
-        extract_endpoint, extract_value, read_line_unbuffered, unused_port, GracefulShutdown,
-        LineReader, StartupGuard,
+        extract_endpoint, extract_value, format_endpoint, read_line_unbuffered, unused_port,
+        GracefulShutdown, LineReader, StartupGuard,
     },
     NodeError, NODE_DIAL_LOOP_TIMEOUT, NODE_STARTUP_TIMEOUT,
 };
@@ -104,12 +104,12 @@ impl GethInstance {
     /// Returns the HTTP endpoint of this instance
     #[doc(alias = "http_endpoint")]
     pub fn endpoint(&self) -> String {
-        format!("http://{}:{}", self.host, self.port)
+        format_endpoint("http", &self.host, self.port)
     }
 
     /// Returns the Websocket endpoint of this instance
     pub fn ws_endpoint(&self) -> String {
-        format!("ws://{}:{}", self.host, self.port)
+        format_endpoint("ws", &self.host, self.port)
     }
 
     /// Returns the IPC endpoint of this instance
