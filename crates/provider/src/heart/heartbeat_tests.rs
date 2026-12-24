@@ -455,7 +455,7 @@ async fn receipt_seeded_public_watches_require_canonical_inclusion() {
     asserter.push_success(&fork_block(11, 31, &[]));
 
     let builder = PendingTransactionBuilder::new(provider.root().clone(), TX);
-    let mut watch = Box::pin(builder.with_required_confirmations(2).watch());
+    let mut watch = std::pin::pin!(builder.with_required_confirmations(2).watch());
     assert!(watch.as_mut().now_or_never().is_none());
     settle().await;
     assert!(watch.as_mut().now_or_never().is_none(), "unchecked receipt confirmed");

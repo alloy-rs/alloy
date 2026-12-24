@@ -400,8 +400,11 @@ where
 mod tests {
     use super::*;
     use crate::ProviderBuilder;
-    use alloy_consensus::{SidecarBuilder, SimpleCoder, Transaction};
-    use alloy_eips::eip4844::DATA_GAS_PER_BLOB;
+    use alloy_consensus::Transaction;
+    use alloy_eips::{
+        eip4844::{Blob, BlobTransactionSidecar, Bytes48, DATA_GAS_PER_BLOB},
+        eip7594::BlobTransactionSidecarEip7594,
+    };
     use alloy_network::Ethereum;
     use alloy_primitives::{address, U256};
     use alloy_rpc_types_eth::{Block, FeeHistory, TransactionRequest};
@@ -446,10 +449,13 @@ mod tests {
     }
 
     async fn assert_blob_gas_filled(max_fee_per_blob_gas: Option<u128>) {
-        let provider = ProviderBuilder::new().connect_anvil_with_wallet();
-
-        let sidecar: SidecarBuilder<SimpleCoder> = SidecarBuilder::from_slice(b"Hello World");
-        let sidecar = sidecar.build_4844().unwrap();
+        // Anvil does not validate blobs when it impersonates, so neither side loads the trusted
+        // setup, which takes seconds.
+        let provider = ProviderBuilder::new()
+            .connect_anvil_with_wallet_and_config(|anvil| anvil.auto_impersonate())
+            .unwrap();
+        let sidecar =
+            BlobTransactionSidecar::new(vec![Blob::ZERO], vec![Bytes48::ZERO], vec![Bytes48::ZERO]);
 
         let tx = TransactionRequest {
             to: Some(address!("d8dA6BF26964aF9D7eEd9e03E53415D37aA96045").into()),
@@ -638,9 +644,10 @@ mod tests {
 
     #[test]
     fn eip7594_sidecar_marks_blob_gas_filler_ready() {
-        let sidecar =
-            SidecarBuilder::<SimpleCoder>::from_slice(b"Hello World").build_7594().unwrap();
-        let tx = TransactionRequest { sidecar: Some(sidecar.into()), ..Default::default() };
+        let tx = TransactionRequest {
+            sidecar: Some(BlobTransactionSidecarEip7594::default().into()),
+            ..Default::default()
+        };
 
         assert_eq!(
             <BlobGasFiller as TxFiller<Ethereum>>::status(&BlobGasFiller::default(), &tx),
@@ -650,9 +657,10 @@ mod tests {
 
     #[tokio::test]
     async fn blob_gas_estimate_is_floored() {
-        let sidecar =
-            SidecarBuilder::<SimpleCoder>::from_slice(b"Hello World").build_4844().unwrap();
-        let tx = TransactionRequest { sidecar: Some(sidecar.into()), ..Default::default() };
+        let tx = TransactionRequest {
+            sidecar: Some(BlobTransactionSidecar::default().into()),
+            ..Default::default()
+        };
         let fee_history = FeeHistory { base_fee_per_blob_gas: vec![0, 0], ..Default::default() };
 
         for (estimator, expected) in [

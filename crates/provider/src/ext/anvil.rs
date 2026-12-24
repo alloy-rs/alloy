@@ -1082,45 +1082,24 @@ mod tests {
 
     #[tokio::test]
     async fn test_anvil_block_timestamp_interval() {
+        // Far more than the test takes, so wall clock time cannot produce the same timestamp.
+        const INTERVAL: u64 = 100;
+
         let provider = ProviderBuilder::new().connect_anvil();
+        let latest_timestamp = || async {
+            let block = provider.get_block_by_number(BlockNumberOrTag::Latest).await.unwrap();
+            block.unwrap().header.timestamp
+        };
 
-        provider.anvil_set_block_timestamp_interval(1).await.unwrap();
-
-        let start_timestamp = provider
-            .get_block_by_number(BlockNumberOrTag::Latest)
-            .await
-            .unwrap()
-            .unwrap()
-            .header
-            .timestamp;
-
-        tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-
+        let start = latest_timestamp().await;
+        provider.anvil_set_block_timestamp_interval(INTERVAL).await.unwrap();
         provider.evm_mine(None).await.unwrap();
-
-        let latest_block =
-            provider.get_block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
-
-        assert_eq!(latest_block.header.timestamp, start_timestamp + 1);
+        let with_interval = latest_timestamp().await;
+        assert_eq!(with_interval, start + INTERVAL);
 
         provider.anvil_remove_block_timestamp_interval().await.unwrap();
-
         provider.evm_mine(None).await.unwrap();
-
-        let start_timestamp = provider
-            .get_block_by_number(BlockNumberOrTag::Latest)
-            .await
-            .unwrap()
-            .unwrap()
-            .header
-            .timestamp;
-
-        tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-
-        let latest_block =
-            provider.get_block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
-
-        assert_eq!(latest_block.header.timestamp, start_timestamp);
+        assert!(latest_timestamp().await < with_interval + INTERVAL);
     }
 
     #[tokio::test]

@@ -1822,7 +1822,6 @@ mod tests {
         );
     }
 
-    #[test]
     #[cfg(feature = "kzg")]
     fn validate_7594_sidecar() {
         let sidecar =
@@ -1837,7 +1836,6 @@ mod tests {
         );
     }
 
-    #[test]
     #[cfg(feature = "kzg")]
     fn validate_7594_sidecar_rejects_more_blobs_than_commitments() {
         let settings = EnvKzgSettings::Default.get();
@@ -1865,7 +1863,6 @@ mod tests {
         );
     }
 
-    #[test]
     #[cfg(feature = "kzg")]
     fn validate_7594_sidecar_rejects_fewer_blobs_than_commitments() {
         let settings = EnvKzgSettings::Default.get();
@@ -1891,7 +1888,16 @@ mod tests {
         );
     }
 
+    // nextest runs every test in its own process, and each would load the trusted setup again,
+    // which takes seconds. Cases that need it are plain functions that share a test.
     #[test]
+    #[cfg(feature = "kzg")]
+    fn kzg_validate() {
+        validate_7594_sidecar();
+        validate_7594_sidecar_rejects_more_blobs_than_commitments();
+        validate_7594_sidecar_rejects_fewer_blobs_than_commitments();
+    }
+
     #[cfg(feature = "kzg")]
     fn compute_cells_for_7594_sidecar() {
         let settings = EnvKzgSettings::Default.get();
@@ -1943,7 +1949,6 @@ mod tests {
         cell_mask.matching_cells_from_computed_cells(&cells).unwrap()
     }
 
-    #[test]
     #[cfg(feature = "kzg")]
     fn recover_sidecar_from_complete_cells() {
         let settings = EnvKzgSettings::Default.get();
@@ -1988,7 +1993,6 @@ mod tests {
 
     /// Multiple blobs are recovered from a shared, non-contiguous set containing the minimum
     /// number of cells required for each blob.
-    #[test]
     #[cfg(feature = "kzg")]
     fn recover_sparse_blobs_from_minimum_cells() {
         let settings = EnvKzgSettings::Default.get();
@@ -2017,7 +2021,6 @@ mod tests {
         assert_eq!(recovered.cell_proofs, sidecar.cell_proofs);
     }
 
-    #[test]
     #[cfg(feature = "kzg")]
     fn recover_sparse_blobs_rejects_insufficient_cells() {
         let settings = EnvKzgSettings::Default.get();
@@ -2041,7 +2044,6 @@ mod tests {
         ));
     }
 
-    #[test]
     #[cfg(feature = "kzg")]
     fn recover_sparse_blobs_rejects_mismatched_cell_count() {
         let settings = EnvKzgSettings::Default.get();
@@ -2064,7 +2066,6 @@ mod tests {
         ));
     }
 
-    #[test]
     #[cfg(feature = "kzg")]
     fn recover_sparse_blobs_rejects_commitment_mismatch() {
         let settings = EnvKzgSettings::Default.get();
@@ -2087,7 +2088,6 @@ mod tests {
     }
 
     /// A cell that no longer matches the commitment must not produce a sidecar.
-    #[test]
     #[cfg(feature = "kzg")]
     fn recover_sparse_blobs_rejects_corrupted_cells() {
         let settings = EnvKzgSettings::Default.get();
@@ -2107,6 +2107,17 @@ mod tests {
             settings,
         )
         .is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "kzg")]
+    fn kzg_recover() {
+        recover_sidecar_from_complete_cells();
+        recover_sparse_blobs_from_minimum_cells();
+        recover_sparse_blobs_rejects_insufficient_cells();
+        recover_sparse_blobs_rejects_mismatched_cell_count();
+        recover_sparse_blobs_rejects_commitment_mismatch();
+        recover_sparse_blobs_rejects_corrupted_cells();
     }
 
     #[test]
@@ -2150,7 +2161,6 @@ mod tests {
         assert!(matches.is_empty());
     }
 
-    #[test]
     #[cfg(feature = "kzg")]
     fn match_versioned_hashes_cells_for_7594_sidecar() {
         let settings = EnvKzgSettings::Default.get();
@@ -2196,7 +2206,6 @@ mod tests {
         assert_eq!(default_matches, vec![(0, cells_and_proofs)]);
     }
 
-    #[test]
     #[cfg(feature = "kzg")]
     fn match_versioned_hashes_cells_only_computes_matched_blobs() {
         let settings = EnvKzgSettings::Default.get();
@@ -2242,7 +2251,6 @@ mod tests {
         assert_eq!(matches, vec![(0, data_cells)]);
     }
 
-    #[test]
     #[cfg(feature = "kzg")]
     fn blob_data_cells_match_computed_cells() {
         let mut blob = Blob::ZERO;
@@ -2257,6 +2265,15 @@ mod tests {
         for (data_cell, computed_cell) in data_cells.iter().zip(computed.iter()) {
             assert_eq!(data_cell, &computed_cell.to_bytes());
         }
+    }
+
+    #[test]
+    #[cfg(feature = "kzg")]
+    fn kzg_cells() {
+        compute_cells_for_7594_sidecar();
+        match_versioned_hashes_cells_for_7594_sidecar();
+        match_versioned_hashes_cells_only_computes_matched_blobs();
+        blob_data_cells_match_computed_cells();
     }
 
     #[test]

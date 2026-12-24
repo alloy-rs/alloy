@@ -178,4 +178,5 @@ tower-http = "0.6.1"
 [profile.dev.package]
 blst.opt-level = 3
 c-kzg.opt-level = 3
+scrypt.opt-level = 3
 secp256k1-sys.opt-level = 3
