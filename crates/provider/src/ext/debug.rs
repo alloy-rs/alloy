@@ -675,18 +675,15 @@ mod test {
     #[tokio::test]
     async fn call_debug_get_raw_header() {
         async_ci_only(|| async move {
-            run_with_tempdir("geth-test-", |temp_dir| async move {
-                let geth = Geth::new().disable_discovery().data_dir(temp_dir).spawn();
-                let provider = ProviderBuilder::new().connect_http(geth.endpoint_url());
+            let geth = Geth::new().spawn();
+            let provider = ProviderBuilder::new().connect_http(geth.endpoint_url());
 
-                let rlp_header = provider
-                    .debug_get_raw_header(BlockId::Number(BlockNumberOrTag::Latest))
-                    .await
-                    .expect("debug_getRawHeader call should succeed");
+            let rlp_header = provider
+                .debug_get_raw_header(BlockId::Number(BlockNumberOrTag::Latest))
+                .await
+                .expect("debug_getRawHeader call should succeed");
 
-                assert!(!rlp_header.is_empty());
-            })
-            .await;
+            assert!(!rlp_header.is_empty());
         })
         .await;
     }
@@ -694,18 +691,15 @@ mod test {
     #[tokio::test]
     async fn call_debug_get_raw_block() {
         async_ci_only(|| async move {
-            run_with_tempdir("geth-test-", |temp_dir| async move {
-                let geth = Geth::new().disable_discovery().data_dir(temp_dir).spawn();
-                let provider = ProviderBuilder::new().connect_http(geth.endpoint_url());
+            let geth = Geth::new().spawn();
+            let provider = ProviderBuilder::new().connect_http(geth.endpoint_url());
 
-                let rlp_block = provider
-                    .debug_get_raw_block(BlockId::Number(BlockNumberOrTag::Latest))
-                    .await
-                    .expect("debug_getRawBlock call should succeed");
+            let rlp_block = provider
+                .debug_get_raw_block(BlockId::Number(BlockNumberOrTag::Latest))
+                .await
+                .expect("debug_getRawBlock call should succeed");
 
-                assert!(!rlp_block.is_empty());
-            })
-            .await;
+            assert!(!rlp_block.is_empty());
         })
         .await;
     }
@@ -713,16 +707,12 @@ mod test {
     #[tokio::test]
     async fn call_debug_get_raw_receipts() {
         async_ci_only(|| async move {
-            run_with_tempdir("geth-test-", |temp_dir| async move {
-                let geth = Geth::new().disable_discovery().data_dir(temp_dir).spawn();
-                let provider = ProviderBuilder::new().connect_http(geth.endpoint_url());
+            let geth = Geth::new().spawn();
+            let provider = ProviderBuilder::new().connect_http(geth.endpoint_url());
 
-                let result = provider
-                    .debug_get_raw_receipts(BlockId::Number(BlockNumberOrTag::Latest))
-                    .await;
-                assert!(result.is_ok());
-            })
-            .await;
+            let result =
+                provider.debug_get_raw_receipts(BlockId::Number(BlockNumberOrTag::Latest)).await;
+            assert!(result.is_ok());
         })
         .await;
     }
@@ -730,14 +720,11 @@ mod test {
     #[tokio::test]
     async fn call_debug_get_bad_blocks() {
         async_ci_only(|| async move {
-            run_with_tempdir("geth-test-", |temp_dir| async move {
-                let geth = Geth::new().disable_discovery().data_dir(temp_dir).spawn();
-                let provider = ProviderBuilder::new().connect_http(geth.endpoint_url());
+            let geth = Geth::new().spawn();
+            let provider = ProviderBuilder::new().connect_http(geth.endpoint_url());
 
-                let result = provider.debug_get_bad_blocks().await;
-                assert!(result.is_ok());
-            })
-            .await;
+            let result = provider.debug_get_bad_blocks().await;
+            assert!(result.is_ok());
         })
         .await;
     }
