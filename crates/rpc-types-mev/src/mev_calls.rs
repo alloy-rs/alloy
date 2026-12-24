@@ -135,7 +135,7 @@ pub(super) mod serde_bincode_compat {
     }
     #[cfg(test)]
     mod tests {
-        use crate::MevSendBundle;
+        use crate::{MevSendBundle, Refund, RefundConfig, Validity};
         use bincode::config;
         use serde::{Deserialize, Serialize};
         use serde_with::serde_as;
@@ -150,11 +150,21 @@ pub(super) mod serde_bincode_compat {
                 request: MevSendBundle,
             }
 
-            let data = Data { request: MevSendBundle::default() };
-            let encoded = bincode::serde::encode_to_vec(&data, config::legacy()).unwrap();
-            let (decoded, _) =
-                bincode::serde::decode_from_slice::<Data, _>(&encoded, config::legacy()).unwrap();
-            assert_eq!(decoded, data);
+            let with_refunds = MevSendBundle {
+                validity: Some(Validity {
+                    refund: Some(vec![Refund { body_idx: 0, percent: 90 }]),
+                    refund_config: Some(vec![RefundConfig { percent: 100, ..Default::default() }]),
+                }),
+                ..Default::default()
+            };
+            for request in [MevSendBundle::default(), with_refunds] {
+                let data = Data { request };
+                let encoded = bincode::serde::encode_to_vec(&data, config::legacy()).unwrap();
+                let (decoded, _) =
+                    bincode::serde::decode_from_slice::<Data, _>(&encoded, config::legacy())
+                        .unwrap();
+                assert_eq!(decoded, data);
+            }
         }
     }
 }
@@ -356,8 +366,8 @@ pub struct SimBundleLogs {
 mod tests {
     use std::str::FromStr;
 
-    use crate::{common::PrivacyHint, RefundConfig};
-    use alloy_primitives::Bytes;
+    use crate::{common::PrivacyHint, Refund, RefundConfig};
+    use alloy_primitives::{Address, Bytes};
     use similar_asserts::assert_eq;
 
     use super::*;
@@ -563,6 +573,24 @@ mod tests {
         "#;
         let actual: SimBundleResponse = serde_json::from_str(expected).unwrap();
         assert!(actual.success);
+    }
+
+    #[test]
+    fn serializes_refund_fields_as_numbers() {
+        let validity = Validity {
+            refund: Some(vec![Refund { body_idx: 0, percent: 90 }]),
+            refund_config: Some(vec![RefundConfig { address: Address::ZERO, percent: 100 }]),
+        };
+        let json = serde_json::to_string(&validity).unwrap();
+        assert_eq!(
+            json,
+            r#"{"refund":[{"bodyIdx":0,"percent":90}],"refundConfig":[{"address":"0x0000000000000000000000000000000000000000","percent":100}]}"#
+        );
+        assert_eq!(serde_json::from_str::<Validity>(&json).unwrap(), validity);
+
+        // hex quantities are still accepted
+        let hex = r#"{"refund":[{"bodyIdx":"0x0","percent":"0x5a"}],"refundConfig":[{"address":"0x0000000000000000000000000000000000000000","percent":"0x64"}]}"#;
+        assert_eq!(serde_json::from_str::<Validity>(hex).unwrap(), validity);
     }
 
     #[test]

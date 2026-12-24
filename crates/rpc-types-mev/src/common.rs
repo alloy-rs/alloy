@@ -272,10 +272,16 @@ impl<'de> Deserialize<'de> for PrivacyHint {
 #[serde(rename_all = "camelCase")]
 pub struct Refund {
     /// The index of the transaction in the bundle.
-    #[serde(with = "alloy_serde::quantity")]
+    #[serde(
+        serialize_with = "serialize_number",
+        deserialize_with = "alloy_serde::quantity::deserialize"
+    )]
     pub body_idx: u64,
     /// The minimum percent of the bundle's earnings to redistribute.
-    #[serde(with = "alloy_serde::quantity")]
+    #[serde(
+        serialize_with = "serialize_number",
+        deserialize_with = "alloy_serde::quantity::deserialize"
+    )]
     pub percent: u64,
 }
 
@@ -287,6 +293,20 @@ pub struct RefundConfig {
     /// The address to refund.
     pub address: Address,
     /// The minimum percent of the bundle's earnings to redistribute.
-    #[serde(with = "alloy_serde::quantity")]
+    #[serde(
+        serialize_with = "serialize_number",
+        deserialize_with = "alloy_serde::quantity::deserialize"
+    )]
     pub percent: u64,
+}
+
+/// Serializes a `u64` as a JSON number, because mev-share rejects hex quantities for these fields.
+///
+/// Other formats keep the quantity encoding that [`alloy_serde::quantity::deserialize`] expects.
+fn serialize_number<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+    if serializer.is_human_readable() {
+        serializer.serialize_u64(*value)
+    } else {
+        alloy_serde::quantity::serialize(value, serializer)
+    }
 }
