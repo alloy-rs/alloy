@@ -196,6 +196,9 @@ impl<P: Clone, E, N> Event<&P, E, N> {
 
 /// A chunked event query builder.
 ///
+/// Omitted `fromBlock` and `toBlock` bounds each default to `latest`, as in `eth_getLogs`.
+/// To query from genesis, call `.from_block(BlockNumberOrTag::Earliest)` before `.chunked()`.
+///
 /// Created via [`Event::chunked`]. Configure chunk size and concurrency, then call
 /// [`query`](ChunkedEvent::query) or [`query_raw`](ChunkedEvent::query_raw).
 ///
@@ -344,7 +347,7 @@ impl<P: Provider<N> + Clone, E: SolEvent, N: Network> ChunkedEvent<P, E, N> {
             ));
         };
 
-        let from_tag = from_block.unwrap_or(BlockNumberOrTag::Earliest);
+        let from_tag = from_block.unwrap_or(BlockNumberOrTag::Latest);
         let to_tag = to_block.unwrap_or(BlockNumberOrTag::Latest);
         let from = resolve_block_tag(&self.provider, from_tag).await?;
         // A moving block tag can resolve differently between RPC calls.
@@ -860,6 +863,47 @@ mod tests {
         );
         assert_eq!(chunked.len(), 3, "expected exactly 3 events across all chunks");
         assert_eq!(chunked, reference, "chunked result must match full-range query");
+    }
+
+    #[tokio::test]
+    async fn chunked_query_stream_defaults_to_latest_block() {
+        let provider = alloy_provider::ProviderBuilder::new().connect_anvil_with_wallet();
+        let contract = MyContract::deploy(&provider).await.unwrap();
+        contract.doEmit().send().await.unwrap().get_receipt().await.unwrap();
+        let latest = contract.doEmit().send().await.unwrap().get_receipt().await.unwrap();
+
+        let event = contract.MyEvent_filter();
+        let expected = event.query_raw().await.unwrap();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0].block_number, latest.block_number);
+
+        let stream = event.chunked().query_raw_stream().await.unwrap();
+        assert_eq!(stream.try_collect::<Vec<_>>().await.unwrap(), expected);
+
+        let history = contract.MyEvent_filter().from_block(BlockNumberOrTag::Earliest).chunked();
+        assert_eq!(history.get_logs_chunked().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn chunked_query_fallback_defaults_to_latest_block() {
+        let asserter = Asserter::new();
+        asserter.push_failure_msg("upstream unavailable");
+        asserter.push_success(&10_u64);
+        asserter.push_success(&Vec::<Log>::new());
+        let provider =
+            alloy_provider::ProviderBuilder::new().connect_mocked_client(asserter.clone());
+        let event: Event<_, MyContract::MyEvent, _> = Event::new(&provider, Filter::new());
+
+        event.chunked().query_raw().await.unwrap();
+
+        let requests = asserter.take_requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].method(), "eth_getLogs");
+        assert_eq!(requests[1].method(), "eth_blockNumber");
+        assert_eq!(requests[2].method(), "eth_getLogs");
+        let (filter,): (Filter,) =
+            serde_json::from_str(requests[2].params().unwrap().get()).unwrap();
+        assert_eq!(filter.block_option, Filter::new().from_block(10).to_block(10).block_option);
     }
 
     #[tokio::test]
