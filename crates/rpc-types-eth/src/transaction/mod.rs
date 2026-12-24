@@ -192,13 +192,7 @@ where
             block_timestamp,
             ..
         } = tx_info;
-        let effective_gas_price = base_fee
-            .map(|base_fee| {
-                tx.effective_tip_per_gas(base_fee)
-                    .unwrap_or_default()
-                    .saturating_add(base_fee as u128)
-            })
-            .unwrap_or_else(|| tx.max_fee_per_gas());
+        let effective_gas_price = tx.effective_gas_price(base_fee);
 
         Self {
             inner: tx,
@@ -618,7 +612,7 @@ mod tests {
     fn from_transaction_preserves_ordinary_fee_prices() {
         use alloy_consensus::{TxEip1559, TxLegacy};
 
-        for (base, expected) in [(None, 100), (Some(80), 90), (Some(95), 100), (Some(101), 101)] {
+        for (base, expected) in [(None, 100), (Some(80), 90), (Some(95), 100), (Some(101), 100)] {
             let info = TransactionInfo { base_fee: base, ..Default::default() };
             let tx = TxEip1559 {
                 max_fee_per_gas: 100,
@@ -631,7 +625,7 @@ mod tests {
             let tx = TxLegacy { gas_price: 100, ..Default::default() };
             let rpc =
                 Transaction::from_transaction(Recovered::new_unchecked(tx, Address::ZERO), info);
-            assert_eq!(rpc.effective_gas_price, Some(base.map_or(100, |b| u128::from(b).max(100))));
+            assert_eq!(rpc.effective_gas_price, Some(100));
         }
         let tx = TxEip1559 {
             max_fee_per_gas: u128::MAX,
@@ -643,6 +637,21 @@ mod tests {
             TransactionInfo::default().with_base_fee(u64::MAX),
         );
         assert_eq!(rpc.effective_gas_price, Some(u128::MAX));
+    }
+
+    // `eth_simulateV1` without validation accepts a fee cap below the base fee.
+    #[test]
+    #[cfg(feature = "serde")]
+    fn from_transaction_serializes_fee_cap_below_base_fee_as_gas_price() {
+        use alloy_consensus::{SignableTransaction, TxEip1559};
+        use alloy_primitives::Signature;
+
+        let tx: TxEnvelope = TxEip1559::default().into_signed(Signature::test_signature()).into();
+        let rpc = Transaction::from_transaction(
+            Recovered::new_unchecked(tx, Address::ZERO),
+            TransactionInfo::default().with_base_fee(1000),
+        );
+        assert_eq!(serde_json::to_value(&rpc).unwrap()["gasPrice"], "0x0");
     }
 
     #[allow(unused)]
