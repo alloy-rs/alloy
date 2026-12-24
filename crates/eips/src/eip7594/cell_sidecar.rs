@@ -334,6 +334,18 @@ mod tests {
         (full, cells)
     }
 
+    // Two commitments with all of their cells. The data is not valid, but every cell and proof is
+    // distinct and it does not need the trusted setup, which takes seconds to load.
+    fn synthetic() -> BlobTransactionCellSidecar {
+        BlobTransactionCellSidecar::new(
+            vec![Bytes48::with_last_byte(1), Bytes48::with_last_byte(2)],
+            (0..=u8::MAX).map(Bytes48::with_last_byte).collect(),
+            (0..=u8::MAX).map(Cell::with_last_byte).collect(),
+            BlobCellMask::ALL,
+        )
+        .unwrap()
+    }
+
     // Keeps only the cells of `all` at `mask`.
     fn subset(all: &BlobTransactionCellSidecar, mask: BlobCellMask) -> BlobTransactionCellSidecar {
         BlobTransactionCellSidecar::new(
@@ -347,7 +359,7 @@ mod tests {
 
     #[test]
     fn new_rejects_counts_that_do_not_match() {
-        let (_, all) = fixture();
+        let all = synthetic();
         let mask = BlobCellMask::from_bits(0b11);
         let cells = all.matching_cells(mask).unwrap();
         let new = |commitments: &[Bytes48], proofs: &[Bytes48], cells: &[Cell], mask| {
@@ -366,9 +378,9 @@ mod tests {
         assert!(new(&all.commitments()[1..], all.proofs(), &cells, mask).is_none());
     }
 
-    #[test]
     fn recovers_blobs_from_half_of_the_columns() {
         let (full, all) = fixture();
+        assert_eq!(all.proofs(), full.cell_proofs);
         assert!(all.is_recoverable());
         assert_eq!(all.recover(settings()).unwrap(), full);
 
@@ -394,7 +406,6 @@ mod tests {
         ));
     }
 
-    #[test]
     fn validate_rejects_bad_cells_proofs_and_hashes() {
         let (full, all) = fixture();
         let valid = subset(&all, BlobCellMask::from_bits((1 << 127) | 1));
@@ -436,7 +447,7 @@ mod tests {
 
     #[test]
     fn matching_cells_returns_kept_columns_only() {
-        let (_, all) = fixture();
+        let all = synthetic();
         let kept = subset(&all, BlobCellMask::from_bits(0b1011));
         let cells = kept.matching_cells(BlobCellMask::from_bits(0b1001)).unwrap();
         let expected = vec![all.cells[0], all.cells[3], all.cells[128], all.cells[131]];
@@ -447,9 +458,12 @@ mod tests {
 
     #[test]
     fn without_blobs_keeps_commitments_and_proofs() {
-        let (full, all) = fixture();
-        let mut expected = full;
-        expected.blobs.clear();
+        let all = synthetic();
+        let expected = BlobTransactionSidecarEip7594::new(
+            vec![],
+            all.commitments().to_vec(),
+            all.proofs().to_vec(),
+        );
         assert_eq!(subset(&all, BlobCellMask::from_bits(1)).without_blobs(), expected);
         assert_eq!(
             all.size(),
@@ -477,7 +491,7 @@ mod tests {
 
     #[test]
     fn match_versioned_hashes_cells_marks_missing_cells() {
-        let (_, all) = fixture();
+        let all = synthetic();
         let kept = subset(&all, BlobCellMask::from_bits(0b1011));
         let hashes: Vec<_> = kept.versioned_hashes().collect();
         let request = [hashes[1], B256::ZERO, hashes[1]];
@@ -494,7 +508,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn try_from_sidecar_rejects_counts_that_do_not_match() {
         let (mut full, _) = fixture();
         full.cell_proofs.pop();
@@ -505,5 +518,14 @@ mod tests {
             Err(c_kzg::Error::MismatchLength(message))
                 if message == "2 blobs, 2 commitments and 255 cell proofs"
         ));
+    }
+
+    // nextest runs every test in its own process, and each would load the trusted setup again,
+    // which takes seconds. Cases that need it are plain functions that share a test.
+    #[test]
+    fn kzg_cell_sidecar() {
+        recovers_blobs_from_half_of_the_columns();
+        validate_rejects_bad_cells_proofs_and_hashes();
+        try_from_sidecar_rejects_counts_that_do_not_match();
     }
 }
