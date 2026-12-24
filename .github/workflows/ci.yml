@@ -204,6 +204,16 @@ jobs:
         run: cargo build --locked -p alloy-signer-ledger --features browser --target wasm32-wasip1
 
   feature-checks:
+    name: feature-checks ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # `alloy` and `alloy-provider` take about as long as all other crates together.
+          - name: meta
+            packages: -p alloy -p alloy-provider
+          - name: rest
+            packages: --workspace --exclude alloy --exclude alloy-provider
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -227,8 +237,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
+          key: ${{ matrix.name }}
       - name: cargo hack
-        run: cargo hack check --locked --feature-powerset --depth 1
+        run: cargo hack check --locked ${{ matrix.packages }} --feature-powerset --depth 1
 
   check-no-std:
     name: check no_std
