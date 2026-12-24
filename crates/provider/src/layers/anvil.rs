@@ -5,7 +5,7 @@ use alloy_json_rpc::RpcRecv;
 use alloy_network::{Ethereum, Network};
 use alloy_node_bindings::{Anvil, AnvilInstance};
 use alloy_primitives::{Bytes, U64};
-use alloy_rpc_types_eth::{erc4337::TransactionConditional, FillTransaction};
+use alloy_rpc_types_eth::{erc4337::TransactionConditional, FillTransaction, SignTransaction};
 use alloy_transport::TransportResult;
 use reqwest::Url;
 use std::{
@@ -124,16 +124,22 @@ impl<P: Provider<N>, N: Network> Provider<N> for AnvilProvider<P, N> {
         self.inner.send_transaction_sync_internal(tx).await
     }
 
-    async fn sign_transaction(&self, tx: N::TransactionRequest) -> TransportResult<Bytes> {
+    async fn sign_transaction(
+        &self,
+        tx: N::TransactionRequest,
+    ) -> TransportResult<SignTransaction<N::TxEnvelope>>
+    where
+        N::TxEnvelope: RpcRecv,
+    {
         self.inner.sign_transaction(tx).await
     }
 
     async fn fill_transaction(
         &self,
         tx: N::TransactionRequest,
-    ) -> TransportResult<FillTransaction<N::TxEnvelope>>
+    ) -> TransportResult<FillTransaction<N::UnsignedTx>>
     where
-        N::TxEnvelope: RpcRecv,
+        N::UnsignedTx: RpcRecv,
     {
         self.inner.fill_transaction(tx).await
     }

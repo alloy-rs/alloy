@@ -16,7 +16,10 @@ use crate::{
     SendableTx,
 };
 use alloy_consensus::BlockHeader;
-use alloy_eips::{eip2718::Encodable2718, eip7928::BlockAccessList};
+use alloy_eips::{
+    eip2718::{Decodable2718, Encodable2718},
+    eip7928::BlockAccessList,
+};
 use alloy_json_rpc::{RpcError, RpcRecv, RpcSend};
 use alloy_network::{Ethereum, Network};
 use alloy_network_primitives::{BlockResponse, ReceiptResponse};
@@ -32,9 +35,9 @@ use alloy_rpc_types_eth::{
     simulate::{SimulatePayload, SimulatedBlock},
     AccessListResult, BlockId, BlockNumberOrTag, Bundle, EIP1186AccountProofResponse,
     EthCallResponse, FeeHistory, FillTransaction, Filter, FilterChanges, Index, Log,
-    StorageValuesRequest, StorageValuesResponse, SyncStatus,
+    SignTransaction, StorageValuesRequest, StorageValuesResponse, SyncStatus,
 };
-use alloy_transport::TransportResult;
+use alloy_transport::{TransportErrorKind, TransportResult};
 use serde_json::value::RawValue;
 use std::borrow::Cow;
 
@@ -1162,7 +1165,7 @@ pub trait Provider<N: Network = Ethereum>: Send + Sync {
     }
 
     /// Returns the [EIP-2718] encoded transaction if it exists, see also
-    /// [`Decodable2718`](alloy_eips::eip2718::Decodable2718).
+    /// [`Decodable2718`].
     ///
     /// If the transaction is an [EIP-4844] transaction that is still in the pool (pending) it will
     /// include the sidecar, otherwise it will the consensus variant without the sidecar:
@@ -1502,22 +1505,37 @@ pub trait Provider<N: Network = Ethereum>: Send + Sync {
     /// Signs a transaction that can be submitted to the network later using
     /// [`send_raw_transaction`](Self::send_raw_transaction).
     ///
+    /// The response contains the EIP-2718 encoded transaction and the signed transaction. If the
+    /// node returns only the encoded transaction, the signed transaction is decoded from it.
+    ///
     /// The `eth_signTransaction` method is not supported by regular nodes.
-    async fn sign_transaction(&self, tx: N::TransactionRequest) -> TransportResult<Bytes> {
-        self.client().request("eth_signTransaction", (tx,)).await
+    async fn sign_transaction(
+        &self,
+        tx: N::TransactionRequest,
+    ) -> TransportResult<SignTransaction<N::TxEnvelope>>
+    where
+        N::TxEnvelope: RpcRecv,
+    {
+        match self.client().request("eth_signTransaction", (tx,)).await? {
+            SignTransactionResponse::Signed(signed) => Ok(signed),
+            SignTransactionResponse::Raw(raw) => {
+                let tx = N::TxEnvelope::decode_2718(&mut raw.as_ref())
+                    .map_err(TransportErrorKind::custom)?;
+                Ok(SignTransaction { raw, tx })
+            }
+        }
     }
 
     /// Fills a transaction with missing fields using default values.
     ///
     /// This method prepares a transaction by populating missing fields such as gas limit,
-    /// gas price, or nonce with appropriate default values. The response includes both the
-    /// RLP-encoded signed transaction and the filled transaction.
+    /// gas price, or nonce with appropriate default values.
     async fn fill_transaction(
         &self,
         tx: N::TransactionRequest,
-    ) -> TransportResult<FillTransaction<N::TxEnvelope>>
+    ) -> TransportResult<FillTransaction<N::UnsignedTx>>
     where
-        N::TxEnvelope: RpcRecv,
+        N::UnsignedTx: RpcRecv,
     {
         self.client().request("eth_fillTransaction", (tx,)).await
     }
@@ -1935,6 +1953,18 @@ impl<N: Network> Provider<N> for RootProvider<N> {
     }
 }
 
+/// An `eth_signTransaction` response.
+///
+/// Nodes that predate the `{ raw, tx }` result return only the encoded transaction.
+#[derive(Debug, serde::Deserialize)]
+#[serde(untagged)]
+enum SignTransactionResponse<T> {
+    /// The encoded transaction and the signed transaction.
+    Signed(SignTransaction<T>),
+    /// The encoded transaction only.
+    Raw(Bytes),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1952,6 +1982,7 @@ mod tests {
     use alloy_signer_local::PrivateKeySigner;
     use alloy_transport::{
         layers::{RetryBackoffLayer, RetryPolicy},
+        mock::Asserter,
         TransportFut,
     };
     use std::{
@@ -2856,14 +2887,33 @@ mod tests {
 
         let filled = provider.fill_transaction(tx).await.unwrap();
 
-        // Verify the response contains RLP-encoded raw bytes
-        assert!(!filled.raw.is_empty(), "raw transaction bytes should not be empty");
-
         // Verify the filled transaction has required fields populated
         let filled_tx = &filled.tx;
         assert!(filled_tx.to().is_some(), "filled transaction should have to address");
         assert!(filled_tx.gas_limit() > 0, "filled transaction should have gas limit");
         assert!(filled_tx.max_fee_per_gas() > 0, "filled transaction should have max fee per gas");
+    }
+
+    #[tokio::test]
+    async fn sign_transaction_accepts_encoded_and_object_responses() {
+        let tx = TransactionRequest::default()
+            .with_to(Address::ZERO)
+            .with_nonce(0)
+            .with_chain_id(1)
+            .with_gas_limit(21_000)
+            .with_max_fee_per_gas(2)
+            .with_max_priority_fee_per_gas(1);
+        let wallet = EthereumWallet::from(PrivateKeySigner::random());
+        let envelope = tx.clone().build(&wallet).await.unwrap();
+        let signed = SignTransaction { raw: envelope.encoded_2718().into(), tx: envelope };
+
+        let asserter = Asserter::new();
+        asserter.push_success(&signed.raw);
+        asserter.push_success(&signed);
+        let provider = RootProvider::<Ethereum>::new(RpcClient::mocked(asserter));
+
+        assert_eq!(provider.sign_transaction(tx.clone()).await.unwrap(), signed);
+        assert_eq!(provider.sign_transaction(tx).await.unwrap(), signed);
     }
 
     #[tokio::test]
