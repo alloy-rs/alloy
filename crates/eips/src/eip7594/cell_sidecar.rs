@@ -381,7 +381,12 @@ mod tests {
     fn recovers_blobs_from_half_of_the_columns() {
         let (full, all) = fixture();
         assert_eq!(all.proofs(), full.cell_proofs);
-        assert_eq!(all.cells.capacity(), all.cells().len());
+        // No spare capacity is allocated.
+        assert_eq!(
+            all.size(),
+            2 * CELLS_PER_EXT_BLOB * size_of::<Cell>()
+                + (2 + 2 * CELLS_PER_EXT_BLOB) * size_of::<Bytes48>()
+        );
         assert!(all.is_recoverable());
         assert_eq!(all.recover(settings()).unwrap(), full);
 

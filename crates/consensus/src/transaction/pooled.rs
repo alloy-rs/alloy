@@ -277,9 +277,9 @@ mod tests {
 
         let kzg_settings = alloy_eips::eip4844::env_settings::EnvKzgSettings::default();
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/4844rlp");
-        // A zero blob, a nearly full blob and two blobs. Converting every file takes too long, and
-        // `decode_encode_raw_4844_rlp` already decodes them all.
-        for file in ["0.rlp", "11.rlp", "22.rlp"] {
+        // A zero blob, a nearly full blob and six blobs, the maximum. Converting every file takes
+        // too long, and `decode_encode_raw_4844_rlp` already decodes them all.
+        for file in ["0.rlp", "11.rlp", "8.rlp"] {
             let content = std::fs::read_to_string(dir.join(file)).unwrap();
             let raw = hex::decode(content.trim()).unwrap();
             let VariantPooledTransaction::Eip4844(tx) =
