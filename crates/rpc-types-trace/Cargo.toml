@@ -28,7 +28,7 @@ alloy-serde.workspace = true
 alloy-trie = { workspace = true, optional = true }
 
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
 
 [dev-dependencies]
