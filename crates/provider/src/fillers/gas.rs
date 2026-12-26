@@ -408,6 +408,7 @@ mod tests {
     use alloy_network::Ethereum;
     use alloy_primitives::{address, U256};
     use alloy_rpc_types_eth::{Block, FeeHistory, TransactionRequest};
+    use std::time::Duration;
 
     #[tokio::test]
     async fn no_gas_price_or_limit() {
@@ -466,7 +467,9 @@ mod tests {
 
         let tx = provider.send_transaction(tx).await.unwrap();
 
-        let receipt = tx.get_receipt().await.unwrap();
+        // Without blob validation, anvil accepts versioned hashes with a wrong version byte, but
+        // never mines the transaction.
+        let receipt = tx.with_timeout(Some(Duration::from_secs(10))).get_receipt().await.unwrap();
 
         let tx = provider.get_transaction_by_hash(receipt.transaction_hash).await.unwrap().unwrap();
 

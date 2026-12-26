@@ -621,8 +621,8 @@ impl Geth {
         let mut p2p_port = match self.mode {
             NodeMode::Dev(DevOptions { block_time }) => {
                 cmd.arg("--dev");
-                // Dev mode has no p2p listener to map. With geth's default, it only exits once its
-                // router discovery timed out after 2s.
+                // Dev mode opens no p2p listener by default, so there is nothing to map. With
+                // geth's default, it only exits once its router discovery timed out after 2s.
                 cmd.arg("--nat").arg("none");
                 if let Some(block_time) = block_time {
                     cmd.arg("--dev.period").arg(block_time.to_string());
