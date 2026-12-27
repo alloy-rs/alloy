@@ -2,7 +2,7 @@
 use crate::Provider;
 use alloy_eips::BlockId;
 use alloy_network::Network;
-use alloy_primitives::TxHash;
+use alloy_primitives::{Bytes, TxHash};
 use alloy_rpc_types_eth::Index;
 use alloy_rpc_types_trace::{
     filter::TraceFilter,
@@ -69,7 +69,7 @@ where
     ) -> TransportResult<LocalizedTransactionTrace>;
 
     /// Trace the given raw transaction.
-    fn trace_raw_transaction<'a>(&self, data: &'a [u8]) -> TraceBuilder<&'a [u8], TraceResults>;
+    fn trace_raw_transaction(&self, data: &[u8]) -> TraceBuilder<Bytes, TraceResults>;
 
     /// Traces matching given filter.
     async fn trace_filter(
@@ -135,7 +135,9 @@ where
         self.client().request("trace_get", (hash, (Index::from(index),))).await
     }
 
-    fn trace_raw_transaction<'a>(&self, data: &'a [u8]) -> TraceBuilder<&'a [u8], TraceResults> {
+    fn trace_raw_transaction(&self, data: &[u8]) -> TraceBuilder<Bytes, TraceResults> {
+        // `&[u8]` would serialize as an array of numbers, the node expects a hex string.
+        let data = Bytes::copy_from_slice(data);
         TraceBuilder::new_rpc(self.client().request("trace_rawTransaction", data))
     }
 
@@ -172,6 +174,16 @@ mod test {
     use alloy_primitives::{address, U256};
     use alloy_rpc_types_eth::TransactionRequest;
     use alloy_signer_local::PrivateKeySigner;
+    use alloy_transport::mock::Asserter;
+    use std::future::IntoFuture;
+
+    #[test]
+    fn trace_raw_tx_params_are_hex() {
+        let provider = ProviderBuilder::new().connect_mocked_client(Asserter::new());
+        let call = provider.trace_raw_transaction(&[0x02, 0xf8]).into_future();
+        let params = &call.as_rpc_call().unwrap().request().params;
+        assert_eq!(serde_json::to_string(params).unwrap(), r#"["0x02f8",["trace"]]"#);
+    }
 
     #[tokio::test]
     async fn trace_block() {
