@@ -1,4 +1,7 @@
-use crate::{body::BodyError, Http, HttpConnect};
+use crate::{
+    body::{request_body, BodyError},
+    Http, HttpConnect,
+};
 use alloy_json_rpc::{RequestPacket, ResponsePacket};
 use alloy_transport::{
     utils::guess_local_url, BoxTransport, TransportConnect, TransportError, TransportErrorKind,
@@ -38,14 +41,13 @@ impl Http<Client> {
     #[instrument(name = "request", skip_all, fields(method_names = %req.method_names().take(3).format(", ").to_string()))]
     async fn do_reqwest(self, req: RequestPacket) -> TransportResult<ResponsePacket> {
         let headers = req.headers();
-        // `RequestBuilder::json` would copy the already serialized request into a new buffer.
-        let ser = req.serialize().map_err(TransportError::ser_err)?;
+        let body = request_body(req)?;
         let resp = self
             .client
             .post(self.url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .headers(headers)
-            .body(Box::<str>::from(ser).into_string())
+            .body(body)
             .send()
             .await
             .map_err(|err| TransportErrorKind::custom(err.without_url()))?;
@@ -124,37 +126,49 @@ impl Service<RequestPacket> for Http<reqwest::Client> {
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
-    use alloy_json_rpc::{Id, Request};
+    use alloy_json_rpc::{Id, Request, SerializedRequest};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    async fn call(url: Url) -> TransportError {
-        let req = Request::new("eth_blockNumber", Id::Number(0), ()).serialize().unwrap();
+    fn request(id: u64) -> SerializedRequest {
+        Request::new("eth_blockNumber", Id::Number(id), ()).serialize().unwrap()
+    }
+
+    async fn call(url: Url, req: RequestPacket) -> TransportError {
         // Bypass any proxy from the environment so the requests reach the local sockets.
         let client = Client::builder().no_proxy().build().unwrap();
-        Http::with_client(client, url).call(RequestPacket::Single(req)).await.unwrap_err()
+        Http::with_client(client, url).call(req).await.unwrap_err()
     }
 
     #[tokio::test]
     async fn sends_serialized_request_as_json() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut received = Vec::new();
-            // The request body is a JSON object.
-            while !received.ends_with(b"}") {
-                assert_ne!(stream.read_buf(&mut received).await.unwrap(), 0, "incomplete request");
-            }
-            String::from_utf8(received).unwrap()
-        });
+        const FIRST: &str = r#"{"method":"eth_blockNumber","id":0,"jsonrpc":"2.0"}"#;
+        const SECOND: &str = r#"{"method":"eth_blockNumber","id":1,"jsonrpc":"2.0"}"#;
 
-        // The server closes the connection without a response.
-        call(url).await;
+        for (packet, expected) in [
+            (RequestPacket::Single(request(0)), FIRST.to_owned()),
+            (RequestPacket::Batch(vec![request(0), request(1)]), format!("[{FIRST},{SECOND}]")),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
+            let end = expected.clone();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut received = Vec::new();
+                while !received.ends_with(end.as_bytes()) {
+                    let n = stream.read_buf(&mut received).await.unwrap();
+                    assert_ne!(n, 0, "incomplete request");
+                }
+                String::from_utf8(received).unwrap()
+            });
 
-        let received = server.await.unwrap();
-        let (head, body) = received.split_once("\r\n\r\n").unwrap();
-        assert!(head.lines().any(|line| line == "content-type: application/json"), "{head}");
-        assert_eq!(body, r#"{"method":"eth_blockNumber","id":0,"jsonrpc":"2.0"}"#);
+            // The server closes the connection without a response.
+            call(url, packet).await;
+
+            let received = server.await.unwrap();
+            let (head, body) = received.split_once("\r\n\r\n").unwrap();
+            assert!(head.lines().any(|line| line == "content-type: application/json"), "{head}");
+            assert_eq!(body, expected);
+        }
     }
 
     #[tokio::test]
@@ -165,7 +179,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
-        let send_err = call(format!("http://{addr}{PATH}").parse().unwrap()).await;
+        let send_err =
+            call(format!("http://{addr}{PATH}").parse().unwrap(), request(0).into()).await;
 
         // The server closes the connection before sending the full body, so reading fails.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -175,7 +190,8 @@ mod tests {
             let _ = stream.read(&mut [0; 4096]).await;
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{").await;
         });
-        let read_err = call(format!("http://{addr}{PATH}").parse().unwrap()).await;
+        let read_err =
+            call(format!("http://{addr}{PATH}").parse().unwrap(), request(0).into()).await;
 
         for err in [send_err, read_err] {
             let msg = format!("{err} {err:?}");

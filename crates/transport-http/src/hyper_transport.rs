@@ -1,4 +1,7 @@
-use crate::{body::BodyError, Http, HttpConnect};
+use crate::{
+    body::{request_body, BodyError},
+    Http, HttpConnect,
+};
 use alloy_json_rpc::{RequestPacket, ResponsePacket};
 use alloy_transport::{
     utils::guess_local_url, Authorization, BoxTransport, TransportConnect, TransportError,
@@ -127,11 +130,8 @@ where
             }
         }
 
-        let ser = req.serialize().map_err(TransportError::ser_err)?;
-        // Reuse the serialized buffer as the body instead of copying it.
-        let body = Box::<str>::from(ser).into_string().into_bytes().into();
-
-        let req = builder.body(body).map_err(TransportErrorKind::custom)?;
+        let body = request_body(req)?;
+        let req = builder.body(body.into()).map_err(TransportErrorKind::custom)?;
 
         let mut service = self.client.service;
         let resp = service.call(req).await.map_err(TransportErrorKind::custom)?;
