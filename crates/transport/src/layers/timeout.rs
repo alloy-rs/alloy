@@ -57,11 +57,10 @@ where
     }
 
     fn call(&mut self, req: RequestPacket) -> Self::Future {
-        let (response, limit) = (self.inner.call(req), self.timeout);
+        let limit = self.timeout;
+        let response = timeout(limit, self.inner.call(req));
         Box::pin(async move {
-            timeout(limit, response)
-                .await
-                .unwrap_or_else(|_| Err(TransportErrorKind::timeout(limit)))
+            response.await.unwrap_or_else(|_| Err(TransportErrorKind::timeout(limit)))
         })
     }
 }
