@@ -104,19 +104,18 @@ where
     async fn do_hyper(self, req: RequestPacket) -> TransportResult<ResponsePacket> {
         debug!(count = req.len(), "sending request packet to server");
 
-        let mut builder = hyper::Request::builder()
-            .method(hyper::Method::POST)
-            .uri(self.url.as_str())
-            .header(header::CONTENT_TYPE, header::HeaderValue::from_static("application/json"));
+        let mut builder =
+            hyper::Request::builder().method(hyper::Method::POST).uri(self.url.as_str());
 
-        // Add any additional headers from the request packet.
-        for (name, value) in req.headers().iter() {
-            builder = builder.header(name, value);
-        }
-
-        // Hyper does not send the URL userinfo, so send it as basic auth unless the request
-        // already carries credentials.
         if let Some(headers) = builder.headers_mut() {
+            // Headers from the request packet take precedence over the default content type.
+            headers.extend(req.headers());
+            headers
+                .entry(header::CONTENT_TYPE)
+                .or_insert(header::HeaderValue::from_static("application/json"));
+
+            // Hyper does not send the URL userinfo, so send it as basic auth unless the request
+            // already carries credentials.
             if !headers.contains_key(header::AUTHORIZATION) {
                 if let Some(auth) = Authorization::extract_from_url(&self.url) {
                     let mut value = header::HeaderValue::try_from(auth.to_string())
@@ -240,6 +239,29 @@ mod tests {
             let response = async { transport.ready().await?.call(request.clone()).await };
             let response = tokio::time::timeout(Duration::from_secs(5), response).await.unwrap();
             let err = response.unwrap_err();
+            assert_eq!(err.to_string(), "unreachable");
+        }
+    }
+
+    #[tokio::test]
+    async fn request_content_type_replaces_default() {
+        let custom = "application/json; charset=utf-8";
+        for (content_type, expected) in [(None, "application/json"), (Some(custom), custom)] {
+            let client =
+                HyperClient::with_service(tower::service_fn(move |req: Request<Full<Bytes>>| {
+                    let values = req.headers().get_all(header::CONTENT_TYPE);
+                    assert_eq!(values.iter().collect::<Vec<_>>(), [expected]);
+                    std::future::ready(Err::<HyperResponse, _>(io::Error::other("unreachable")))
+                }));
+            let mut transport = Http::with_client(client, "http://localhost".parse().unwrap());
+
+            let mut request =
+                alloy_json_rpc::Request::new("test", Id::Number(1), ()).serialize().unwrap();
+            if let Some(content_type) = content_type {
+                let value = header::HeaderValue::from_static(content_type);
+                request.headers_mut().insert(header::CONTENT_TYPE, value);
+            }
+            let err = transport.call(RequestPacket::Single(request)).await.unwrap_err();
             assert_eq!(err.to_string(), "unreachable");
         }
     }
