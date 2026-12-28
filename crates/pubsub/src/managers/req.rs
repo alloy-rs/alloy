@@ -19,6 +19,10 @@ pub(crate) struct RequestManager {
     reqs: HashMap<Id, (InFlight, u32)>,
     /// Number of IDs allocated for requests that the service issues itself.
     service_ids: u64,
+    /// Whether the current backend answered any request.
+    answered: bool,
+    /// Consecutive backends that died with requests pending and none answered.
+    unhealthy_backends: u32,
 }
 
 impl RequestManager {
@@ -44,6 +48,19 @@ impl RequestManager {
         });
     }
 
+    /// Account for the death of the current backend, and return the number of consecutive backends
+    /// that died with requests pending and none answered.
+    ///
+    /// A backend that died idle leaves the count unchanged.
+    pub(crate) fn count_backend_death(&mut self) -> u32 {
+        if std::mem::take(&mut self.answered) {
+            self.unhealthy_backends = 0;
+        } else if !self.reqs.is_empty() {
+            self.unhealthy_backends += 1;
+        }
+        self.unhealthy_backends
+    }
+
     /// Insert a new in-flight request.
     pub(crate) fn insert(&mut self, in_flight: InFlight) {
         self.reqs.insert(in_flight.request.id().clone(), (in_flight, 0));
@@ -62,6 +79,7 @@ impl RequestManager {
     /// failed, this function returns its request ID and local ID.
     pub(crate) fn handle_response(&mut self, resp: Response) -> Option<SubResponse> {
         let (in_flight, _) = self.reqs.remove(&resp.id)?;
+        self.answered = true;
 
         // The error is lost in `fulfill` when there is no waiter. Its data is peer-controlled and
         // may be large, so only its code and message are kept.
