@@ -1034,7 +1034,7 @@ mod tests {
             in_flights,
         };
 
-        for reused in [false, true] {
+        for reused in [None, Some("eth_call"), Some("eth_subscribe")] {
             let request = || Request::new("eth_call", Id::Number(1), ()).serialize().unwrap();
             let mut dropped = Box::pin(frontend.send(request()));
             assert!(futures::poll!(&mut dropped).is_pending());
@@ -1042,15 +1042,19 @@ mod tests {
             service.service_ix(instruction).unwrap();
             drop(dropped);
 
-            // A live request that reused the ID is kept.
-            let (live, _rx) = InFlight::new(request(), 16);
-            if reused {
+            // A live request or a resubscription, which has no waiter, that reused the ID is kept.
+            let mut waiter = None;
+            if let Some(method) = reused {
+                let req = Request::new(method, Id::Number(1), ()).serialize().unwrap();
+                let (live, rx) = InFlight::new(req, 16);
+                waiter = (!live.is_subscription()).then_some(rx);
                 service.in_flights.insert(live);
             }
             timeout(Duration::from_secs(1), service.in_flights.remove_next_cancelled())
                 .await
                 .expect("the dropped request should be reported");
-            assert_eq!(service.in_flights.len(), usize::from(reused));
+            assert_eq!(service.in_flights.len(), usize::from(reused.is_some()));
+            drop(waiter);
         }
     }
 }

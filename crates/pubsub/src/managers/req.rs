@@ -61,8 +61,8 @@ impl RequestManager {
     /// Wait for a caller to stop waiting, and remove its request.
     pub(crate) async fn remove_next_cancelled(&mut self) {
         let Some(id) = self.cancelled.1.recv().await else { return };
-        // The ID may have been reused since.
-        if self.reqs.get(&id).is_some_and(|(req, _)| req.tx.is_closed()) {
+        // The ID may have been reused since, also by a resubscription, which has no waiter.
+        if self.reqs.get(&id).is_some_and(|(req, _)| !req.is_subscription() && req.tx.is_closed()) {
             self.reqs.remove(&id);
         }
     }
