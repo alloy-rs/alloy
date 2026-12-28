@@ -164,7 +164,7 @@ mod tests {
     use alloy_json_rpc::Request;
 
     #[test]
-    fn idle_backend_death_is_not_counted() {
+    fn backend_death_count_skips_idle_and_answered_backends() {
         let request = || {
             let req = Request::new("eth_getLogs", Id::Number(1), ()).serialize().unwrap();
             InFlight::new(req, 16).0
@@ -179,6 +179,13 @@ mod tests {
 
         reqs.insert(request());
         assert_eq!(reqs.count_backend_death(), 3);
+
+        reqs.handle_response(
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#).unwrap(),
+        );
+        reqs.insert(request());
+        assert_eq!(reqs.count_backend_death(), 0);
+        assert_eq!(reqs.count_backend_death(), 1);
     }
 
     #[test]

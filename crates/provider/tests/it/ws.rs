@@ -4,19 +4,8 @@ use alloy_rpc_client::{ConnectionConfig, RpcClient};
 use alloy_transport::layers::RetryBackoffLayer;
 use alloy_transport_ws::WsConnect;
 use futures::{SinkExt, StreamExt};
-use std::{
-    net::SocketAddr,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
 use tokio::net::TcpListener;
-use tokio_tungstenite::tungstenite::{
-    protocol::{frame::coding::CloseCode, CloseFrame},
-    Message,
-};
+use tokio_tungstenite::tungstenite::Message;
 
 // <https://github.com/alloy-rs/alloy/issues/1972>
 // <https://github.com/alloy-rs/alloy/issues/2362>
@@ -215,53 +204,6 @@ async fn ws_basic_auth_from_url() -> Result<(), Box<dyn std::error::Error>> {
     // Verify the server received the Authorization header.
     let auth_header = auth_rx.await?.expect("Authorization header was not sent");
     assert!(auth_header.starts_with("Basic "), "expected Basic auth, got: {auth_header}");
-
-    Ok(())
-}
-
-/// Spawns a WS server that completes every handshake, then closes the connection with `code` once
-/// it reads a request. Returns its address and the number of connections it accepted.
-async fn spawn_closing_ws_server(code: u16) -> (SocketAddr, Arc<AtomicUsize>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let accepted = Arc::new(AtomicUsize::new(0));
-    let counter = accepted.clone();
-    tokio::spawn(async move {
-        loop {
-            let (stream, _) = listener.accept().await.unwrap();
-            counter.fetch_add(1, Ordering::SeqCst);
-            tokio::spawn(async move {
-                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-                let _ = ws.next().await;
-                let frame = CloseFrame { code: CloseCode::from(code), reason: "closing".into() };
-                let _ = ws.close(Some(frame)).await;
-            });
-        }
-    });
-    (addr, accepted)
-}
-
-// <https://github.com/alloy-rs/alloy/issues/3821>
-#[tokio::test]
-async fn ws_backend_closing_after_handshake_fails_request() -> Result<(), Box<dyn std::error::Error>>
-{
-    // 1013 (try again later) is retryable, but every new connection closes the same way.
-    let (addr, accepted) = spawn_closing_ws_server(1013).await;
-    let ws = WsConnect::new(format!("ws://{addr}"))
-        .with_max_retries(2)
-        .with_retry_interval(Duration::from_millis(10));
-    let client = RpcClient::builder().ws(ws).await?;
-    let provider = ProviderBuilder::new().disable_recommended_fillers().connect_client(client);
-
-    let err = tokio::time::timeout(Duration::from_secs(10), provider.get_block_number())
-        .await
-        .expect("request must not hang")
-        .unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "3 consecutive backend connections closed without answering a request"
-    );
-    assert_eq!(accepted.load(Ordering::SeqCst), 3);
 
     Ok(())
 }

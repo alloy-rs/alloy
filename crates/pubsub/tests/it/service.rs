@@ -478,7 +478,6 @@ async fn backends_that_keep_dying_shut_down_service() {
     let mut sub = frontend.get_subscription(local_id).await.unwrap();
     first.close();
 
-    // An answer that is still buffered when the backend dies counts.
     second.recv().await;
     second.respond(1, json!("0xbbb"));
     second.close();

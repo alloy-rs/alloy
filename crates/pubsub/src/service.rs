@@ -147,7 +147,10 @@ impl<T: PubSubConnect> PubSubService<T> {
         let server_id = self.subs.server_id_for(&local_id).cloned();
         // Remove it even if the backend is gone, or the next reconnect re-creates it.
         self.subs.remove_sub(local_id);
-        server_id.map_or(Ok(()), |server_id| self.dispatch_unsubscribe(&server_id))
+        if let Some(server_id) = server_id {
+            return self.dispatch_unsubscribe(&server_id);
+        }
+        Ok(())
     }
 
     /// Ask the server to cancel its subscription `server_id`.
@@ -272,9 +275,6 @@ impl<T: PubSubConnect> PubSubService<T> {
         self.drain_backend()?;
         let unhealthy = self.in_flights.count_backend_death();
         if unhealthy > max_retries {
-            error!(
-                "{unhealthy} consecutive backends died without answering a request, shutting down"
-            );
             return Err(TransportErrorKind::custom_str(&format!(
                 "{unhealthy} consecutive backend connections closed without answering a request"
             )));

@@ -35,9 +35,7 @@ pub struct ConnectionHandle {
     pub(crate) shutdown: oneshot::Sender<()>,
 
     /// Max number of retries before failing and exiting the connection.
-    ///
-    /// This bounds both consecutive failed reconnect attempts, and consecutive backends that die
-    /// with requests pending without answering any. Default is 10.
+    /// Default is 10.
     pub(crate) max_retries: u32,
     /// The base interval between retries.
     ///
