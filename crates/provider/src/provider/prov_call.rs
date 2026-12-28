@@ -196,6 +196,8 @@ where
 
     /// Overrides the client-wide request timeout for this call. `None` disables it.
     ///
+    /// `None` does not disable a total timeout set on a custom reqwest client.
+    ///
     /// This function fails if the inner future is not an
     /// [`RpcCall`].
     pub fn with_timeout(self, timeout: Option<Duration>) -> Result<Self, Self> {
