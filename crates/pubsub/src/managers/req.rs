@@ -49,13 +49,15 @@ impl RequestManager {
     }
 
     /// Account for the death of the current backend, and return the number of consecutive backends
-    /// that died with requests pending and none answered.
+    /// that died with requests pending and none answered, including this one.
     ///
-    /// A backend that died idle leaves the count unchanged.
+    /// Returns 0 for a backend that died idle, which leaves the count unchanged.
     pub(crate) fn count_backend_death(&mut self) -> u32 {
         if std::mem::take(&mut self.answered) {
             self.unhealthy_backends = 0;
-        } else if !self.reqs.is_empty() {
+        } else if self.reqs.is_empty() {
+            return 0;
+        } else {
             self.unhealthy_backends += 1;
         }
         self.unhealthy_backends
@@ -160,6 +162,24 @@ pub(crate) enum SubResponse {
 mod tests {
     use super::*;
     use alloy_json_rpc::Request;
+
+    #[test]
+    fn idle_backend_death_is_not_counted() {
+        let request = || {
+            let req = Request::new("eth_getLogs", Id::Number(1), ()).serialize().unwrap();
+            InFlight::new(req, 16).0
+        };
+        let mut reqs = RequestManager::default();
+        reqs.insert(request());
+        assert_eq!(reqs.count_backend_death(), 1);
+        assert_eq!(reqs.count_backend_death(), 2);
+
+        let _ = reqs.drain().count();
+        assert_eq!(reqs.count_backend_death(), 0);
+
+        reqs.insert(request());
+        assert_eq!(reqs.count_backend_death(), 3);
+    }
 
     #[test]
     fn failed_dispatch_does_not_use_reissue_budget() {
