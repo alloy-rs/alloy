@@ -486,28 +486,6 @@ async fn batch_is_split_and_reassembled_in_order() {
     assert_eq!(resps[1].payload.as_error().unwrap().code, -32601);
 }
 
-// <https://github.com/alloy-rs/alloy/issues/3821>
-#[tokio::test(start_paused = true)]
-async fn backends_that_keep_dying_shut_down_service() {
-    let (frontend, connector, [mut first, mut second, rest @ ..]) = spawn_service::<7>().await;
-    let local_id = subscribe(&frontend, &mut first, 1, json!(["newHeads"]), "0xaaa").await;
-    let mut sub = frontend.get_subscription(local_id).await.unwrap();
-    first.close();
-
-    second.recv().await;
-    second.respond(1, json!("0xbbb"));
-    second.close();
-
-    // These backends accept the connection, but never acknowledge the resubscription.
-    for mut backend in rest.into_iter().take(MAX_RETRIES as usize + 1) {
-        backend.recv().await;
-        backend.close();
-    }
-
-    assert_eq!(within(sub.recv()).await.unwrap_err(), RecvError::Closed);
-    assert_eq!(connector.reconnects.load(Ordering::SeqCst), MAX_RETRIES as usize + 2);
-}
-
 #[tokio::test(start_paused = true)]
 async fn backends_dying_without_answering_exhaust_health_budget() {
     let (frontend, connector, backends) = spawn_service_with::<3>(2).await;
