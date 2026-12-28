@@ -72,7 +72,13 @@ alloy-primitives = { workspace = true, features = [
 	"arbitrary",
 ] }
 arbitrary = { workspace = true, features = ["derive"] }
+criterion.workspace = true
 serde_json.workspace = true
+
+[[bench]]
+name = "requests_hash"
+harness = false
+required-features = ["sha2"]
 
 [features]
 default = ["std", "kzg-sidecar"]

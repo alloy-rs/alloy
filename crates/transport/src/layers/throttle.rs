@@ -84,11 +84,37 @@ where
 
     fn call(&mut self, request: RequestPacket) -> Self::Future {
         let throttle = self.throttle.clone();
-        let mut inner = self.inner.clone();
+        // Readiness belongs to the instance that was polled, a clone starts out unready.
+        let inner = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, inner);
 
         Box::pin(async move {
             throttle.until_ready().await;
             inner.call(request).await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_json_rpc::{Id, Request};
+    use std::time::Duration;
+    use tower::{limit::ConcurrencyLimit, ServiceExt};
+
+    #[tokio::test]
+    async fn calls_the_polled_inner_service() {
+        let inner =
+            tower::service_fn(|_: RequestPacket| async { Ok(ResponsePacket::Batch(Vec::new())) });
+        // Panics when it is called without the permit that `poll_ready` acquires.
+        let mut service = ThrottleLayer::new(1_000).layer(ConcurrencyLimit::new(inner, 1));
+        let request =
+            RequestPacket::Single(Request::new("test", Id::Number(1), ()).serialize().unwrap());
+
+        // The service outlives each request, so a permit it kept would block the next one.
+        for _ in 0..2 {
+            let response = service.ready().await.unwrap().call(request.clone());
+            tokio::time::timeout(Duration::from_secs(5), response).await.unwrap().unwrap();
+        }
     }
 }

@@ -29,6 +29,7 @@ impl fmt::Display for DerivationType {
 
 #[derive(Debug, Error)]
 /// Error when using the Trezor transport
+#[non_exhaustive]
 pub enum TrezorError {
     /// Underlying Trezor transport error.
     #[error(transparent)]
@@ -53,6 +54,14 @@ pub enum TrezorError {
         "Trezor transaction signing only supports legacy and EIP-1559 transactions; got transaction type 0x{0:02x}"
     )]
     UnsupportedTransactionType(u8),
+    /// The connected device derives a different address than the signer was created with.
+    #[error("connected Trezor derives {actual} instead of the signer address {expected}")]
+    AddressMismatch {
+        /// The signer address.
+        expected: alloy_primitives::Address,
+        /// The address the connected device derives for the signer's path.
+        actual: alloy_primitives::Address,
+    },
     /// Could not retrieve device features.
     #[error("could not retrieve device features")]
     Features,

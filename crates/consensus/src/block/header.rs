@@ -3,7 +3,6 @@ use crate::{
     constants::{EMPTY_OMMER_ROOT_HASH, EMPTY_ROOT_HASH},
     Block, BlockBody,
 };
-use alloc::vec::Vec;
 use alloy_eips::{
     eip1559::{
         calc_next_block_base_fee, calculate_block_gas_limit_with_bound_divisor, BaseFeeParams,
@@ -213,9 +212,7 @@ impl Header {
     ///
     /// Use [`Header::seal_slow`] and unlock if you need the hash to be persistent.
     pub fn hash_slow(&self) -> B256 {
-        let mut out = Vec::<u8>::new();
-        self.encode(&mut out);
-        keccak256(&out)
+        keccak256(alloy_rlp::encode(self))
     }
 
     /// Decodes the RLP-encoded header and computes the hash from the raw RLP bytes.
@@ -1228,6 +1225,7 @@ mod tests {
 #[cfg(all(test, feature = "serde"))]
 mod serde_tests {
     use super::*;
+    use alloc::vec::Vec;
     use alloy_primitives::b256;
 
     #[test]

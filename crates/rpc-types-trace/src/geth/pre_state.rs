@@ -109,10 +109,16 @@ impl DiffMode {
     /// This will remove all unchanged [AccountState]s from the sets.
     ///
     /// In other words it removes entries that are equal (unchanged) in both the pre and post sets.
+    /// An empty post-state extension is omitted if the prestate had no extension.
     pub fn retain_changed(&mut self) -> &mut Self {
         self.pre.retain(|address, pre| {
-            if let btree_map::Entry::Occupied(entry) = self.post.entry(*address) {
-                if entry.get() == pre {
+            if let btree_map::Entry::Occupied(mut entry) = self.post.entry(*address) {
+                let post = entry.get_mut();
+                #[cfg(feature = "account-ext")]
+                if post.is_redundant_extension_clear(pre) {
+                    post.extension = None;
+                }
+                if post == pre {
                     // remove unchanged account state from both sets
                     entry.remove();
                     return false;
@@ -154,7 +160,8 @@ impl DiffStateKind {
 }
 
 /// Represents the state of an account.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "account-ext"), derive(Hash))]
 pub struct AccountState {
     /// The optional balance of the account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -177,6 +184,12 @@ pub struct AccountState {
     /// The storage of the account.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub storage: BTreeMap<B256, B256>,
+    /// The optional chain-specific payload of the account.
+    ///
+    /// Post-state diffs can include an empty extension to signal that it was cleared.
+    #[cfg(feature = "account-ext")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<alloy_trie::AccountExtension>,
 }
 
 impl AccountState {
@@ -191,6 +204,8 @@ impl AccountState {
             code_hash: None,
             nonce: (nonce != 0).then_some(nonce),
             storage: Default::default(),
+            #[cfg(feature = "account-ext")]
+            extension: None,
         }
     }
 
@@ -203,7 +218,23 @@ impl AccountState {
         self
     }
 
-    /// Removes balance, nonce, code or code hash if they match the given account info.
+    /// Sets the chain-specific extension, preserving an empty one so post-state diffs can signal
+    /// that it was cleared.
+    ///
+    /// Callers building prestate should omit an empty extension.
+    #[cfg(feature = "account-ext")]
+    pub fn with_extension(mut self, extension: impl Into<alloy_trie::AccountExtension>) -> Self {
+        self.extension = Some(extension.into());
+        self
+    }
+
+    /// Returns whether the post state marks an already absent extension as cleared.
+    #[cfg(feature = "account-ext")]
+    fn is_redundant_extension_clear(&self, pre: &Self) -> bool {
+        pre.extension.is_none() && self.extension.as_deref() == Some(&[])
+    }
+
+    /// Removes balance, nonce, code, code hash or extension if they match the given account info.
     ///
     /// This is useful for comparing pre vs post state and only keep changed values in post state.
     pub fn remove_matching_account_info(&mut self, other: &Self) {
@@ -219,6 +250,24 @@ impl AccountState {
         if self.code_hash == other.code_hash {
             self.code_hash = None;
         }
+        #[cfg(feature = "account-ext")]
+        if self.extension == other.extension || self.is_redundant_extension_clear(other) {
+            self.extension = None;
+        }
+    }
+}
+
+// `AccountExtension` has no `Hash`, so this hashes its bytes.
+#[cfg(feature = "account-ext")]
+impl core::hash::Hash for AccountState {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        let Self { balance, code, code_hash, nonce, storage, extension } = self;
+        balance.hash(state);
+        code.hash(state);
+        code_hash.hash(state);
+        nonce.hash(state);
+        storage.hash(state);
+        extension.as_deref().hash(state);
     }
 }
 
@@ -496,5 +545,72 @@ mod tests {
         let mut changed = AccountState::default().with_code_hash(other);
         changed.remove_matching_account_info(&pre);
         assert_eq!(changed.code_hash, Some(other));
+    }
+
+    #[cfg(feature = "account-ext")]
+    #[test]
+    fn extension_round_trips_as_extension() {
+        let s = r#"{"balance":"0x0","code":"0xef","nonce":1,"extension":"0x00aa"}"#;
+        let account: AccountState = serde_json::from_str(s).unwrap();
+        let extension = alloy_trie::AccountExtension::copy_from_slice(&[0x00, 0xaa]);
+        assert_eq!(account.extension, Some(extension.clone()));
+        assert_eq!(serde_json::to_string(&account).unwrap(), s);
+        assert_eq!(AccountState::default().with_extension(extension).extension, account.extension);
+
+        // Accounts without an extension keep serializing without the field.
+        let eoa = AccountState::from_account_info(1, U256::ZERO, None);
+        assert_eq!(eoa.extension, None);
+        assert_eq!(serde_json::to_string(&eoa).unwrap(), r#"{"balance":"0x0","nonce":1}"#);
+    }
+
+    #[cfg(feature = "account-ext")]
+    #[test]
+    fn remove_matching_account_info_keeps_a_changed_extension() {
+        let pre = AccountState::default().with_extension(vec![0x11]);
+
+        let mut unchanged = pre.clone();
+        unchanged.remove_matching_account_info(&pre);
+        assert_eq!(unchanged.extension, None);
+
+        let mut changed = AccountState::default().with_extension(vec![0x22]);
+        changed.remove_matching_account_info(&pre);
+        assert_eq!(changed.extension, Some(vec![0x22].into()));
+
+        // An empty extension in the post state signals that the extension was cleared.
+        let mut cleared =
+            AccountState::default().with_extension(alloy_trie::AccountExtension::new());
+        cleared.remove_matching_account_info(&pre);
+        let value = serde_json::to_value(&cleared).unwrap();
+        assert_eq!(value, serde_json::json!({ "extension": "0x" }));
+        assert_eq!(serde_json::from_value::<AccountState>(value).unwrap(), cleared);
+    }
+
+    #[cfg(feature = "account-ext")]
+    #[test]
+    fn retain_changed_omits_only_redundant_extension_clears() {
+        let unchanged = Address::ZERO;
+        let cleared = Address::with_last_byte(1);
+        let plain = AccountState::from_account_info(1, U256::ZERO, None);
+        let extended = plain.clone().with_extension(vec![0x11]);
+        let empty = plain.clone().with_extension(alloy_trie::AccountExtension::new());
+        let mut diff = DiffMode {
+            pre: BTreeMap::from([(unchanged, plain), (cleared, extended.clone())]),
+            post: BTreeMap::from([(unchanged, empty.clone()), (cleared, empty.clone())]),
+        };
+
+        diff.retain_changed();
+        assert_eq!(diff.pre, BTreeMap::from([(cleared, extended)]));
+        assert_eq!(diff.post, BTreeMap::from([(cleared, empty)]));
+    }
+
+    #[cfg(feature = "account-ext")]
+    #[test]
+    fn remove_matching_account_info_omits_redundant_extension_clear() {
+        let pre = AccountState::from_account_info(1, U256::ZERO, None);
+        let mut post = AccountState::from_account_info(2, U256::ZERO, None)
+            .with_extension(alloy_trie::AccountExtension::new());
+
+        post.remove_matching_account_info(&pre);
+        assert_eq!(serde_json::to_value(post).unwrap(), serde_json::json!({ "nonce": 2 }));
     }
 }

@@ -58,6 +58,10 @@ impl PubSubFrontend {
     /// subscription, the replacement is cancelled once the server acknowledges
     /// it.
     ///
+    /// Identical subscribe requests share one local ID. Each call releases one
+    /// of them, and the subscription is only closed once every subscribe
+    /// response for that ID has been released.
+    ///
     /// [`RawSubscription`]: crate::RawSubscription
     pub fn unsubscribe(&self, id: B256) -> TransportResult<()> {
         self.tx
@@ -119,6 +123,16 @@ impl PubSubFrontend {
     pub fn set_channel_size(&self, channel_size: usize) {
         debug_assert_ne!(channel_size, 0, "channel size must be non-zero");
         self.channel_size.store(channel_size, Ordering::Relaxed);
+    }
+
+    /// Returns a future that resolves once the pubsub service has stopped, for example because
+    /// it failed to reconnect.
+    ///
+    /// The future holds a handle to the service, so the service keeps running while all other
+    /// handles are dropped, until the future is dropped too.
+    pub fn closed(&self) -> impl Future<Output = ()> + Send + 'static {
+        let tx = self.tx.clone();
+        async move { tx.closed().await }
     }
 }
 

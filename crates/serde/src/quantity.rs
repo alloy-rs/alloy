@@ -117,7 +117,9 @@ pub mod vec {
             where
                 A: SeqAccess<'de>,
             {
-                let mut values = Vec::<T>::with_capacity(seq.size_hint().unwrap_or(0));
+                // Grow while reading instead of preallocating from `size_hint`, which may not
+                // match the actual number of elements.
+                let mut values = Vec::<T>::new();
 
                 while let Some(value) = seq.next_element::<T::Ruint>()? {
                     values.push(T::try_from_ruint(value).map_err(A::Error::custom)?);
@@ -235,8 +237,8 @@ pub mod hashmap {
             where
                 A: MapAccess<'de>,
             {
-                let mut values =
-                    HashMap::with_capacity_and_hasher(map.size_hint().unwrap_or(0), H::default());
+                // See `vec::deserialize`.
+                let mut values = HashMap::with_hasher(H::default());
 
                 while let Some((key, value)) = map.next_entry::<K::Ruint, V>()? {
                     values.insert(K::try_from_ruint(key).map_err(A::Error::custom)?, value);
@@ -633,6 +635,31 @@ mod tests {
         // Deserialize and verify that the original `val` and deserialized version match
         let deserialized: Value = serde_json::from_str(&s).unwrap();
         assert_eq!(val.inner, deserialized.inner);
+    }
+
+    #[test]
+    fn test_size_hint_is_not_preallocated() {
+        use serde::de::value::{Error, MapDeserializer, SeqDeserializer};
+
+        // Reports a `usize::MAX` size hint but yields no items.
+        struct Lying<T>(core::marker::PhantomData<T>);
+        impl<T> Iterator for Lying<T> {
+            type Item = T;
+            fn next(&mut self) -> Option<T> {
+                None
+            }
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                (usize::MAX, Some(usize::MAX))
+            }
+        }
+
+        let seq = SeqDeserializer::<_, Error>::new(Lying::<u64>(Default::default()));
+        let values: Vec<u64> = super::vec::deserialize(seq).unwrap();
+        assert!(values.is_empty());
+
+        let map = MapDeserializer::<_, Error>::new(Lying::<(u64, u64)>(Default::default()));
+        let values: HashMap<u64, u64> = super::hashmap::deserialize(map).unwrap();
+        assert!(values.is_empty());
     }
 
     #[test]
