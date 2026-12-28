@@ -134,6 +134,7 @@ where
 {
     #[instrument(name = "request", skip_all, fields(method_names = %req.method_names().take(3).format(", ").to_string()))]
     async fn do_hyper(self, req: RequestPacket) -> TransportResult<ResponsePacket> {
+        let request_timeout = req.timeout(self.settings.request_timeout());
         debug!(count = req.len(), "sending request packet to server");
 
         let mut builder = hyper::Request::builder()
@@ -165,7 +166,6 @@ where
 
         let req = builder.body(body).map_err(TransportErrorKind::custom)?;
 
-        let request_timeout = self.settings.request_timeout();
         let start = tokio::time::Instant::now();
         let read_timeout = self.client.read_timeout;
         let mut service = self.client.service;

@@ -158,10 +158,10 @@ impl BuiltInConnectionString {
     /// - [`ConnectionConfig::max_retries`] and [`ConnectionConfig::retry_interval`] control WS
     ///   reconnects only. HTTP has no persistent connection to retry; use `RetryBackoffLayer` to
     ///   retry HTTP requests.
-    /// - [`ConnectionConfig::request_timeout`] applies to HTTP only. HTTP clients also use the
+    /// - [`ConnectionConfig::request_timeout`] applies to all transports. HTTP clients also use the
     ///   default connect and read timeouts, see `alloy_transport_http::DEFAULT_CONNECT_TIMEOUT` and
     ///   `alloy_transport_http::DEFAULT_READ_TIMEOUT`.
-    /// - IPC ignores the configuration.
+    /// - IPC ignores the rest of the configuration.
     pub async fn connect_boxed_with(
         &self,
         config: ConnectionConfig,
@@ -254,14 +254,20 @@ impl BuiltInConnectionString {
                     ws_connect = ws_connect.with_retry_interval(retry_interval);
                 }
 
-                ws_connect.into_service().await.map(alloy_transport::Transport::boxed)
+                let frontend = ws_connect.into_service().await?;
+                Ok(alloy_transport::Transport::boxed(
+                    frontend.with_request_timeout(config.request_timeout),
+                ))
             }
 
             #[cfg(feature = "ipc")]
-            Self::Ipc(path) => alloy_transport_ipc::IpcConnect::new(path.to_owned())
-                .into_service()
-                .await
-                .map(alloy_transport::Transport::boxed),
+            Self::Ipc(path) => {
+                let frontend =
+                    alloy_transport_ipc::IpcConnect::new(path.to_owned()).into_service().await?;
+                Ok(alloy_transport::Transport::boxed(
+                    frontend.with_request_timeout(config.request_timeout),
+                ))
+            }
 
             #[cfg(not(any(
                 feature = "reqwest",
@@ -404,9 +410,8 @@ pub struct ConnectionConfig {
     /// WebSocket reconnect retries use capped exponential backoff from this base interval.
     /// Ignored for HTTP and IPC.
     pub retry_interval: Option<Duration>,
-    /// Deadline for each HTTP request, from sending it until the whole response is read.
-    ///
-    /// There is no deadline by default. Ignored for WebSocket and IPC.
+    /// Deadline for each request that does not set its own, from sending it until the whole
+    /// response is read. There is no deadline by default.
     pub request_timeout: Option<Duration>,
     /// WebSocket-specific configuration.
     #[cfg(all(feature = "ws-base", not(target_family = "wasm")))]
@@ -449,9 +454,8 @@ impl ConnectionConfig {
         self
     }
 
-    /// Set a deadline for each HTTP request, from sending it until the whole response is read.
-    ///
-    /// Ignored for WebSocket and IPC.
+    /// Set a deadline for each request that does not set its own, from sending it until the whole
+    /// response is read.
     pub const fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
         self.request_timeout = Some(request_timeout);
         self

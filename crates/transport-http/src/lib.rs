@@ -325,7 +325,8 @@ impl HttpTransportSettings {
         self
     }
 
-    /// Set a deadline for each request, from sending it until the whole response body is read.
+    /// Set a deadline for each request that does not set its own, from sending it until the whole
+    /// response body is read.
     ///
     /// There is no deadline by default, as some responses, like `debug_trace*`, can take a long
     /// time to produce and transfer.

@@ -469,3 +469,47 @@ async fn batch_is_split_and_reassembled_in_order() {
     assert_eq!(resps[1].id, Id::Number(2));
     assert_eq!(resps[1].payload.as_error().unwrap().code, -32601);
 }
+
+#[tokio::test(start_paused = true)]
+async fn request_timeouts() {
+    let secs = Duration::from_secs;
+    let (frontend, _, [mut backend]) = spawn_service().await;
+    let frontend = frontend.with_request_timeout(Some(secs(10)));
+
+    for (id, own, expected) in [
+        (1, None, Some(secs(10))),
+        (2, Some(Some(secs(50))), Some(secs(50))),
+        (3, Some(None), None),
+    ] {
+        let mut req = Request::new("eth_blockNumber", Id::Number(id), json!([]));
+        if let Some(own) = own {
+            req.meta.set_timeout(own);
+        }
+        let req = req.serialize().unwrap();
+        let start = tokio::time::Instant::now();
+        let resp = tokio::spawn(frontend.send(req));
+        backend.recv().await;
+        if let Some(expected) = expected {
+            let err = within(resp).await.unwrap().unwrap_err();
+            assert_eq!(err.to_string(), TransportErrorKind::timeout(expected).to_string());
+            assert_eq!(start.elapsed(), expected);
+        } else {
+            tokio::time::sleep(secs(3600)).await;
+            backend.respond(id, json!("0x1"));
+            within(resp).await.unwrap().unwrap();
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_response_to_timed_out_subscribe_is_unsubscribed() {
+    let (frontend, _, [mut backend]) = spawn_service().await;
+    let frontend = frontend.with_request_timeout(Some(Duration::from_secs(10)));
+    let resp = tokio::spawn(frontend.send(request("eth_subscribe", 1, json!(["newHeads"]))));
+    backend.recv().await;
+    assert!(within(resp).await.unwrap().unwrap_err().as_transport_err().unwrap().is_timeout());
+
+    backend.respond(1, json!("0xabc"));
+    let req = backend.recv().await;
+    assert_eq!((&req["method"], &req["params"]), (&json!("eth_unsubscribe"), &json!(["0xabc"])));
+}

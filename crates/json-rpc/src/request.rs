@@ -7,7 +7,11 @@ use serde::{
     Deserialize, Serialize,
 };
 use serde_json::value::RawValue;
-use std::{borrow::Cow, marker::PhantomData, mem::MaybeUninit};
+use std::{borrow::Cow, marker::PhantomData, mem::MaybeUninit, time::Duration};
+
+/// Extension that overrides the client-wide request timeout.
+#[derive(Clone, Copy, Debug)]
+struct RequestTimeout(Option<Duration>);
 
 /// `RequestMeta` contains the [`Id`] and method name of a request.
 #[derive(Clone, Debug)]
@@ -71,6 +75,17 @@ impl RequestMeta {
     /// header map if one does not already exist.
     pub fn headers_mut(&mut self) -> &mut http::HeaderMap {
         self.extensions.get_or_insert_default::<http::HeaderMap>()
+    }
+
+    /// Returns the timeout set for this request, if any. `Some(None)` disables the client-wide
+    /// timeout.
+    pub fn timeout(&self) -> Option<Option<Duration>> {
+        self.extensions.get::<RequestTimeout>().map(|timeout| timeout.0)
+    }
+
+    /// Overrides the client-wide request timeout for this request. `None` disables it.
+    pub fn set_timeout(&mut self, timeout: Option<Duration>) {
+        self.extensions.insert(RequestTimeout(timeout));
     }
 }
 

@@ -6,7 +6,7 @@ use serde::{
     Deserialize, Serialize,
 };
 use serde_json::value::RawValue;
-use std::{borrow::Borrow, fmt, hash::Hash, marker::PhantomData};
+use std::{borrow::Borrow, fmt, hash::Hash, marker::PhantomData, time::Duration};
 
 /// A [`RequestPacket`] is a [`SerializedRequest`] or a batch of serialized
 /// request.
@@ -123,6 +123,17 @@ impl RequestPacket {
     /// Returns an iterator over the requests' method names
     pub fn method_names(&self) -> impl Iterator<Item = &str> + '_ {
         self.requests().iter().map(|req| req.method())
+    }
+
+    /// Returns the timeout for sending the packet as one request, given the client-wide `default`.
+    ///
+    /// This is the longest timeout of its calls, or `None` if one of them has no timeout.
+    pub fn timeout(&self, default: Option<Duration>) -> Option<Duration> {
+        self.requests()
+            .iter()
+            .map(|req| req.meta().timeout().unwrap_or(default).unwrap_or(Duration::MAX))
+            .max()
+            .filter(|timeout| *timeout != Duration::MAX)
     }
 
     /// Retrieves the combined HTTP headers from all requests in the packet.

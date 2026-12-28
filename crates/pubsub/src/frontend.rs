@@ -10,9 +10,16 @@ use std::{
         Arc,
     },
     task::{Context, Poll},
+    time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, debug_span, Instrument};
+
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+use alloy_transport::time::timeout;
+
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+use tokio::time::timeout;
 
 /// A `PubSubFrontend` is [`Transport`] composed of a channel to a running
 /// PubSub service.
@@ -24,12 +31,26 @@ pub struct PubSubFrontend {
     /// The number of items to buffer in new subscription channels. Defaults to
     /// 16. See [`tokio::sync::broadcast::channel`] for a description.
     channel_size: Arc<AtomicUsize>,
+    /// Timeout for requests that do not set their own.
+    request_timeout: Option<Duration>,
 }
 
 impl PubSubFrontend {
     /// Create a new frontend.
     pub fn new(tx: mpsc::UnboundedSender<PubSubInstruction>) -> Self {
-        Self { tx, channel_size: Arc::new(AtomicUsize::new(16)) }
+        Self { tx, channel_size: Arc::new(AtomicUsize::new(16)), request_timeout: None }
+    }
+
+    /// Sets the timeout for requests sent through this handle and its clones that do not set
+    /// their own with [`RequestMeta::set_timeout`]. Default is no timeout.
+    ///
+    /// It starts when the request is sent and includes time spent reconnecting. A request that
+    /// times out fails with [`TransportErrorKind::Timeout`]. The connection stays open.
+    ///
+    /// [`RequestMeta::set_timeout`]: alloy_json_rpc::RequestMeta::set_timeout
+    pub const fn with_request_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.request_timeout = timeout;
+        self
     }
 
     /// Get the subscription ID for a local ID.
@@ -78,13 +99,20 @@ impl PubSubFrontend {
         let tx = self.tx.clone();
         let channel_size = self.channel_size.load(Ordering::Relaxed);
         let method_name = req.method_clone();
+        let limit = req.meta().timeout().unwrap_or(self.request_timeout);
 
         async move {
             debug!("sending request to backend");
             let (in_flight, rx) = InFlight::new(req, channel_size);
             tx.send(PubSubInstruction::Request(in_flight))
                 .map_err(|_| TransportErrorKind::backend_gone())?;
-            let resp = rx.await.map_err(|_| TransportErrorKind::backend_gone())?;
+            let resp = match limit {
+                Some(limit) => {
+                    timeout(limit, rx).await.map_err(|_| TransportErrorKind::timeout(limit))?
+                }
+                None => rx.await,
+            };
+            let resp = resp.map_err(|_| TransportErrorKind::backend_gone())?;
             if tracing::enabled!(tracing::Level::TRACE) {
                 trace!(?resp, "retrieved response");
             } else {

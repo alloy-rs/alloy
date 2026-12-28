@@ -3,6 +3,7 @@ use alloy_primitives::B256;
 use alloy_pubsub::Subscription;
 use alloy_rpc_client::{RpcCall, WeakClient};
 use alloy_transport::{TransportErrorKind, TransportResult};
+use std::time::Duration;
 
 /// A general-purpose subscription request builder
 ///
@@ -32,6 +33,12 @@ where
     /// Set the channel_size for the subscription stream.
     pub const fn channel_size(mut self, size: usize) -> Self {
         self.channel_size = Some(size);
+        self
+    }
+
+    /// Overrides the client-wide request timeout for the subscribe request. `None` disables it.
+    pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.call = self.call.with_timeout(timeout);
         self
     }
 }

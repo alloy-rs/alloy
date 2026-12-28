@@ -9,6 +9,7 @@ use std::{
     future::Future,
     pin::Pin,
     task::{self, Poll},
+    time::Duration,
 };
 use tokio::sync::oneshot;
 
@@ -191,6 +192,17 @@ where
             Self::RpcCall(call) => Ok(Self::RpcCall(call.map_meta(f))),
             _ => Err(self),
         }
+    }
+
+    /// Overrides the client-wide request timeout for this call. `None` disables it.
+    ///
+    /// This function fails if the inner future is not an
+    /// [`RpcCall`].
+    pub fn with_timeout(self, timeout: Option<Duration>) -> Result<Self, Self> {
+        self.map_meta(|mut meta| {
+            meta.set_timeout(timeout);
+            meta
+        })
     }
 
     /// Adds HTTP headers to the underlying RPC request.

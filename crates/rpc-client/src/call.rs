@@ -13,6 +13,7 @@ use std::{
     marker::PhantomData,
     pin::Pin,
     task::{self, ready, Poll::Ready},
+    time::Duration,
 };
 use tower::Service;
 
@@ -314,6 +315,16 @@ where
             map: self.map,
             _pd: PhantomData,
         }
+    }
+
+    /// Overrides the client-wide request timeout for this call. `None` disables it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called after the request has been sent.
+    pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.request_mut().meta.set_timeout(timeout);
+        self
     }
 
     /// Maps the metadata of the request using the provided function.
