@@ -128,12 +128,13 @@ impl RequestPacket {
     /// Returns the timeout for sending the packet as one request, given the client-wide `default`.
     ///
     /// This is the longest timeout of its calls, or `None` if one of them has no timeout.
+    /// An empty batch uses `default`.
     pub fn timeout(&self, default: Option<Duration>) -> Option<Duration> {
         self.requests()
             .iter()
             .map(|req| req.meta().timeout().unwrap_or(default).unwrap_or(Duration::MAX))
             .max()
-            .filter(|timeout| *timeout != Duration::MAX)
+            .map_or(default, |timeout| (timeout != Duration::MAX).then_some(timeout))
     }
 
     /// Retrieves the combined HTTP headers from all requests in the packet.
