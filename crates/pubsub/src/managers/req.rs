@@ -58,7 +58,7 @@ impl RequestManager {
         } else if self.reqs.is_empty() {
             return 0;
         } else {
-            self.unhealthy_backends += 1;
+            self.unhealthy_backends = self.unhealthy_backends.saturating_add(1);
         }
         self.unhealthy_backends
     }
