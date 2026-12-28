@@ -220,8 +220,7 @@ impl BatchFuture {
 
         let fut = transport.call(req);
         self.set(Self::AwaitingResponse { channels, fut });
-        cx.waker().wake_by_ref();
-        Poll::Pending
+        self.poll_awaiting_response(cx)
     }
 
     fn poll_awaiting_response(
@@ -313,6 +312,18 @@ mod tests {
 
         client.new_batch().await.unwrap();
         client.new_batch().send().await.unwrap();
+    }
+
+    #[test]
+    fn ready_response_completes_on_first_poll() {
+        let asserter = Asserter::new();
+        asserter.push_success(&1_u64);
+        let client = RpcClient::mocked(asserter);
+        let mut batch = client.new_batch();
+        let waiter = batch.add_call::<_, u64>("first", &()).unwrap();
+
+        batch.send().now_or_never().expect("the response is ready").unwrap();
+        assert_eq!(waiter.now_or_never().expect("the response was delivered").unwrap(), 1);
     }
 
     #[tokio::test]
