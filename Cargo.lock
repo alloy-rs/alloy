@@ -1099,7 +1099,6 @@ dependencies = [
  "alloy-json-rpc",
  "alloy-rpc-types-engine",
  "alloy-transport",
- "futures",
  "http",
  "http-body-util",
  "hyper",

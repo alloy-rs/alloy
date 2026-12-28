@@ -33,8 +33,7 @@ url.workspace = true
 tracing = { workspace = true, optional = true }
 
 [target.'cfg(not(all(target_os = "wasi", target_env = "p1")))'.dependencies]
-reqwest = { workspace = true, features = ["json", "stream"], optional = true }
-futures = { workspace = true, optional = true }
+reqwest = { workspace = true, features = ["json"], optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 http-body-util = { workspace = true, optional = true }
@@ -62,7 +61,6 @@ tokio = { workspace = true, features = ["macros", "rt", "net", "io-util", "time"
 default = ["reqwest", "reqwest-default-tls", "traceparent"]
 reqwest = [
     "dep:reqwest",
-    "dep:futures",
     "dep:alloy-json-rpc",
     "dep:serde_json",
     "dep:tower",
