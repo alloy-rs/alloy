@@ -70,9 +70,7 @@ impl<T: PubSubConnect> PubSubService<T> {
 
         // Drain the old backend while it is still the current one, so that an unsubscribe for a
         // server ID it issued does not reach the new backend.
-        while let Ok(item) = self.handle.from_socket.try_recv() {
-            self.handle_item(item)?;
-        }
+        self.drain_backend()?;
 
         std::mem::replace(&mut self.handle, handle).shutdown();
 
@@ -101,6 +99,14 @@ impl<T: PubSubConnect> PubSubService<T> {
             self.dispatch_request(msg)?;
         }
 
+        Ok(())
+    }
+
+    /// Handle the items that the current backend already sent.
+    fn drain_backend(&mut self) -> TransportResult<()> {
+        while let Ok(item) = self.handle.from_socket.try_recv() {
+            self.handle_item(item)?;
+        }
         Ok(())
     }
 
@@ -255,10 +261,29 @@ impl<T: PubSubConnect> PubSubService<T> {
     /// [`TransportErrorKind::NonRetryable`] error so deterministic backend
     /// failures (auth/protocol violations, malformed handshake, etc.) do not
     /// burn the full retry budget.
+    ///
+    /// Backends that connect but keep dying without answering a request are
+    /// bounded by `max_retries` too, and back off from the second one on.
     async fn reconnect_with_retries(&mut self) -> TransportResult<()> {
         let mut retry_count = 0;
         let max_retries = self.handle.max_retries;
         let interval = self.handle.retry_interval;
+
+        // Its last answers may still be buffered.
+        self.drain_backend()?;
+        let unhealthy = self.in_flights.count_backend_death();
+        if unhealthy > max_retries {
+            error!(
+                "{unhealthy} consecutive backends died without answering a request, shutting down"
+            );
+            return Err(TransportErrorKind::custom_str(&format!(
+                "{unhealthy} consecutive backend connections closed without answering a request"
+            )));
+        }
+        if unhealthy > 1 {
+            sleep(reconnect_retry_interval(interval, unhealthy - 1)).await;
+        }
+
         loop {
             match self.reconnect().await {
                 Ok(()) => break Ok(()),
@@ -970,7 +995,7 @@ mod tests {
         async fn try_reconnect(&self) -> TransportResult<ConnectionHandle> {
             let (handle, interface) = ConnectionHandle::new();
             self.0.send(interface).expect("test should still be running");
-            Ok(handle)
+            Ok(handle.with_retry_interval(Duration::ZERO))
         }
     }
 

@@ -52,11 +52,10 @@ impl PubSubFrontend {
     /// Queue an unsubscribe instruction for a local subscription ID.
     ///
     /// A successful return means the instruction was sent to the pubsub
-    /// service. It does not wait for the server's response to the
-    /// `{namespace}_unsubscribe` request. Dropping a [`RawSubscription`] does
-    /// not call this automatically. If reconnection is re-creating the
-    /// subscription, the replacement is cancelled once the server acknowledges
-    /// it.
+    /// service. It does not wait for the server's `eth_unsubscribe` response.
+    /// Dropping a [`RawSubscription`] does not call this automatically. This is
+    /// best effort: during reconnection it can race with a replacement
+    /// subscription response, so success does not confirm server-side teardown.
     ///
     /// Identical subscribe requests share one local ID. Each call releases one
     /// of them, and the subscription is only closed once every subscribe
