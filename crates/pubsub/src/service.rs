@@ -55,8 +55,9 @@ impl<T: PubSubConnect> PubSubService<T> {
             subs: SubscriptionManager::default(),
             in_flights: Default::default(),
         };
+        let frontend = PubSubFrontend::new(tx).with_cancelled(this.in_flights.cancelled_sender());
         this.spawn();
-        Ok(PubSubFrontend::new(tx))
+        Ok(frontend)
     }
 
     /// Reconnect the backend, re-issue pending requests, and re-start active
@@ -334,6 +335,8 @@ impl<T: PubSubConnect> PubSubService<T> {
                             break Err(e)
                         }
                     }
+
+                    _ = self.in_flights.remove_next_cancelled() => {}
 
                     req_opt = self.reqs.recv() => {
                         if let Some(req) = req_opt {
@@ -1015,5 +1018,39 @@ mod tests {
             .expect("oneshot should receive a value, not be dropped")
             .expect_err("drained request should receive an error");
         assert!(err.as_transport_err().is_some_and(TransportErrorKind::is_backend_gone));
+    }
+
+    #[tokio::test]
+    async fn dropped_request_future_is_removed_without_reconnect() {
+        let (handle, _interface) = ConnectionHandle::new();
+        let (tx, reqs) = mpsc::unbounded_channel();
+        let in_flights = RequestManager::default();
+        let frontend = PubSubFrontend::new(tx).with_cancelled(in_flights.cancelled_sender());
+        let mut service = PubSubService {
+            handle,
+            connector: MockConnect::default(),
+            reqs,
+            subs: SubscriptionManager::default(),
+            in_flights,
+        };
+
+        for reused in [false, true] {
+            let request = || Request::new("eth_call", Id::Number(1), ()).serialize().unwrap();
+            let mut dropped = Box::pin(frontend.send(request()));
+            assert!(futures::poll!(&mut dropped).is_pending());
+            let instruction = service.reqs.try_recv().unwrap();
+            service.service_ix(instruction).unwrap();
+            drop(dropped);
+
+            // A live request that reused the ID is kept.
+            let (live, _rx) = InFlight::new(request(), 16);
+            if reused {
+                service.in_flights.insert(live);
+            }
+            timeout(Duration::from_secs(1), service.in_flights.remove_next_cancelled())
+                .await
+                .expect("the dropped request should be reported");
+            assert_eq!(service.in_flights.len(), usize::from(reused));
+        }
     }
 }

@@ -3,6 +3,7 @@ use alloy_json_rpc::{ErrorPayload, Id, Response, SubId};
 use alloy_primitives::{map::HashMap, B256};
 use alloy_transport::{TransportErrorKind, TransportResult};
 use serde_json::value::RawValue;
+use tokio::sync::mpsc;
 
 /// Maximum number of times a single in-flight request may be re-issued across
 /// reconnects before being dropped with a `backend_gone` error.
@@ -13,12 +14,20 @@ const MAX_REQUEST_REISSUES: u32 = 3;
 const FIRST_SERVICE_ID: u64 = (1 << 53) - 1;
 
 /// Manages in-flight requests.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct RequestManager {
     /// In-flight requests, with the number of times each was re-issued across reconnects.
     reqs: HashMap<Id, (InFlight, u32)>,
     /// Number of IDs allocated for requests that the service issues itself.
     service_ids: u64,
+    /// The IDs of requests whose caller stopped waiting.
+    cancelled: (mpsc::UnboundedSender<Id>, mpsc::UnboundedReceiver<Id>),
+}
+
+impl Default for RequestManager {
+    fn default() -> Self {
+        Self { reqs: HashMap::default(), service_ids: 0, cancelled: mpsc::unbounded_channel() }
+    }
 }
 
 impl RequestManager {
@@ -42,6 +51,20 @@ impl RequestManager {
         self.reqs.retain(|_, (req, _)| {
             !req.tx.is_closed() || (req.is_subscription() && !is_active(&req.request.params_hash()))
         });
+    }
+
+    /// Returns the channel for the IDs of requests whose caller stopped waiting.
+    pub(crate) fn cancelled_sender(&self) -> mpsc::UnboundedSender<Id> {
+        self.cancelled.0.clone()
+    }
+
+    /// Wait for a caller to stop waiting, and remove its request.
+    pub(crate) async fn remove_next_cancelled(&mut self) {
+        let Some(id) = self.cancelled.1.recv().await else { return };
+        // The ID may have been reused since.
+        if self.reqs.get(&id).is_some_and(|(req, _)| req.tx.is_closed()) {
+            self.reqs.remove(&id);
+        }
     }
 
     /// Insert a new in-flight request.

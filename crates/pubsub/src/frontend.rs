@@ -1,5 +1,5 @@
 use crate::{ix::PubSubInstruction, managers::InFlight, RawSubscription};
-use alloy_json_rpc::{RequestPacket, Response, ResponsePacket, SerializedRequest};
+use alloy_json_rpc::{Id, RequestPacket, Response, ResponsePacket, SerializedRequest};
 use alloy_primitives::B256;
 use alloy_transport::{TransportError, TransportErrorKind, TransportFut, TransportResult};
 use futures::{future::try_join_all, FutureExt, TryFutureExt};
@@ -24,12 +24,39 @@ pub struct PubSubFrontend {
     /// The number of items to buffer in new subscription channels. Defaults to
     /// 16. See [`tokio::sync::broadcast::channel`] for a description.
     channel_size: Arc<AtomicUsize>,
+    /// Reports requests whose caller stopped waiting to the service.
+    cancelled: mpsc::UnboundedSender<Id>,
+}
+
+/// Waits for the response to a request, and reports the request as cancelled if dropped first.
+struct ResponseWaiter {
+    rx: oneshot::Receiver<TransportResult<Response>>,
+    cancelled: mpsc::UnboundedSender<Id>,
+    /// `None` once resolved, and for subscribe requests: the service keeps those to cancel the
+    /// server subscription if the response is only late.
+    id: Option<Id>,
+}
+
+impl Drop for ResponseWaiter {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.rx.close();
+            let _ = self.cancelled.send(id);
+        }
+    }
 }
 
 impl PubSubFrontend {
     /// Create a new frontend.
     pub fn new(tx: mpsc::UnboundedSender<PubSubInstruction>) -> Self {
-        Self { tx, channel_size: Arc::new(AtomicUsize::new(16)) }
+        let (cancelled, _) = mpsc::unbounded_channel();
+        Self { tx, channel_size: Arc::new(AtomicUsize::new(16)), cancelled }
+    }
+
+    /// Set the channel that reports requests whose caller stopped waiting.
+    pub(crate) fn with_cancelled(mut self, cancelled: mpsc::UnboundedSender<Id>) -> Self {
+        self.cancelled = cancelled;
+        self
     }
 
     /// Get the subscription ID for a local ID.
@@ -78,13 +105,18 @@ impl PubSubFrontend {
         let tx = self.tx.clone();
         let channel_size = self.channel_size.load(Ordering::Relaxed);
         let method_name = req.method_clone();
+        let cancelled = self.cancelled.clone();
+        let id = (!req.is_subscription()).then(|| req.id().clone());
 
         async move {
             debug!("sending request to backend");
             let (in_flight, rx) = InFlight::new(req, channel_size);
             tx.send(PubSubInstruction::Request(in_flight))
                 .map_err(|_| TransportErrorKind::backend_gone())?;
-            let resp = rx.await.map_err(|_| TransportErrorKind::backend_gone())?;
+            let mut waiter = ResponseWaiter { rx, cancelled, id };
+            let resp = (&mut waiter.rx).await;
+            waiter.id = None;
+            let resp = resp.map_err(|_| TransportErrorKind::backend_gone())?;
             if tracing::enabled!(tracing::Level::TRACE) {
                 trace!(?resp, "retrieved response");
             } else {
