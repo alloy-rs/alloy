@@ -37,11 +37,15 @@ impl Http<Client> {
 
     #[instrument(name = "request", skip_all, fields(method_names = %req.method_names().take(3).format(", ").to_string()))]
     async fn do_reqwest(self, req: RequestPacket) -> TransportResult<ResponsePacket> {
+        let headers = req.headers();
+        // `RequestBuilder::json` would copy the already serialized request into a new buffer.
+        let ser = req.serialize().map_err(TransportError::ser_err)?;
         let resp = self
             .client
             .post(self.url)
-            .json(&req)
-            .headers(req.headers())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .headers(headers)
+            .body(Box::<str>::from(ser).into_string())
             .send()
             .await
             .map_err(|err| TransportErrorKind::custom(err.without_url()))?;
@@ -128,6 +132,29 @@ mod tests {
         // Bypass any proxy from the environment so the requests reach the local sockets.
         let client = Client::builder().no_proxy().build().unwrap();
         Http::with_client(client, url).call(RequestPacket::Single(req)).await.unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn sends_serialized_request_as_json() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            // The request body is a JSON object.
+            while !received.ends_with(b"}") {
+                assert_ne!(stream.read_buf(&mut received).await.unwrap(), 0, "incomplete request");
+            }
+            String::from_utf8(received).unwrap()
+        });
+
+        // The server closes the connection without a response.
+        call(url).await;
+
+        let received = server.await.unwrap();
+        let (head, body) = received.split_once("\r\n\r\n").unwrap();
+        assert!(head.lines().any(|line| line == "content-type: application/json"), "{head}");
+        assert_eq!(body, r#"{"method":"eth_blockNumber","id":0,"jsonrpc":"2.0"}"#);
     }
 
     #[tokio::test]
