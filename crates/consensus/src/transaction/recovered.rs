@@ -187,6 +187,10 @@ impl<T: Encodable2718> Encodable2718 for Recovered<T> {
     fn trie_hash(&self) -> B256 {
         self.inner.trie_hash()
     }
+
+    fn canonical_hash(&self) -> B256 {
+        self.inner.canonical_hash()
+    }
 }
 
 impl<T> AsRef<Self> for Recovered<T> {
