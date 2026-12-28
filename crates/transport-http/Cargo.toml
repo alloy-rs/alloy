@@ -25,7 +25,7 @@ workspace = true
 alloy-json-rpc = { workspace = true, optional = true }
 alloy-transport.workspace = true
 
-itertools.workspace = true
+itertools = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 tower = { workspace = true, optional = true }
 url.workspace = true
@@ -61,6 +61,7 @@ default = ["reqwest", "reqwest-default-tls", "traceparent"]
 reqwest = [
     "dep:reqwest",
     "dep:alloy-json-rpc",
+    "dep:itertools",
     "dep:serde_json",
     "dep:tower",
     "dep:tracing",
@@ -70,6 +71,7 @@ hyper = [
     "dep:hyper-util",
     "dep:http-body-util",
     "dep:alloy-json-rpc",
+    "dep:itertools",
     "dep:serde_json",
     "dep:tower",
     "dep:tracing",
