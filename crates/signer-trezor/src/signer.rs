@@ -42,8 +42,12 @@ const FIRMWARE_2_MIN_VERSION: &str = ">=2.5.1";
 /// Devices with passphrase protection prompt for the passphrase on the device unless the signer
 /// was created with [`TrezorSigner::new_with_passphrase`], which answers those prompts from the
 /// host to open a hidden wallet.
+///
+/// Signing fails with [`TrezorError::AddressMismatch`] if the connected device or wallet no longer
+/// derives the address the signer was created with.
 pub struct TrezorSigner {
     derivation: DerivationType,
+    device_id: String,
     session_id: Vec<u8>,
     firmware_version: semver::Version,
     passphrase: Option<String>,
@@ -55,6 +59,7 @@ impl fmt::Debug for TrezorSigner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TrezorSigner")
             .field("derivation", &self.derivation)
+            .field("device_id", &self.device_id)
             .field("session_id", &hex::encode(&self.session_id))
             .field("firmware_version", &self.firmware_version)
             .field("passphrase", &self.passphrase.as_ref().map(|_| "<redacted>"))
@@ -167,14 +172,15 @@ impl TrezorSigner {
     ) -> Result<Self, TrezorError> {
         let mut signer = Self {
             derivation: derivation.clone(),
+            device_id: String::new(),
             session_id: vec![],
             firmware_version: semver::Version::new(0, 0, 0),
             passphrase,
             chain_id,
             address: Address::ZERO,
         };
-        signer.initiate_session()?;
-        signer.address = signer.get_address_with_path(&derivation).await?;
+        let mut client = signer.initiate_session()?;
+        signer.address = signer.query_address(&mut client, &derivation)?;
         Ok(signer)
     }
 
@@ -196,7 +202,7 @@ impl TrezorSigner {
         Ok(())
     }
 
-    fn initiate_session(&mut self) -> Result<(), TrezorError> {
+    fn initiate_session(&mut self) -> Result<Trezor, TrezorError> {
         let mut client = trezor_client::unique(false)?;
         client.init_device(None)?;
 
@@ -208,15 +214,36 @@ impl TrezorSigner {
         );
         Self::check_version(&version)?;
 
+        self.device_id = features.device_id().to_string();
         self.session_id = features.session_id().to_vec();
         self.firmware_version = version;
 
-        Ok(())
+        Ok(client)
     }
 
-    fn get_client(&self) -> Result<Trezor, TrezorError> {
+    /// Connects to the unique available device and resumes this signer's session.
+    fn connect_device(&self) -> Result<Trezor, TrezorError> {
         let mut client = trezor_client::unique(false)?;
         client.init_device(Some(self.session_id.clone()))?;
+        Ok(client)
+    }
+
+    /// Connects like [`Self::connect_device`] for an operation that uses this signer's key.
+    ///
+    /// When the device or session differs from the one the signer was created with, the address
+    /// for the derivation path is derived again and must match [`Signer::address`].
+    fn get_client(&self) -> Result<Trezor, TrezorError> {
+        let mut client = self.connect_device()?;
+        let features = client.features().ok_or(TrezorError::Features)?;
+        if features.device_id() != self.device_id || features.session_id() != self.session_id {
+            let address = self.query_address(&mut client, &self.derivation)?;
+            if address != self.address {
+                return Err(TrezorError::AddressMismatch {
+                    expected: self.address,
+                    actual: address,
+                });
+            }
+        }
         Ok(client)
     }
 
@@ -280,10 +307,17 @@ impl TrezorSigner {
         &self,
         derivation: &DerivationType,
     ) -> Result<Address, TrezorError> {
-        let mut client = self.get_client()?;
+        self.query_address(&mut self.connect_device()?, derivation)
+    }
+
+    fn query_address(
+        &self,
+        client: &mut Trezor,
+        derivation: &DerivationType,
+    ) -> Result<Address, TrezorError> {
         let mut req = protos::EthereumGetAddress::new();
         req.address_n = Self::convert_path(derivation);
-        let address: protos::EthereumAddress = self.call_with_interaction(&mut client, req)?;
+        let address: protos::EthereumAddress = self.call_with_interaction(client, req)?;
         Ok(address.address().parse()?)
     }
 

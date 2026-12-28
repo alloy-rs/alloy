@@ -12,11 +12,11 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tower::{Layer, Service};
+use tower::{Layer, Service, ServiceExt};
 use tracing::trace;
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use wasmtimer::tokio::sleep;
+use crate::time::sleep;
 
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use tokio::time::sleep;
@@ -129,8 +129,21 @@ pub trait RetryPolicy: Send + Sync + std::fmt::Debug {
     /// Whether to retry the request based on the given `error`
     fn should_retry(&self, error: &TransportError) -> bool;
 
-    /// Providers may include the `backoff` in the error response directly
+    /// Providers may include the `backoff` in the error response directly.
     fn backoff_hint(&self, error: &TransportError) -> Option<std::time::Duration>;
+
+    /// Provides a backoff hint for the retry that is about to be attempted.
+    ///
+    /// `num_retries` is the one-based retry number. The default implementation preserves the
+    /// behavior of policies that do not need the retry count.
+    fn backoff_hint_with_retry_count(
+        &self,
+        error: &TransportError,
+        num_retries: u32,
+    ) -> Option<std::time::Duration> {
+        let _ = num_retries;
+        self.backoff_hint(error)
+    }
 }
 
 impl RetryPolicy for RateLimitRetryPolicy {
@@ -169,6 +182,14 @@ impl<P: RetryPolicy> RetryPolicy for OrRetryPolicyFn<P> {
 
     fn backoff_hint(&self, error: &TransportError) -> Option<Duration> {
         self.base.backoff_hint(error)
+    }
+
+    fn backoff_hint_with_retry_count(
+        &self,
+        error: &TransportError,
+        num_retries: u32,
+    ) -> Option<Duration> {
+        self.base.backoff_hint_with_retry_count(error, num_retries)
     }
 }
 
@@ -308,7 +329,8 @@ where
                     let current_queued_reqs = requests_enqueued.load(Ordering::SeqCst) as u64;
 
                     // use the backoff requested by the error, or fall back to the initial backoff
-                    let backoff_hint = policy.backoff_hint(&err);
+                    let backoff_hint =
+                        policy.backoff_hint_with_retry_count(&err, rate_limit_retry_number);
                     let next_backoff = backoff_hint.unwrap_or(initial_backoff);
 
                     let seconds_to_wait_for_compute_budget = compute_unit_offset_in_secs(
@@ -330,6 +352,10 @@ where
                     );
 
                     sleep(total_backoff).await;
+
+                    // The caller's `poll_ready` only covers the first attempt. A service that
+                    // fails to become ready must be discarded, so its error is not retried.
+                    inner.ready().await?;
                 } else {
                     // An error payload is returned as received, so the other responses of a
                     // batch still reach their callers.
@@ -377,6 +403,81 @@ fn compute_unit_offset_in_secs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tower::limit::ConcurrencyLimit;
+
+    #[tokio::test]
+    async fn backoff_hint_receives_retry_number() {
+        #[derive(Clone, Debug)]
+        struct RecordingPolicy(Arc<std::sync::Mutex<Vec<u32>>>);
+
+        impl RetryPolicy for RecordingPolicy {
+            fn should_retry(&self, _error: &TransportError) -> bool {
+                true
+            }
+
+            fn backoff_hint(&self, _error: &TransportError) -> Option<Duration> {
+                None
+            }
+
+            fn backoff_hint_with_retry_count(
+                &self,
+                _error: &TransportError,
+                num_retries: u32,
+            ) -> Option<Duration> {
+                self.0.lock().unwrap().push(num_retries);
+                Some(Duration::ZERO)
+            }
+        }
+
+        let retry_numbers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let policy = OrRetryPolicyFn::new(RecordingPolicy(retry_numbers.clone()), |_| false);
+        let failing_service = tower::service_fn(|_| -> TransportFut<'static> {
+            Box::pin(async { Err(TransportErrorKind::custom_str("test error")) })
+        });
+        let mut service =
+            RetryBackoffLayer::new_with_policy(3, 0, u64::MAX, policy).layer(failing_service);
+        let request = RequestPacket::Single(
+            alloy_json_rpc::Request::new("test", alloy_json_rpc::Id::Number(1), ())
+                .serialize()
+                .unwrap(),
+        );
+
+        assert!(service.call(request).await.is_err());
+        assert_eq!(*retry_numbers.lock().unwrap(), [1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn backoff_hint_without_retry_count_remains_compatible() {
+        #[derive(Clone, Debug)]
+        struct LegacyPolicy(Arc<AtomicU32>);
+
+        impl RetryPolicy for LegacyPolicy {
+            fn should_retry(&self, _error: &TransportError) -> bool {
+                true
+            }
+
+            fn backoff_hint(&self, _error: &TransportError) -> Option<Duration> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Some(Duration::ZERO)
+            }
+        }
+
+        let backoff_hint_calls = Arc::new(AtomicU32::new(0));
+        let policy = LegacyPolicy(backoff_hint_calls.clone());
+        let failing_service = tower::service_fn(|_| -> TransportFut<'static> {
+            Box::pin(async { Err(TransportErrorKind::custom_str("test error")) })
+        });
+        let mut service =
+            RetryBackoffLayer::new_with_policy(3, 0, u64::MAX, policy).layer(failing_service);
+        let request = RequestPacket::Single(
+            alloy_json_rpc::Request::new("test", alloy_json_rpc::Id::Number(1), ())
+                .serialize()
+                .unwrap(),
+        );
+
+        assert!(service.call(request).await.is_err());
+        assert_eq!(backoff_hint_calls.load(Ordering::SeqCst), 3);
+    }
 
     #[tokio::test]
     async fn request_queue_count_decrements_when_future_is_dropped() {
@@ -520,5 +621,83 @@ mod tests {
 
         drop(future);
         assert_eq!(Arc::strong_count(&state), 2);
+    }
+
+    #[tokio::test]
+    async fn retries_wait_for_inner_readiness() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let inner_calls = calls.clone();
+        let inner = tower::service_fn(move |_| -> TransportFut<'static> {
+            inner_calls.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async {
+                // Holds the permit while the other request asks for it.
+                tokio::task::yield_now().await;
+                Err(TransportErrorKind::http_error(429, "rate limited".to_owned()))
+            })
+        });
+        // Panics when it is called without the permit that `poll_ready` acquires.
+        let inner = ConcurrencyLimit::new(inner, 1)
+            .map_future(|future| -> TransportFut<'static> { Box::pin(future) });
+        let service = RetryBackoffLayer::new(2, 0, u64::MAX).layer(inner);
+        let request = RequestPacket::Single(
+            alloy_json_rpc::Request::new("test", alloy_json_rpc::Id::Number(1), ())
+                .serialize()
+                .unwrap(),
+        );
+
+        // Both requests compete for the only permit, so retries have to wait for it.
+        let (first, second) =
+            tokio::join!(service.clone().oneshot(request.clone()), service.oneshot(request));
+        for result in [first, second] {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "Max retries exceeded HTTP error 429 with body: rate limited"
+            );
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 6);
+    }
+
+    #[tokio::test]
+    async fn readiness_error_ends_retries() {
+        /// Fails every call, and is no longer ready after the first one.
+        #[derive(Clone, Default)]
+        struct ClosesAfterCall {
+            calls: Arc<AtomicU32>,
+        }
+
+        impl Service<RequestPacket> for ClosesAfterCall {
+            type Response = ResponsePacket;
+            type Error = TransportError;
+            type Future = TransportFut<'static>;
+
+            fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(if self.calls.load(Ordering::Relaxed) == 0 {
+                    Ok(())
+                } else {
+                    Err(TransportErrorKind::http_error(503, "closed".to_owned()))
+                })
+            }
+
+            fn call(&mut self, _request: RequestPacket) -> Self::Future {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async {
+                    Err(TransportErrorKind::http_error(429, "rate limited".to_owned()))
+                })
+            }
+        }
+
+        let inner = ClosesAfterCall::default();
+        let calls = inner.calls.clone();
+        let service = RetryBackoffLayer::new(3, 0, 10).layer(inner);
+        let request = RequestPacket::Single(
+            alloy_json_rpc::Request::new("test", alloy_json_rpc::Id::Number(1), ())
+                .serialize()
+                .unwrap(),
+        );
+
+        // The policy would retry a 503 returned by `call`.
+        let err = service.oneshot(request).await.unwrap_err();
+        assert_eq!(err.to_string(), "HTTP error 503 with body: closed");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 }
