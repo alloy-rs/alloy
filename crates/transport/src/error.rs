@@ -28,6 +28,10 @@ pub enum TransportErrorKind {
     #[error("backend connection task has stopped")]
     BackendGone,
 
+    /// The request got no response within its timeout.
+    #[error("request timed out after {0:?}")]
+    Timeout(Duration),
+
     /// Pubsub service is not available for the current provider.
     #[error("subscriptions are not available on this provider")]
     PubsubUnavailable,
@@ -103,6 +107,16 @@ impl TransportErrorKind {
     /// Instantiate a new `TransportError::BackendGone`.
     pub const fn backend_gone() -> TransportError {
         RpcError::Transport(Self::BackendGone)
+    }
+
+    /// Instantiate a new `TransportError::Timeout`.
+    pub const fn timeout(timeout: Duration) -> TransportError {
+        RpcError::Transport(Self::Timeout(timeout))
+    }
+
+    /// Returns true if this is [`TransportErrorKind::Timeout`].
+    pub const fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout(_))
     }
 
     /// Instantiate a new `TransportError::PubsubUnavailable`.
