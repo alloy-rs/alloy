@@ -328,7 +328,8 @@ impl HttpTransportSettings {
     /// Set a deadline for each request, from sending it until the whole response body is read.
     ///
     /// There is no deadline by default, as some responses, like `debug_trace*`, can take a long
-    /// time to produce and transfer.
+    /// time to produce and transfer. With reqwest, it replaces the total timeout of the client, if
+    /// it has one.
     pub const fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
         self.request_timeout = Some(request_timeout);
         self
