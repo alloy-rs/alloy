@@ -144,11 +144,10 @@ impl<T: PubSubConnect> PubSubService<T> {
         if !self.subs.release(local_id) {
             return Ok(());
         }
-        if let Some(server_id) = self.subs.server_id_for(&local_id).cloned() {
-            self.dispatch_unsubscribe(&server_id)?;
-        }
+        let server_id = self.subs.server_id_for(&local_id).cloned();
+        // Remove it even if the backend is gone, or the next reconnect re-creates it.
         self.subs.remove_sub(local_id);
-        Ok(())
+        server_id.map_or(Ok(()), |server_id| self.dispatch_unsubscribe(&server_id))
     }
 
     /// Ask the server to cancel its subscription `server_id`.
@@ -1040,5 +1039,36 @@ mod tests {
             .expect("oneshot should receive a value, not be dropped")
             .expect_err("drained request should receive an error");
         assert!(err.as_transport_err().is_some_and(TransportErrorKind::is_backend_gone));
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_on_gone_backend_is_not_resubscribed() {
+        let (handle, interface) = ConnectionHandle::new();
+        let (replacement, mut replacement_interface) = ConnectionHandle::new();
+        let (_tx, reqs) = mpsc::unbounded_channel();
+        let mut service = PubSubService {
+            handle,
+            connector: MockConnect(Arc::new(Mutex::new(Some(replacement)))),
+            reqs,
+            subs: SubscriptionManager::default(),
+            in_flights: RequestManager::default(),
+        };
+        let request =
+            Request::new("eth_subscribe", Id::Number(1), ["newHeads"]).serialize().unwrap();
+        let local_id = request.params_hash();
+        let (in_flight, _response) = InFlight::new(request, 16);
+        service.in_flights.insert(in_flight);
+        let ack = r#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#;
+        service.handle_item(serde_json::from_str(ack).unwrap()).unwrap();
+
+        drop(interface);
+        let err = service.service_unsubscribe(local_id).unwrap_err();
+        assert!(err.as_transport_err().is_some_and(TransportErrorKind::is_backend_gone));
+        service.reconnect().await.unwrap();
+
+        assert!(matches!(
+            replacement_interface.from_frontend.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 }
