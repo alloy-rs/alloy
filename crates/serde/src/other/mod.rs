@@ -74,7 +74,8 @@ impl OtherFields {
         &self,
         key: impl AsRef<str>,
     ) -> Option<serde_json::Result<V>> {
-        self.get_with(key, serde_json::from_value)
+        // Deserialize from the borrowed value instead of a copy of it.
+        self.inner.get(key.as_ref()).map(V::deserialize)
     }
 
     /// Returns the deserialized value of the field.

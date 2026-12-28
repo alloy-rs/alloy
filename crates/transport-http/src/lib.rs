@@ -21,7 +21,7 @@ pub use hyper;
 pub use hyper_util;
 
 mod layers;
-#[cfg(all(not(target_family = "wasm"), feature = "jwt-auth"))]
+#[cfg(all(not(target_family = "wasm"), feature = "auth-layer"))]
 pub use layers::{AuthLayer, AuthService};
 #[cfg(all(not(target_family = "wasm"), feature = "traceparent"))]
 pub use layers::{TraceParentLayer, TraceParentService};
@@ -38,7 +38,7 @@ pub use hyper_transport::{HyperClient, HyperResponse, HyperResponseFut, HyperTra
 ))]
 mod body;
 
-use alloy_transport::utils::guess_local_url;
+use alloy_transport::utils::{guess_local_url, redact_url};
 use core::str::FromStr;
 use std::marker::PhantomData;
 use url::Url;
@@ -109,7 +109,7 @@ where
     let body = body.as_ref();
 
     if tracing::enabled!(tracing::Level::TRACE) {
-        tracing::trace!(body = %String::from_utf8_lossy(body), "response body");
+        tracing::trace!(body = %lossy_text(body), "response body");
     } else {
         tracing::debug!(bytes = body.len(), "retrieved response body");
     }
@@ -122,18 +122,63 @@ where
     // the body as a string in the error. The conversion to String
     // is lossy and may not cover all the bytes in the body.
     serde_json::from_slice(body).map_err(|err| {
-        alloy_transport::TransportError::deser_err(err, String::from_utf8_lossy(body))
+        // Truncated text does not parse as an error payload, so read one from the body first.
+        if body.len() > MAX_LOSSY_BODY_SIZE {
+            if let Ok(payload) = serde_json::from_slice(body) {
+                return alloy_transport::TransportError::err_resp(payload);
+            }
+        }
+        alloy_transport::TransportError::deser_err(err, lossy_text(body))
     })
 }
 
+/// The maximum number of bytes of a response body that is not valid UTF-8 kept as text.
+#[cfg(any(
+    all(feature = "reqwest", not(all(target_os = "wasi", target_env = "p1"))),
+    all(not(target_family = "wasm"), feature = "hyper")
+))]
+const MAX_LOSSY_BODY_SIZE: usize = 4 * 1024;
+
+/// Converts a response body to the text of an error or a log.
+///
+/// Valid UTF-8 is kept whole, as retry policies parse error payloads from the text. A longer body
+/// that is not valid UTF-8 is truncated to [`MAX_LOSSY_BODY_SIZE`] bytes, as the lossy conversion
+/// expands every invalid byte to a 3-byte U+FFFD.
+#[cfg(any(
+    all(feature = "reqwest", not(all(target_os = "wasi", target_env = "p1"))),
+    all(not(target_family = "wasm"), feature = "hyper")
+))]
+fn lossy_text(body: &[u8]) -> std::borrow::Cow<'_, str> {
+    if body.len() <= MAX_LOSSY_BODY_SIZE {
+        return String::from_utf8_lossy(body);
+    }
+    match core::str::from_utf8(body) {
+        Ok(text) => text.into(),
+        Err(_) => {
+            let (head, rest) = body.split_at(MAX_LOSSY_BODY_SIZE);
+            format!("{}... <{} more bytes truncated>", String::from_utf8_lossy(head), rest.len())
+                .into()
+        }
+    }
+}
+
 /// Connection details for an HTTP transport.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 #[doc(hidden)]
 pub struct HttpConnect<T> {
     /// The URL to connect to.
     url: Url,
 
     _pd: PhantomData<T>,
+}
+
+impl<T> core::fmt::Debug for HttpConnect<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HttpConnect")
+            .field("url", &redact_url(&self.url))
+            .field("_pd", &self._pd)
+            .finish()
+    }
 }
 
 impl<T> HttpConnect<T> {
@@ -167,11 +212,21 @@ impl<T> FromStr for HttpConnect<T> {
 /// Currently supported clients are:
 #[cfg_attr(feature = "reqwest", doc = " - [`reqwest`](::reqwest::Client)")]
 #[cfg_attr(feature = "hyper", doc = " - [`hyper`](hyper_util::client::legacy::Client)")]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Http<T> {
     client: T,
     url: Url,
     settings: HttpTransportSettings,
+}
+
+impl<T: core::fmt::Debug> core::fmt::Debug for Http<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Http")
+            .field("client", &self.client)
+            .field("url", &redact_url(&self.url))
+            .field("settings", &self.settings)
+            .finish()
+    }
 }
 
 impl<T> Http<T> {
@@ -397,7 +452,7 @@ mod tests {
     )
 ))]
 mod response_tests {
-    use super::{body, handle_response, parse_retry_after};
+    use super::{body, handle_response, parse_retry_after, MAX_LOSSY_BODY_SIZE};
     use alloy_transport::{TransportError, TransportErrorKind};
     use std::{io, time::Duration};
 
@@ -425,6 +480,29 @@ mod response_tests {
         let err = handle_response(200, None, Ok::<_, body::BodyError<io::Error>>(&b"not json"[..]))
             .unwrap_err();
         assert!(err.is_deser_error());
+
+        // Only a long body that is not valid UTF-8 is truncated.
+        let deser_text = |body: &[u8]| {
+            let err = handle_response(200, None, Ok::<_, body::BodyError<io::Error>>(body));
+            let TransportError::DeserError { text, .. } = err.unwrap_err() else {
+                panic!("expected deser error")
+            };
+            text
+        };
+        assert_eq!(deser_text(b"\xffnot json"), "\u{fffd}not json");
+        let long = "a".repeat(MAX_LOSSY_BODY_SIZE + 10);
+        assert_eq!(deser_text(long.as_bytes()), long);
+        let head = "\u{fffd}".repeat(MAX_LOSSY_BODY_SIZE);
+        assert_eq!(
+            deser_text(&[0xff; MAX_LOSSY_BODY_SIZE + 10]),
+            format!("{head}... <10 more bytes truncated>")
+        );
+        // An error payload is still recognized if an ignored field makes the body too long.
+        let mut payload = br#"{"code":-32601,"message":"method not found","metadata":""#.to_vec();
+        payload.resize(MAX_LOSSY_BODY_SIZE, b'a');
+        payload.extend(b"\xff\"}");
+        let err = handle_response(200, None, Ok::<_, body::BodyError<io::Error>>(&payload[..]));
+        assert_eq!(err.unwrap_err().error_code(), Some(-32601));
 
         let rpc_err =
             handle_response(500, None, Ok::<_, body::BodyError<io::Error>>(JSON_RPC_ERROR))

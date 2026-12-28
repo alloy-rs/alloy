@@ -1,11 +1,24 @@
 use crate::managers::InFlight;
-use alloy_json_rpc::{Id, Response, SubId};
-use alloy_primitives::map::HashMap;
+use alloy_json_rpc::{ErrorPayload, Id, Response, SubId};
+use alloy_primitives::{map::HashMap, B256};
+use alloy_transport::{TransportErrorKind, TransportResult};
+use serde_json::value::RawValue;
+
+/// Maximum number of times a single in-flight request may be re-issued across
+/// reconnects before being dropped with a `backend_gone` error.
+const MAX_REQUEST_REISSUES: u32 = 3;
+
+/// The first ID of requests that the service issues itself, the largest integer that every JSON
+/// parser represents exactly. These IDs count down, as callers allocate theirs from zero up.
+const FIRST_SERVICE_ID: u64 = (1 << 53) - 1;
 
 /// Manages in-flight requests.
 #[derive(Debug, Default)]
 pub(crate) struct RequestManager {
-    reqs: HashMap<Id, InFlight>,
+    /// In-flight requests, with the number of times each was re-issued across reconnects.
+    reqs: HashMap<Id, (InFlight, u32)>,
+    /// Number of IDs allocated for requests that the service issues itself.
+    service_ids: u64,
 }
 
 impl RequestManager {
@@ -14,37 +27,140 @@ impl RequestManager {
         self.reqs.len()
     }
 
-    /// Get an iterator over the in-flight requests.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (&Id, &InFlight)> {
-        self.reqs.iter()
+    /// Allocate an ID for a request that the service issues itself.
+    pub(crate) const fn next_service_id(&mut self) -> Id {
+        let id = FIRST_SERVICE_ID - self.service_ids;
+        self.service_ids += 1;
+        Id::Number(id)
     }
 
-    /// Discard ordinary requests whose callers are no longer waiting.
-    pub(crate) fn remove_cancelled(&mut self) {
-        // Internal resubscriptions have no response receiver, but still need
-        // their acknowledgement to restore subscription delivery.
-        self.reqs.retain(|_, req| req.is_subscription() || !req.tx.is_closed());
+    /// Discard requests whose callers are no longer waiting, except for subscribe requests that
+    /// `is_active` does not know by their local ID.
+    pub(crate) fn remove_cancelled(&mut self, is_active: impl Fn(&B256) -> bool) {
+        // Active subscriptions are sent again after a reconnect, so re-issuing a resubscription
+        // that the previous backend did not acknowledge would subscribe twice.
+        self.reqs.retain(|_, (req, _)| {
+            !req.tx.is_closed() || (req.is_subscription() && !is_active(&req.request.params_hash()))
+        });
     }
 
     /// Insert a new in-flight request.
     pub(crate) fn insert(&mut self, in_flight: InFlight) {
-        self.reqs.insert(in_flight.request.id().clone(), in_flight);
+        self.reqs.insert(in_flight.request.id().clone(), (in_flight, 0));
     }
 
     /// Drain all pending requests when the service terminates.
     pub(crate) fn drain(&mut self) -> impl Iterator<Item = InFlight> + '_ {
-        self.reqs.drain().map(|(_, request)| request)
+        self.reqs.drain().map(|(_, (request, _))| request)
     }
 
     /// Handle a response by sending the payload to the waiter.
     ///
     /// If the request created a new subscription, this function returns the
     /// subscription ID and the in-flight request for conversion to an
-    /// `ActiveSubscription`.
-    pub(crate) fn handle_response(&mut self, resp: Response) -> Option<(SubId, InFlight)> {
-        if let Some(in_flight) = self.reqs.remove(&resp.id) {
-            return in_flight.fulfill(resp);
+    /// `ActiveSubscription`. If a subscribe request that nobody waits for
+    /// failed, this function returns its request ID and local ID.
+    pub(crate) fn handle_response(&mut self, resp: Response) -> Option<SubResponse> {
+        let (in_flight, _) = self.reqs.remove(&resp.id)?;
+
+        // The error is lost in `fulfill` when there is no waiter. Its data is peer-controlled and
+        // may be large, so only its code and message are kept.
+        let failed = (in_flight.is_subscription() && in_flight.tx.is_closed()).then(|| {
+            SubResponse::Failed {
+                id: in_flight.request.id().clone(),
+                local_id: in_flight.request.params_hash(),
+                error: resp.payload.as_error().map(|error| ErrorPayload {
+                    code: error.code,
+                    message: error.message.clone(),
+                    data: None,
+                }),
+            }
+        });
+
+        match in_flight.fulfill(resp) {
+            Some((server_id, in_flight)) => Some(SubResponse::Created(server_id, in_flight)),
+            None => failed,
         }
-        None
+    }
+
+    /// Re-issue each in-flight request through `dispatch`, bumping its reconnect
+    /// count only once the dispatch succeeds. Requests that have already been
+    /// re-issued [`MAX_REQUEST_REISSUES`] times are drained with a `backend_gone`
+    /// error instead.
+    ///
+    /// Stops dispatching at the first error and returns it. Requests that were not
+    /// dispatched stay in flight with their count unchanged.
+    pub(crate) fn reissue_or_drain(
+        &mut self,
+        mut dispatch: impl FnMut(Box<RawValue>) -> TransportResult<()>,
+    ) -> TransportResult<()> {
+        let reqs = std::mem::take(&mut self.reqs);
+        let mut result = Ok(());
+
+        for (id, (in_flight, mut reconnect_count)) in reqs {
+            if reconnect_count >= MAX_REQUEST_REISSUES {
+                warn!(
+                    id = %id,
+                    reconnect_count,
+                    "Dropping in-flight request after too many reconnects"
+                );
+                let _ = in_flight.tx.send(Err(TransportErrorKind::backend_gone()));
+                continue;
+            }
+
+            if result.is_ok() {
+                result = dispatch(in_flight.request.serialized().to_owned());
+                if result.is_ok() {
+                    reconnect_count += 1;
+                }
+            }
+            self.reqs.insert(id, (in_flight, reconnect_count));
+        }
+
+        result
+    }
+}
+
+/// The outcome of a response that concerns a subscription.
+#[derive(Debug)]
+pub(crate) enum SubResponse {
+    /// The request created a subscription with this server ID.
+    Created(SubId, InFlight),
+    /// A subscribe request that nobody waits for failed.
+    Failed {
+        /// The ID of the request that failed.
+        id: Id,
+        /// The local ID of the subscription that the request belongs to.
+        local_id: B256,
+        /// The code and message of the error that the server responded with, if any, without its
+        /// data.
+        error: Option<ErrorPayload>,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_json_rpc::Request;
+
+    #[test]
+    fn failed_dispatch_does_not_use_reissue_budget() {
+        let req = Request::new("eth_getLogs", Id::Number(1), ()).serialize().unwrap();
+        let (in_flight, mut rx) = InFlight::new(req, 16);
+        let mut reqs = RequestManager::default();
+        reqs.insert(in_flight);
+
+        // Failed dispatches never reached a backend, so the request stays in flight.
+        for _ in 0..=MAX_REQUEST_REISSUES {
+            reqs.reissue_or_drain(|_| Err(TransportErrorKind::backend_gone())).unwrap_err();
+        }
+        for _ in 0..MAX_REQUEST_REISSUES {
+            reqs.reissue_or_drain(|_| Ok(())).unwrap();
+        }
+        assert!(rx.try_recv().is_err(), "request should still be in flight");
+
+        // The budget is now used up by successful dispatches.
+        reqs.reissue_or_drain(|_| panic!("drained request should not be dispatched")).unwrap();
+        assert!(rx.try_recv().unwrap().is_err(), "request should be drained with an error");
     }
 }

@@ -1,8 +1,8 @@
 use crate::{body::BodyError, Http, HttpConnect};
 use alloy_json_rpc::{RequestPacket, ResponsePacket};
 use alloy_transport::{
-    utils::guess_local_url, BoxTransport, TransportConnect, TransportError, TransportErrorKind,
-    TransportFut, TransportResult,
+    utils::guess_local_url, Authorization, BoxTransport, TransportConnect, TransportError,
+    TransportErrorKind, TransportFut, TransportResult,
 };
 use http_body_util::{BodyExt, Full};
 use hyper::{
@@ -114,6 +114,19 @@ where
             builder = builder.header(name, value);
         }
 
+        // Hyper does not send the URL userinfo, so send it as basic auth unless the request
+        // already carries credentials.
+        if let Some(headers) = builder.headers_mut() {
+            if !headers.contains_key(header::AUTHORIZATION) {
+                if let Some(auth) = Authorization::extract_from_url(&self.url) {
+                    let mut value = header::HeaderValue::try_from(auth.to_string())
+                        .map_err(TransportErrorKind::custom)?;
+                    value.set_sensitive(true);
+                    headers.insert(header::AUTHORIZATION, value);
+                }
+            }
+        }
+
         let ser = req.serialize().map_err(TransportError::ser_err)?;
         // convert the Box<RawValue> into a hyper request<B>
         let body = ser.get().as_bytes().to_owned().into();
@@ -183,14 +196,16 @@ where
     type Future = TransportFut<'static>;
 
     #[inline]
-    fn poll_ready(&mut self, _cx: &mut task::Context<'_>) -> task::Poll<Result<(), Self::Error>> {
-        // `hyper` always returns `Ok(())`.
-        task::Poll::Ready(Ok(()))
+    fn poll_ready(&mut self, cx: &mut task::Context<'_>) -> task::Poll<Result<(), Self::Error>> {
+        // `hyper` is always ready, but the layers applied to the client may not be.
+        self.client.service.poll_ready(cx).map_err(TransportErrorKind::custom)
     }
 
     #[inline]
     fn call(&mut self, req: RequestPacket) -> Self::Future {
+        // Readiness belongs to the instance that was polled, a clone starts out unready.
         let this = self.clone();
+        let this = std::mem::replace(self, this);
         let span = debug_span!(
             "HyperTransport",
             scheme = this.url.scheme(),
@@ -198,5 +213,34 @@ where
             port = this.url.port_or_known_default(),
         );
         Box::pin(this.do_hyper(req).instrument(span.or_current()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_json_rpc::Id;
+    use std::{io, time::Duration};
+    use tower::{limit::ConcurrencyLimit, ServiceExt};
+
+    #[tokio::test]
+    async fn calls_the_polled_inner_service() {
+        let inner = tower::service_fn(|_: Request<Full<Bytes>>| async {
+            Err::<HyperResponse, _>(io::Error::other("unreachable"))
+        });
+        // Panics when it is called without the permit that `poll_ready` acquires.
+        let client = HyperClient::with_service(ConcurrencyLimit::new(inner, 1));
+        let mut transport = Http::with_client(client, "http://localhost".parse().unwrap());
+        let request = RequestPacket::Single(
+            alloy_json_rpc::Request::new("test", Id::Number(1), ()).serialize().unwrap(),
+        );
+
+        // The transport outlives each request, so a permit it kept would block the next one.
+        for _ in 0..2 {
+            let response = async { transport.ready().await?.call(request.clone()).await };
+            let response = tokio::time::timeout(Duration::from_secs(5), response).await.unwrap();
+            let err = response.unwrap_err();
+            assert_eq!(err.to_string(), "unreachable");
+        }
     }
 }

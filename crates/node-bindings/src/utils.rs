@@ -92,11 +92,16 @@ impl GracefulShutdown {
 
             let timeout = Duration::from_secs(timeout_secs);
             let start = Instant::now();
+            // Nodes usually exit within a few milliseconds.
+            let mut wait = Duration::from_millis(1);
 
             while start.elapsed() < timeout {
                 match child.try_wait() {
                     Ok(Some(_)) => return,
-                    Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                    Ok(None) => {
+                        std::thread::sleep(wait);
+                        wait = (wait * 2).min(Duration::from_millis(100));
+                    }
                     Err(_) => break,
                 }
             }

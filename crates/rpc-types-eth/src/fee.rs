@@ -1,6 +1,8 @@
 use alloc::vec::Vec;
 
-/// Internal struct to calculate reward percentiles
+/// Internal struct to calculate reward percentiles.
+///
+/// Ordered by reward, then by gas used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(alias = "TransactionGasAndReward")]
 pub struct TxGasAndReward {
@@ -18,10 +20,7 @@ impl PartialOrd for TxGasAndReward {
 
 impl Ord for TxGasAndReward {
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        // compare only the reward
-        // see:
-        // <https://github.com/ethereum/go-ethereum/blob/ee8e83fa5f6cb261dad2ed0a7bbcde4930c41e6c/eth/gasprice/feehistory.go#L85>
-        self.reward.cmp(&other.reward)
+        self.reward.cmp(&other.reward).then_with(|| self.gas_used.cmp(&other.gas_used))
     }
 }
 
@@ -122,8 +121,28 @@ impl FeeHistory {
 
 #[cfg(test)]
 mod tests {
+    use super::TxGasAndReward;
+    #[cfg(feature = "serde")]
     use crate::FeeHistory;
+    use core::cmp::Ordering;
     use similar_asserts::assert_eq;
+
+    #[test]
+    fn tx_gas_and_reward_ordering() {
+        let tx = TxGasAndReward { gas_used: 42_000, reward: 1 };
+        let cases = [
+            (tx, Ordering::Equal),
+            (TxGasAndReward { gas_used: 63_000, reward: 1 }, Ordering::Less),
+            (TxGasAndReward { gas_used: 21_000, reward: 2 }, Ordering::Less),
+        ];
+
+        for (other, expected) in cases {
+            assert_eq!(tx.cmp(&other), expected);
+            assert_eq!(other.cmp(&tx), expected.reverse());
+            assert_eq!(tx.partial_cmp(&other), Some(expected));
+            assert_eq!(tx == other, expected.is_eq());
+        }
+    }
 
     #[test]
     #[cfg(feature = "serde")]

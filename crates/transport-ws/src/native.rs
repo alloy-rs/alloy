@@ -1,6 +1,9 @@
 use crate::{WsBackend, DEFAULT_KEEPALIVE};
 use alloy_pubsub::PubSubConnect;
-use alloy_transport::{utils::Spawnable, Authorization, TransportErrorKind, TransportResult};
+use alloy_transport::{
+    utils::{redact_url, Spawnable},
+    Authorization, TransportErrorKind, TransportResult,
+};
 use futures::{SinkExt, StreamExt};
 use serde_json::value::RawValue;
 use std::time::Duration;
@@ -26,7 +29,7 @@ pub use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 const DEFAULT_CONNECT_TIMEOUT: u64 = 10;
 
 /// Simple connection details for a websocket connection.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct WsConnect {
     /// The URL to connect to.
     url: String,
@@ -48,6 +51,23 @@ pub struct WsConnect {
     /// The connect timeout, see [`Self::with_connect_timeout`].
     /// Default is 10 seconds.
     connect_timeout: Duration,
+}
+
+impl std::fmt::Debug for WsConnect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("WsConnect");
+        match url::Url::parse(&self.url) {
+            Ok(url) => d.field("url", &redact_url(&url).as_str()),
+            Err(_) => d.field("url", &format_args!("<redacted>")),
+        };
+        d.field("auth", &self.auth)
+            .field("config", &self.config)
+            .field("max_retries", &self.max_retries)
+            .field("retry_interval", &self.retry_interval)
+            .field("keepalive_interval", &self.keepalive_interval)
+            .field("connect_timeout", &self.connect_timeout)
+            .finish()
+    }
 }
 
 impl WsConnect {
@@ -417,5 +437,15 @@ mod tests {
         assert_eq!(err.to_string(), "connecting timed out after 200ms");
 
         server.abort();
+    }
+
+    #[test]
+    fn debug_redacts_url_credentials() {
+        let debug = format!("{:?}", WsConnect::new("wss://user:pass@example.com/rpc"));
+        assert!(debug.starts_with(
+            r#"WsConnect { url: "wss://redacted:redacted@example.com/rpc", auth: Some(Basic(<redacted>))"#
+        ), "{debug}");
+        let debug = format!("{:?}", WsConnect::new("wss://user:pass@[bad"));
+        assert!(debug.starts_with("WsConnect { url: <redacted>, auth: None"), "{debug}");
     }
 }

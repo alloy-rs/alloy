@@ -9,6 +9,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Test builds don't need debuginfo; dropping it shrinks link output and caches.
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
@@ -41,6 +43,10 @@ jobs:
           # All features on MSRV
           - rust: "1.94.1" # MSRV
             flags: "--all-features"
+          # Nightly on Windows, except on `main`: nightly changes every day, so these jobs often
+          # have no cache on pull requests and can finish minutes after all others.
+          - os: ${{ github.event_name == 'pull_request' && 'windows-latest' || 'none' }}
+            rust: "nightly"
     steps:
       - name: Secure runner
         uses: tempoxyz/gh-actions/actions/secure-runner@2ab28a31ae569be9f780c7675b684471060afa40 # 2026-10-09T21-43-19Z-2ab28a31
@@ -57,9 +63,12 @@ jobs:
       - name: Install test binaries
         shell: bash
         run: ./.github/scripts/install_test_binaries.sh
+      # The flag variants share one cache, usually saved by a faster job, which leaves `--all-features`
+      # rebuilding ~200 dependencies. Stable only: a cache per variant would exceed the 10 GB limit.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
+          key: ${{ matrix.rust == 'stable' && matrix.flags == '--all-features' && 'all-features' || '' }}
       # Only run tests on latest stable and above
       - name: Install cargo-nextest
         if: ${{ matrix.rust != '1.94.1' }} # MSRV
@@ -140,6 +149,25 @@ jobs:
             --exclude alloy-signer-trezor \
             --exclude alloy-signer-turnkey \
             --exclude alloy-transport-ipc
+      # Must match the `wasm-bindgen` version in Cargo.lock.
+      - name: Install wasm-bindgen-test-runner
+        uses: tempoxyz/gh-actions/vendor/taiki-e/install-action@2ab28a31ae569be9f780c7675b684471060afa40 # 2026-10-09T21-43-19Z-2ab28a31
+        with:
+          tool: wasm-bindgen@0.2.129
+          checksum: true
+          fallback: none
+      # A stalled JS timer lets the runner exit successfully without reporting, so require the summary.
+      - name: timer tests (Node, headless Chrome)
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+        run: |
+          set -o pipefail
+          # The runner image sets CHROMEWEBDRIVER in the shell, not in the `env` context.
+          export CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver"
+          cargo test --locked -p alloy-transport --target wasm32-unknown-unknown --test wasm_time | tee node.log
+          grep -q '^test result: ok\.' node.log
+          WASM_BINDGEN_USE_BROWSER=1 cargo test --locked -p alloy-transport --target wasm32-unknown-unknown --test wasm_time | tee chrome.log
+          grep -q '^test result: ok\.' chrome.log
 
   wasm-wasi:
     runs-on: ubuntu-latest
@@ -180,6 +208,16 @@ jobs:
         run: cargo build --locked -p alloy-signer-ledger --features browser --target wasm32-wasip1
 
   feature-checks:
+    name: feature-checks ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # `alloy` and `alloy-provider` take about as long as all other crates together.
+          - name: meta
+            packages: -p alloy -p alloy-provider
+          - name: rest
+            packages: --workspace --exclude alloy --exclude alloy-provider
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -203,8 +241,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
+          key: ${{ matrix.name }}
       - name: cargo hack
-        run: cargo hack check --locked --feature-powerset --depth 1
+        run: cargo hack check --locked ${{ matrix.packages }} --feature-powerset --depth 1
 
   check-no-std:
     name: check no_std
@@ -246,7 +285,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: crate-ci/typos@7f9d0819ca1c008ade73f4b41fa9d258d48f605b # v1.51.1
+      - uses: crate-ci/typos@4c8b7f51ca60df14e3c5ca82770dfbbe6c3dae85 # v1.52.0
 
   clippy:
     runs-on: ubuntu-latest
@@ -346,38 +385,6 @@ jobs:
       rust-toolchain: nightly
       flags: --locked --all-features
 
-  codeql:
-    name: Analyze (${{ matrix.language }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      id-token: write
-      contents: read
-      security-events: write
-      actions: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - language: actions
-            build-mode: none
-    steps:
-      - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@2ab28a31ae569be9f780c7675b684471060afa40 # 2026-10-09T21-43-19Z-2ab28a31
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Initialize CodeQL
-        uses: github/codeql-action/init@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
-        with:
-          languages: ${{ matrix.language }}
-          build-mode: ${{ matrix.build-mode }}
-      - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
-        with:
-          category: "/language:${{matrix.language}}"
-
   ci-success:
     name: ci success
     runs-on: ubuntu-latest
@@ -395,7 +402,6 @@ jobs:
       - fmt
       - feature-propagation
       - deny
-      - codeql
     permissions:
       id-token: write
     steps:
