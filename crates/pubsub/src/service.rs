@@ -910,6 +910,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn answers_from_dying_backend_count_before_its_death() {
+        let (handle, interface) = ConnectionHandle::new();
+        let (replacement, _replacement_interface) = ConnectionHandle::new();
+        let (_tx, reqs) = mpsc::unbounded_channel();
+        let mut service = PubSubService {
+            handle,
+            connector: MockConnect(Arc::new(Mutex::new(Some(replacement)))),
+            reqs,
+            subs: SubscriptionManager::default(),
+            in_flights: Default::default(),
+        };
+        let request = Request::new("eth_blockNumber", Id::Number(1), ()).serialize().unwrap();
+        let (in_flight, response) = InFlight::new(request, 16);
+        service.in_flights.insert(in_flight);
+        let request = Request::new("eth_getLogs", Id::Number(2), ()).serialize().unwrap();
+        let (in_flight, _unanswered) = InFlight::new(request, 16);
+        service.in_flights.insert(in_flight);
+
+        // The backend answers one request and dies before the service reads the answer.
+        let answer = r#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#;
+        interface.send_to_frontend(serde_json::from_str(answer).unwrap()).unwrap();
+        drop(interface);
+        service.reconnect_with_retries().await.unwrap();
+
+        let response = response.await.unwrap().unwrap();
+        assert_eq!(response.payload.as_success().unwrap().get(), r#""0x1""#);
+        // That backend was healthy, so only the replacement counts once it dies as well.
+        assert_eq!(service.in_flights.count_backend_death(), 1);
+    }
+
+    #[tokio::test]
     async fn unsubscribe_keeps_shared_subscription_until_last_holder() {
         let (handle, mut interface) = ConnectionHandle::new();
         let (replacement, mut replacement_interface) = ConnectionHandle::new();
