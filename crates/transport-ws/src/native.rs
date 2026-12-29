@@ -752,7 +752,7 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let keepalive = Duration::from_millis(200);
+        let keepalive = Duration::from_millis(400);
         let connect = SmallSendBuffer { addr, keepalive_interval: keepalive };
         let accept = async {
             let (stream, _) = listener.accept().await.unwrap();
@@ -768,11 +768,13 @@ mod tests {
         sleep(keepalive / 4).await;
         // The first byte of a text message.
         server.write_all(&[0x81]).await.unwrap();
-        sleep(keepalive).await;
+        sleep(keepalive * 3 / 4).await;
         server.read_exact(&mut vec![0; LEN]).await.unwrap();
 
+        // Nothing else arrives, so only watch until well before the next check. Windows takes the
+        // whole request at once, which leaves less time until then.
         assert!(
-            timeout(keepalive / 2, listener.accept()).await.is_err(),
+            timeout(keepalive / 4, listener.accept()).await.is_err(),
             "a connection that received data during a send must not be dropped"
         );
     }
