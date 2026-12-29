@@ -39,7 +39,8 @@ rustls = { version = "0.23", default-features = false, optional = true }
 tokio-tungstenite = { workspace = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
-tokio = { workspace = true, features = ["macros"] }
+alloy-json-rpc.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }
 
 # WASM only
 [target.'cfg(target_family = "wasm")'.dependencies]
