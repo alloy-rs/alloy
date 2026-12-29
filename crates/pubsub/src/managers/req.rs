@@ -54,15 +54,14 @@ impl RequestManager {
     }
 
     /// Account for the death of the current backend, and return the number of consecutive backends
-    /// that died with requests pending and none answered, including this one.
+    /// that died with requests pending and none answered.
     ///
-    /// Returns 0 for a backend that died idle, which leaves the count unchanged.
+    /// A backend that died idle leaves the count unchanged, so that a client whose requests all
+    /// failed keeps backing off.
     pub(crate) fn count_backend_death(&mut self) -> u32 {
         if std::mem::take(&mut self.answered) {
             self.unhealthy_backends = 0;
-        } else if self.reqs.is_empty() {
-            return 0;
-        } else {
+        } else if !self.reqs.is_empty() {
             self.unhealthy_backends = self.unhealthy_backends.saturating_add(1);
         }
         self.unhealthy_backends
@@ -189,7 +188,7 @@ mod tests {
         assert_eq!(reqs.count_backend_death(), 2);
 
         let _ = reqs.drain().count();
-        assert_eq!(reqs.count_backend_death(), 0);
+        assert_eq!(reqs.count_backend_death(), 2);
 
         reqs.insert(request());
         assert_eq!(reqs.count_backend_death(), 3);

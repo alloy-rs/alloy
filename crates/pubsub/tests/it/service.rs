@@ -541,3 +541,22 @@ async fn idle_backend_deaths_do_not_exhaust_health_budget() {
     assert_eq!(connector.reconnects.load(Ordering::SeqCst), 4);
     assert_eq!(start.elapsed(), Duration::ZERO);
 }
+
+#[tokio::test(start_paused = true)]
+async fn idle_backend_death_after_unanswered_request_backs_off() {
+    let (frontend, _, [first, second, third, fourth, idle, mut last]) =
+        spawn_service_with(10).await;
+    let resp = tokio::spawn(frontend.send(request("eth_blockNumber", 1, json!([]))));
+    for mut backend in [first, second, third, fourth] {
+        assert_eq!(backend.recv().await["id"], 1);
+        backend.close();
+    }
+    // The request used up its replays, so nothing is pending on the next backend.
+    within(resp).await.unwrap().unwrap_err();
+
+    let start = Instant::now();
+    idle.close();
+    probe(&frontend, &mut last, 2).await;
+    // Four unanswered backends double the retry interval of 3 seconds twice.
+    assert_eq!(start.elapsed(), Duration::from_secs(12));
+}
