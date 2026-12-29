@@ -1,7 +1,7 @@
 //! Utilities for launching an Anvil instance.
 
 use crate::{
-    utils::{GracefulShutdown, LineReader, StartupGuard},
+    utils::{format_endpoint, GracefulShutdown, LineReader, StartupGuard},
     NodeError, NODE_STARTUP_TIMEOUT,
 };
 use alloy_hardforks::EthereumHardfork;
@@ -94,12 +94,12 @@ impl AnvilInstance {
     /// Returns the HTTP endpoint of this instance
     #[doc(alias = "http_endpoint")]
     pub fn endpoint(&self) -> String {
-        format!("http://{}:{}", self.host, self.port)
+        format_endpoint("http", &self.host, self.port)
     }
 
     /// Returns the Websocket endpoint of this instance
     pub fn ws_endpoint(&self) -> String {
-        format!("ws://{}:{}", self.host, self.port)
+        format_endpoint("ws", &self.host, self.port)
     }
 
     /// Returns the IPC path
