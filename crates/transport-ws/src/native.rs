@@ -339,7 +339,10 @@ impl WsBackend<TungsteniteStream> {
                     inst = self.interface.recv_from_frontend() => {
                         match inst {
                             Some(msg) => {
-                                if let Err(err) = self.send(msg).await {
+                                // A send that yields because the task used up its
+                                // budget wakes the read, which would look like
+                                // inbound data. Only a full socket may pause it.
+                                if let Err(err) = tokio::task::unconstrained(self.send(msg)).await {
                                     error!(%err, "WS connection error");
                                     errored = true;
                                     break
@@ -443,7 +446,7 @@ mod tests {
         task::{ready, Poll},
     };
     use tokio::{
-        io::{AsyncRead, AsyncWrite, ReadBuf},
+        io::{copy, sink, AsyncRead, AsyncWrite, ReadBuf},
         net::{TcpListener, TcpStream},
         sync::{mpsc, oneshot},
         time::{timeout, Sleep},
@@ -488,6 +491,52 @@ mod tests {
         });
 
         let reconnected = timeout(Duration::from_secs(2), accepted.recv()).await;
+        sender.abort();
+        assert!(
+            matches!(reconnected, Ok(Some(()))),
+            "a server that never answers pings must be detected as dead"
+        );
+    }
+
+    /// A burst of dispatches can use up the budget that tokio gives a task, and the send that
+    /// yields then wakes the read as well. That must not count as data from the server, or regular
+    /// bursts keep a dead connection alive.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn missed_pong_detected_under_outbound_bursts() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, mut accepted) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let _ = accepted_tx.send(());
+                // Keep reading so that no write blocks, but never answer.
+                let mut stream = ws.into_inner();
+                tokio::spawn(async move { copy(&mut stream, &mut sink()).await });
+            }
+        });
+
+        let frontend = WsConnect::new(format!("ws://{addr}"))
+            .with_keepalive_interval(Duration::from_millis(200))
+            .into_service()
+            .await
+            .unwrap();
+        accepted.recv().await.unwrap();
+
+        let sender = tokio::spawn(async move {
+            let mut ids = 0..;
+            loop {
+                for id in ids.by_ref().take(100) {
+                    let req =
+                        Request::new("eth_blockNumber", Id::Number(id), ()).serialize().unwrap();
+                    tokio::spawn(frontend.send(req));
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        let reconnected = timeout(Duration::from_secs(3), accepted.recv()).await;
         sender.abort();
         assert!(
             matches!(reconnected, Ok(Some(()))),
