@@ -4,15 +4,16 @@ use alloy_transport::{
     utils::{redact_url, Spawnable},
     Authorization, TransportErrorKind, TransportResult,
 };
-use futures::{task::AtomicWaker, SinkExt, StreamExt};
+use futures::{task::AtomicWaker, FutureExt, SinkExt, StreamExt};
 use serde_json::value::RawValue;
 use std::{
-    future::poll_fn,
+    future::{poll_fn, Future},
+    io,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    task::{Context, Wake, Waker},
+    task::{ready, Context, Poll, Wake, Waker},
     time::Duration,
 };
 use tokio::{
@@ -35,6 +36,13 @@ pub use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 /// The default connect timeout in seconds.
 const DEFAULT_CONNECT_TIMEOUT: u64 = 10;
+
+/// The shortest time after which a write that makes no progress fails.
+///
+/// The socket reports that it takes more data only after a good part of the send buffer has
+/// drained. A slow server that is still reading can need longer for that than two short keepalive
+/// intervals.
+const MIN_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Simple connection details for a websocket connection.
 #[derive(Clone)]
@@ -153,7 +161,8 @@ impl WsConnect {
     ///
     /// A ping is sent if no message has been received from the server within this
     /// interval. If no data arrives before the next ping is due, the connection
-    /// is considered dead and will be closed.
+    /// is considered dead and will be closed. So is one on which a write makes no
+    /// progress for two intervals, or for 20 seconds if that is longer.
     ///
     /// Default is 10 seconds.
     pub const fn with_keepalive_interval(mut self, keepalive_interval: Duration) -> Self {
@@ -303,8 +312,11 @@ impl WsBackend<TungsteniteStream> {
     }
 
     /// Send a message to the server.
+    ///
+    /// Fails with [`io::ErrorKind::TimedOut`] if writing the message makes no progress for two
+    /// keepalive intervals, or for 20 seconds if that is longer.
     pub async fn send(&mut self, msg: Box<RawValue>) -> Result<(), tungstenite::Error> {
-        self.socket.send(Message::Text(String::from(Box::<str>::from(msg)).into())).await
+        self.write(Message::Text(String::from(Box::<str>::from(msg)).into())).await
     }
 
     /// Spawn a new backend task.
@@ -331,6 +343,8 @@ impl WsBackend<TungsteniteStream> {
                 // is handled before the keepalive checks for a missed pong. A
                 // pong can also be queued behind a large message that is still
                 // arriving, so data received since the ping counts as well.
+                // Writes are bounded, since nothing else runs while one is
+                // pending.
                 tokio::select! {
                     biased;
                     // we've received a new dispatch, so we send it via
@@ -395,7 +409,7 @@ impl WsBackend<TungsteniteStream> {
                         if expecting_pong {
                             continue
                         }
-                        if let Err(err) = self.socket.send(Message::Ping(Default::default())).await {
+                        if let Err(err) = self.write(Message::Ping(Default::default())).await {
                             error!(%err, "WS connection error");
                             errored = true;
                             break
@@ -414,9 +428,38 @@ impl WsBackend<TungsteniteStream> {
         };
         fut.spawn_task()
     }
+
+    /// Writes a message to the socket, giving up once it makes no progress for two keepalive
+    /// intervals, or for [`MIN_WRITE_TIMEOUT`] if that is longer.
+    ///
+    /// Nothing is read and the keepalive doesn't run while a write is pending. Once a peer that
+    /// stopped reading has filled the socket buffers, the write would otherwise only fail when the
+    /// OS gives up on the connection. Bounding the whole write instead would fail a large message
+    /// to a slow peer on every reconnect, since pending requests are replayed.
+    async fn write(&mut self, msg: Message) -> Result<(), tungstenite::Error> {
+        let limit = self.keepalive_interval.saturating_mul(2).max(MIN_WRITE_TIMEOUT);
+        let progress = Arc::new(SocketWake::default());
+        let waker = Waker::from(progress.clone());
+        let mut send = self.socket.send(msg);
+        let deadline = sleep(limit);
+        tokio::pin!(deadline);
+        poll_fn(|cx| {
+            progress.task.register(cx.waker());
+            if let Poll::Ready(res) = send.poll_unpin(&mut Context::from_waker(&waker)) {
+                return Poll::Ready(res);
+            }
+            // The socket wakes the write when it can take more data again.
+            if progress.woken.swap(false, Ordering::Relaxed) {
+                deadline.set(sleep(limit));
+            }
+            ready!(deadline.as_mut().poll(cx));
+            Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, "write timed out").into()))
+        })
+        .await
+    }
 }
 
-/// Waker for a pending read that records whether the socket woke it.
+/// Waker for a pending read or write that records whether the socket woke it.
 #[derive(Default)]
 struct SocketWake {
     task: AtomicWaker,
@@ -438,18 +481,12 @@ impl Wake for SocketWake {
 mod tests {
     use super::*;
     use alloy_json_rpc::{Id, Request};
-    use std::{
-        future::Future,
-        io,
-        net::SocketAddr,
-        pin::Pin,
-        task::{ready, Poll},
-    };
+    use std::{net::SocketAddr, pin::Pin};
     use tokio::{
-        io::{copy, sink, AsyncRead, AsyncWrite, ReadBuf},
-        net::{TcpListener, TcpStream},
+        io::{copy, sink, AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
+        net::TcpListener,
         sync::{mpsc, oneshot},
-        time::{timeout, Sleep},
+        time::{Instant, Sleep},
     };
 
     #[test]
@@ -576,8 +613,7 @@ mod tests {
         accepted.recv().await.unwrap();
 
         // After the first ping, queue more than the socket buffers hold while the server isn't
-        // reading, so dispatching stalls past the keepalive deadline, but for less than the two
-        // intervals a single write may take.
+        // reading, so dispatching stalls past the keepalive deadline.
         sleep(keepalive * 3 / 2).await;
         let payload = "0".repeat(32 * 1024);
         for id in 0..1024 {
@@ -622,6 +658,58 @@ mod tests {
         assert_eq!(err.to_string(), "connecting timed out after 200ms");
 
         server.abort();
+    }
+
+    /// Once the socket buffers are full, a write to a server that stopped reading never completes,
+    /// and the keepalive can't run while it is pending. The write must time out instead.
+    #[tokio::test]
+    async fn blocked_write_to_silent_server_times_out() {
+        let (addr, _accepted) = silent_server().await;
+        let mut backend = connect_backend(addr, Duration::from_millis(100)).await;
+
+        // The paused clock skips ahead to the next timer once a write blocks.
+        tokio::time::pause();
+        let start = Instant::now();
+        let err = timeout(MIN_WRITE_TIMEOUT * 10, async {
+            loop {
+                if let Err(err) = backend.send(payload(1024 * 1024)).await {
+                    break err;
+                }
+            }
+        })
+        .await
+        .expect("a write that never completes must time out");
+        assert!(
+            matches!(&err, tungstenite::Error::Io(err) if err.kind() == io::ErrorKind::TimedOut),
+            "{err}"
+        );
+        assert!(start.elapsed() >= MIN_WRITE_TIMEOUT);
+    }
+
+    /// The socket can stay full for longer than two short keepalive intervals while a slow server
+    /// reads. Failing the write would reconnect and replay it, timing out again on every
+    /// connection.
+    #[tokio::test]
+    async fn slow_write_to_reading_server_is_not_timed_out() {
+        // Several times what the socket buffers hold.
+        const LEN: usize = 8 * 1024 * 1024;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = tokio_tungstenite::accept_async(stream).await.unwrap().into_inner();
+            let mut buf = vec![0; 32 * 1024];
+            let mut received = 0;
+            while received < LEN {
+                received += stream.read(&mut buf).await.unwrap();
+                sleep(Duration::from_millis(5)).await;
+            }
+        });
+
+        let mut backend = connect_backend(addr, Duration::from_millis(1)).await;
+        backend.send(payload(LEN)).await.unwrap();
+        server.await.unwrap();
     }
 
     /// A message that takes longer than two keepalive intervals to arrive holds back the pong
@@ -697,6 +785,21 @@ mod tests {
         fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Pin::new(&mut self.inner).poll_shutdown(cx)
         }
+    }
+
+    /// Connects a backend without spawning its task, for tests that write to it directly.
+    async fn connect_backend(
+        addr: SocketAddr,
+        keepalive_interval: Duration,
+    ) -> WsBackend<TungsteniteStream> {
+        let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}")).await.unwrap();
+        let (_, interface) = alloy_pubsub::ConnectionHandle::new();
+        WsBackend::from_socket(socket, interface, keepalive_interval)
+    }
+
+    /// Returns a message of at least `len` bytes.
+    fn payload(len: usize) -> Box<RawValue> {
+        serde_json::value::to_raw_value(&"0".repeat(len)).unwrap()
     }
 
     /// Spawns a server that completes the handshake and then never reads from the socket.
