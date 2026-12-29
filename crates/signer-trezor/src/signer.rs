@@ -132,6 +132,37 @@ impl alloy_network::TxSigner<Signature> for TrezorSigner {
     }
 }
 
+#[cfg_attr(target_family = "wasm", async_trait(?Send))]
+#[cfg_attr(not(target_family = "wasm"), async_trait)]
+impl alloy_network::DerivableTxSigner for TrezorSigner {
+    async fn address_for(&self, path: &str) -> alloy_signer::Result<Address> {
+        let derivation = DerivationType::Other(path.to_owned());
+        let mut client = self.connect_device().map_err(alloy_signer::Error::other)?;
+        self.query_address(&mut client, &derivation).map_err(alloy_signer::Error::other)
+    }
+
+    async fn sign_transaction_for(
+        &self,
+        path: &str,
+        tx: &mut dyn SignableTransaction<Signature>,
+    ) -> alloy_signer::Result<Signature> {
+        let derivation = DerivationType::Other(path.to_owned());
+        let mut client = self.connect_device().map_err(alloy_signer::Error::other)?;
+        let address =
+            self.query_address(&mut client, &derivation).map_err(alloy_signer::Error::other)?;
+        let signer = Self {
+            derivation,
+            device_id: self.device_id.clone(),
+            session_id: self.session_id.clone(),
+            firmware_version: self.firmware_version.clone(),
+            passphrase: self.passphrase.clone(),
+            chain_id: self.chain_id,
+            address,
+        };
+        <Self as alloy_network::TxSigner<Signature>>::sign_transaction(&signer, tx).await
+    }
+}
+
 alloy_network::impl_into_wallet!(TrezorSigner);
 
 impl TrezorSigner {
