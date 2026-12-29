@@ -12,6 +12,9 @@ const MAX_REQUEST_REISSUES: u32 = 3;
 /// parser represents exactly. These IDs count down, as callers allocate theirs from zero up.
 const FIRST_SERVICE_ID: u64 = (1 << 53) - 1;
 
+/// Request count below which [`RequestManager::insert`] never prunes.
+const MIN_PRUNE_AT: usize = 64;
+
 /// Manages in-flight requests.
 #[derive(Debug, Default)]
 pub(crate) struct RequestManager {
@@ -19,6 +22,8 @@ pub(crate) struct RequestManager {
     reqs: HashMap<Id, (InFlight, u32)>,
     /// Number of IDs allocated for requests that the service issues itself.
     service_ids: u64,
+    /// Request count at which [`Self::insert`] next prunes requests whose caller stopped waiting.
+    prune_at: usize,
 }
 
 impl RequestManager {
@@ -45,7 +50,16 @@ impl RequestManager {
     }
 
     /// Insert a new in-flight request.
+    ///
+    /// Requests whose caller stopped waiting are removed once the requests double from what the
+    /// last removal left, or reach [`MIN_PRUNE_AT`]. Subscribe requests are kept, so that a late
+    /// response can still be unsubscribed.
     pub(crate) fn insert(&mut self, in_flight: InFlight) {
+        if self.reqs.len() >= self.prune_at {
+            self.reqs.retain(|_, (req, _)| !req.tx.is_closed() || req.is_subscription());
+            self.prune_at = (2 * self.reqs.len()).max(MIN_PRUNE_AT);
+            self.reqs.shrink_to(self.prune_at);
+        }
         self.reqs.insert(in_flight.request.id().clone(), (in_flight, 0));
     }
 
@@ -162,5 +176,32 @@ mod tests {
         // The budget is now used up by successful dispatches.
         reqs.reissue_or_drain(|_| panic!("drained request should not be dispatched")).unwrap();
         assert!(rx.try_recv().unwrap().is_err(), "request should be drained with an error");
+    }
+
+    #[test]
+    fn insert_prunes_abandoned_requests() {
+        let insert = |reqs: &mut RequestManager, method, id| {
+            let req = Request::new(method, Id::Number(id), ()).serialize().unwrap();
+            let (in_flight, rx) = InFlight::new(req, 16);
+            reqs.insert(in_flight);
+            rx
+        };
+        let mut reqs = RequestManager::default();
+
+        drop(insert(&mut reqs, "eth_subscribe", 0));
+        let mut live: Vec<_> = (1..10).map(|id| insert(&mut reqs, "eth_call", id)).collect();
+        for id in 10..100 {
+            drop(insert(&mut reqs, "eth_call", id));
+        }
+        assert!(reqs.len() <= MIN_PRUNE_AT, "{}", reqs.len());
+        assert!((0..10).all(|id| reqs.reqs.contains_key(&Id::Number(id))));
+
+        live.extend((100..10_100).map(|id| insert(&mut reqs, "eth_call", id)));
+        drop(live);
+        for id in 10_100..30_000 {
+            drop(insert(&mut reqs, "eth_call", id));
+        }
+        assert!(reqs.reqs.capacity() <= 2 * MIN_PRUNE_AT, "{}", reqs.reqs.capacity());
+        assert!(reqs.reqs.contains_key(&Id::Number(0)));
     }
 }

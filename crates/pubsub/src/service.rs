@@ -254,12 +254,16 @@ impl<T: PubSubConnect> PubSubService<T> {
     /// Aborts immediately when a reconnect attempt returns a
     /// [`TransportErrorKind::NonRetryable`] error so deterministic backend
     /// failures (auth/protocol violations, malformed handshake, etc.) do not
-    /// burn the full retry budget.
+    /// burn the full retry budget. Also stops once every frontend is dropped, as
+    /// nobody can use the new connection.
     async fn reconnect_with_retries(&mut self) -> TransportResult<()> {
         let mut retry_count = 0;
         let max_retries = self.handle.max_retries;
         let interval = self.handle.retry_interval;
         loop {
+            if self.reqs.is_closed() {
+                break Err(TransportErrorKind::backend_gone());
+            }
             match self.reconnect().await {
                 Ok(()) => break Ok(()),
                 Err(e) => {
@@ -358,6 +362,12 @@ impl<T: PubSubConnect> PubSubService<T> {
             };
 
             if let Err(err) = result {
+                if self.reqs.is_closed() {
+                    debug!(
+                        "Pubsub service request channel closed while reconnecting. Shutting down."
+                    );
+                    return;
+                }
                 error!(%err, "pubsub service reconnection error");
                 self.fail_pending_requests(err).await;
             }
