@@ -49,6 +49,7 @@ impl SharedTransportError {
                     TransportErrorKind::MissingBatchResponse(id.clone())
                 }
                 TransportErrorKind::BackendGone => TransportErrorKind::BackendGone,
+                TransportErrorKind::Timeout(timeout) => TransportErrorKind::Timeout(*timeout),
                 TransportErrorKind::PubsubUnavailable => TransportErrorKind::PubsubUnavailable,
                 TransportErrorKind::HttpError(error) => {
                     TransportErrorKind::HttpError(crate::HttpError {

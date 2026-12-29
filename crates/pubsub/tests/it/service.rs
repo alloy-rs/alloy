@@ -487,6 +487,23 @@ async fn batch_is_split_and_reassembled_in_order() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn reconnect_stops_once_frontends_are_dropped() {
+    let connector = MockConnect::default();
+    let (handle, interface) = ConnectionHandle::new();
+    connector.backends.lock().unwrap().push_back(handle.with_max_retries(u32::MAX));
+    let frontend = connector.clone().into_service().await.unwrap();
+
+    Backend(interface).close();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let reconnects = connector.reconnects.load(Ordering::SeqCst);
+    assert!(reconnects > 0);
+
+    drop(frontend);
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert_eq!(connector.reconnects.load(Ordering::SeqCst), reconnects);
+}
+
+#[tokio::test(start_paused = true)]
 async fn backends_dying_without_answering_exhaust_health_budget() {
     let (frontend, connector, backends) = spawn_service_with::<3>(2).await;
     let resp = tokio::spawn(frontend.send(request("eth_blockNumber", 1, json!([]))));
