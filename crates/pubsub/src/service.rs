@@ -70,9 +70,7 @@ impl<T: PubSubConnect> PubSubService<T> {
 
         // Drain the old backend while it is still the current one, so that an unsubscribe for a
         // server ID it issued does not reach the new backend.
-        while let Ok(item) = self.handle.from_socket.try_recv() {
-            self.handle_item(item)?;
-        }
+        self.drain_backend()?;
 
         std::mem::replace(&mut self.handle, handle).shutdown();
 
@@ -101,6 +99,14 @@ impl<T: PubSubConnect> PubSubService<T> {
             self.dispatch_request(msg)?;
         }
 
+        Ok(())
+    }
+
+    /// Handle the items that the current backend already sent.
+    fn drain_backend(&mut self) -> TransportResult<()> {
+        while let Ok(item) = self.handle.from_socket.try_recv() {
+            self.handle_item(item)?;
+        }
         Ok(())
     }
 
@@ -138,10 +144,12 @@ impl<T: PubSubConnect> PubSubService<T> {
         if !self.subs.release(local_id) {
             return Ok(());
         }
-        if let Some(server_id) = self.subs.server_id_for(&local_id).cloned() {
-            self.dispatch_unsubscribe(&server_id)?;
-        }
+        let server_id = self.subs.server_id_for(&local_id).cloned();
+        // Remove it even if the backend is gone, or the next reconnect re-creates it.
         self.subs.remove_sub(local_id);
+        if let Some(server_id) = server_id {
+            return self.dispatch_unsubscribe(&server_id);
+        }
         Ok(())
     }
 
@@ -256,10 +264,26 @@ impl<T: PubSubConnect> PubSubService<T> {
     /// failures (auth/protocol violations, malformed handshake, etc.) do not
     /// burn the full retry budget. Also stops once every frontend is dropped, as
     /// nobody can use the new connection.
+    ///
+    /// Backends that connect but keep dying without answering a request are
+    /// bounded by `max_retries` too, and back off from the second one on.
     async fn reconnect_with_retries(&mut self) -> TransportResult<()> {
         let mut retry_count = 0;
         let max_retries = self.handle.max_retries;
         let interval = self.handle.retry_interval;
+
+        // Its last answers may still be buffered.
+        self.drain_backend()?;
+        let unhealthy = self.in_flights.count_backend_death();
+        if unhealthy > max_retries {
+            return Err(TransportErrorKind::custom_str(&format!(
+                "{unhealthy} consecutive backend connections closed without answering a request"
+            )));
+        }
+        if unhealthy > 1 {
+            sleep(reconnect_retry_interval(interval, unhealthy - 1)).await;
+        }
+
         loop {
             if self.reqs.is_closed() {
                 break Err(TransportErrorKind::backend_gone());
@@ -886,6 +910,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn answers_from_dying_backend_count_before_its_death() {
+        let (handle, interface) = ConnectionHandle::new();
+        let (replacement, _replacement_interface) = ConnectionHandle::new();
+        let (_tx, reqs) = mpsc::unbounded_channel();
+        let mut service = PubSubService {
+            handle,
+            connector: MockConnect(Arc::new(Mutex::new(Some(replacement)))),
+            reqs,
+            subs: SubscriptionManager::default(),
+            in_flights: Default::default(),
+        };
+        let request = Request::new("eth_blockNumber", Id::Number(1), ()).serialize().unwrap();
+        let (in_flight, response) = InFlight::new(request, 16);
+        service.in_flights.insert(in_flight);
+        let request = Request::new("eth_getLogs", Id::Number(2), ()).serialize().unwrap();
+        let (in_flight, _unanswered) = InFlight::new(request, 16);
+        service.in_flights.insert(in_flight);
+
+        // The backend answers one request and dies before the service reads the answer.
+        let answer = r#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#;
+        interface.send_to_frontend(serde_json::from_str(answer).unwrap()).unwrap();
+        drop(interface);
+        service.reconnect_with_retries().await.unwrap();
+
+        let response = response.await.unwrap().unwrap();
+        assert_eq!(response.payload.as_success().unwrap().get(), r#""0x1""#);
+        // That backend was healthy, so only the replacement counts once it dies as well.
+        assert_eq!(service.in_flights.count_backend_death(), 1);
+    }
+
+    #[tokio::test]
     async fn unsubscribe_keeps_shared_subscription_until_last_holder() {
         let (handle, mut interface) = ConnectionHandle::new();
         let (replacement, mut replacement_interface) = ConnectionHandle::new();
@@ -980,7 +1035,7 @@ mod tests {
         async fn try_reconnect(&self) -> TransportResult<ConnectionHandle> {
             let (handle, interface) = ConnectionHandle::new();
             self.0.send(interface).expect("test should still be running");
-            Ok(handle)
+            Ok(handle.with_retry_interval(Duration::ZERO))
         }
     }
 
@@ -1025,5 +1080,36 @@ mod tests {
             .expect("oneshot should receive a value, not be dropped")
             .expect_err("drained request should receive an error");
         assert!(err.as_transport_err().is_some_and(TransportErrorKind::is_backend_gone));
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_on_gone_backend_is_not_resubscribed() {
+        let (handle, interface) = ConnectionHandle::new();
+        let (replacement, mut replacement_interface) = ConnectionHandle::new();
+        let (_tx, reqs) = mpsc::unbounded_channel();
+        let mut service = PubSubService {
+            handle,
+            connector: MockConnect(Arc::new(Mutex::new(Some(replacement)))),
+            reqs,
+            subs: SubscriptionManager::default(),
+            in_flights: RequestManager::default(),
+        };
+        let request =
+            Request::new("eth_subscribe", Id::Number(1), ["newHeads"]).serialize().unwrap();
+        let local_id = request.params_hash();
+        let (in_flight, _response) = InFlight::new(request, 16);
+        service.in_flights.insert(in_flight);
+        let ack = r#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#;
+        service.handle_item(serde_json::from_str(ack).unwrap()).unwrap();
+
+        drop(interface);
+        let err = service.service_unsubscribe(local_id).unwrap_err();
+        assert!(err.as_transport_err().is_some_and(TransportErrorKind::is_backend_gone));
+        service.reconnect().await.unwrap();
+
+        assert!(matches!(
+            replacement_interface.from_frontend.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 }

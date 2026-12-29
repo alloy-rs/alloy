@@ -24,6 +24,10 @@ pub(crate) struct RequestManager {
     service_ids: u64,
     /// Request count at which [`Self::insert`] next prunes requests whose caller stopped waiting.
     prune_at: usize,
+    /// Whether the current backend answered any request.
+    answered: bool,
+    /// Consecutive backends that died with requests pending and none answered.
+    unhealthy_backends: u32,
 }
 
 impl RequestManager {
@@ -47,6 +51,20 @@ impl RequestManager {
         self.reqs.retain(|_, (req, _)| {
             !req.tx.is_closed() || (req.is_subscription() && !is_active(&req.request.params_hash()))
         });
+    }
+
+    /// Account for the death of the current backend, and return the number of consecutive backends
+    /// that died with requests pending and none answered.
+    ///
+    /// A backend that died idle leaves the count unchanged, so that a client whose requests all
+    /// failed keeps backing off.
+    pub(crate) fn count_backend_death(&mut self) -> u32 {
+        if std::mem::take(&mut self.answered) {
+            self.unhealthy_backends = 0;
+        } else if !self.reqs.is_empty() {
+            self.unhealthy_backends = self.unhealthy_backends.saturating_add(1);
+        }
+        self.unhealthy_backends
     }
 
     /// Insert a new in-flight request.
@@ -76,6 +94,7 @@ impl RequestManager {
     /// failed, this function returns its request ID and local ID.
     pub(crate) fn handle_response(&mut self, resp: Response) -> Option<SubResponse> {
         let (in_flight, _) = self.reqs.remove(&resp.id)?;
+        self.answered = true;
 
         // The error is lost in `fulfill` when there is no waiter. Its data is peer-controlled and
         // may be large, so only its code and message are kept.
@@ -156,6 +175,31 @@ pub(crate) enum SubResponse {
 mod tests {
     use super::*;
     use alloy_json_rpc::Request;
+
+    #[test]
+    fn backend_death_count_skips_idle_and_answered_backends() {
+        let request = || {
+            let req = Request::new("eth_getLogs", Id::Number(1), ()).serialize().unwrap();
+            InFlight::new(req, 16).0
+        };
+        let mut reqs = RequestManager::default();
+        reqs.insert(request());
+        assert_eq!(reqs.count_backend_death(), 1);
+        assert_eq!(reqs.count_backend_death(), 2);
+
+        let _ = reqs.drain().count();
+        assert_eq!(reqs.count_backend_death(), 2);
+
+        reqs.insert(request());
+        assert_eq!(reqs.count_backend_death(), 3);
+
+        reqs.handle_response(
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#).unwrap(),
+        );
+        reqs.insert(request());
+        assert_eq!(reqs.count_backend_death(), 0);
+        assert_eq!(reqs.count_backend_death(), 1);
+    }
 
     #[test]
     fn failed_dispatch_does_not_use_reissue_budget() {

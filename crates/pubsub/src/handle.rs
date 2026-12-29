@@ -70,7 +70,9 @@ impl ConnectionHandle {
     }
 
     /// Set the max number of retries before failing and exiting the connection.
-    /// Default is 10.
+    ///
+    /// This bounds both consecutive failed reconnect attempts, and consecutive backends that die
+    /// with requests pending without answering any. Default is 10.
     pub const fn with_max_retries(mut self, max_retries: u32) -> Self {
         self.max_retries = max_retries;
         self
