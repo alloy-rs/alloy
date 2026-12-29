@@ -324,9 +324,8 @@ impl WsBackend<TungsteniteStream> {
         let fut = async move {
             let mut errored = false;
             let mut expecting_pong = false;
-            // Records whether the socket woke the read, which it does when more data arrives.
-            let inbound = Arc::new(SocketWake::default());
-            let inbound_waker = Waker::from(inbound.clone());
+            // Whether data arrived since the last ping, even if its message is still incomplete.
+            let mut received = false;
             let keepalive = sleep(self.keepalive_interval);
             tokio::pin!(keepalive);
             loop {
@@ -335,16 +334,17 @@ impl WsBackend<TungsteniteStream> {
                 // 2. Response or notification from server.
                 // 3. Keepalive.
                 // This prioritizes new dispatches over responses from the
-                // server. A ping is sent only if nothing has been received from
-                // the server in the keepalive interval. Outbound traffic must
-                // not postpone it: writes keep succeeding on a half-open
-                // connection that will never answer. Whatever was already
-                // received, such as a pong held back by a burst of dispatches,
-                // is handled before the keepalive checks for a missed pong. A
-                // pong can also be queued behind a large message that is still
-                // arriving, so data received since the ping counts as well.
-                // Writes are bounded, since nothing else runs while one is
-                // pending.
+                // server. Nothing else runs while the client saturates the task
+                // with dispatches, but that's probably not a big deal. A ping
+                // is sent only if nothing has been received from the server in
+                // the keepalive interval. Outbound traffic must not postpone
+                // it: writes keep succeeding on a half-open connection that
+                // will never answer. Whatever was already received, such as a
+                // pong held back by a burst of dispatches, is handled before
+                // the keepalive checks for a missed pong. A pong can also be
+                // queued behind a large message that is still arriving, so data
+                // received since the ping counts as well. Writes are bounded,
+                // since nothing else runs while one is pending.
                 tokio::select! {
                     biased;
                     // we've received a new dispatch, so we send it via
@@ -353,10 +353,7 @@ impl WsBackend<TungsteniteStream> {
                     inst = self.interface.recv_from_frontend() => {
                         match inst {
                             Some(msg) => {
-                                // A send that yields because the task used up its
-                                // budget wakes the read, which would look like
-                                // inbound data. Only a full socket may pause it.
-                                if let Err(err) = tokio::task::unconstrained(self.send(msg)).await {
+                                if let Err(err) = self.send(msg).await {
                                     error!(%err, "WS connection error");
                                     errored = true;
                                     break
@@ -369,8 +366,11 @@ impl WsBackend<TungsteniteStream> {
                         }
                     },
                     resp = poll_fn(|cx| {
-                        inbound.task.register(cx.waker());
-                        self.socket.poll_next_unpin(&mut Context::from_waker(&inbound_waker))
+                        // Being woken doesn't show that data arrived, since a
+                        // write that can go on wakes the read as well.
+                        let tcp = self.socket.get_ref().get_ref();
+                        received |= tcp.readable().now_or_never().is_some();
+                        self.socket.poll_next_unpin(cx)
                     }) => {
                         match resp {
                             Some(Ok(item)) => {
@@ -397,13 +397,16 @@ impl WsBackend<TungsteniteStream> {
                     _ = &mut keepalive => {
                         // Still expecting a pong from the previous ping and
                         // no data arrived since, meaning connection is errored.
-                        if expecting_pong && !inbound.woken.swap(false, Ordering::Relaxed) {
+                        if expecting_pong && !received {
                             error!("WS server missed a pong");
                             errored = true;
                             break
                         }
                         // Reset the keepalive timer.
                         keepalive.set(sleep(self.keepalive_interval));
+                        // Only data that arrives from now on shows that the
+                        // server is still alive when the timer resolves again.
+                        received = false;
                         // Data is still arriving, such as a large message the
                         // pong is queued behind, so keep waiting for it.
                         if expecting_pong {
@@ -415,9 +418,7 @@ impl WsBackend<TungsteniteStream> {
                             break
                         }
                         // Expecting to receive a pong before the next
-                        // keepalive timer resolves. Only data that arrives
-                        // after the ping shows that the server is still alive.
-                        inbound.woken.store(false, Ordering::Relaxed);
+                        // keepalive timer resolves.
                         expecting_pong = true;
                     }
                 }
@@ -459,7 +460,7 @@ impl WsBackend<TungsteniteStream> {
     }
 }
 
-/// Waker for a pending read or write that records whether the socket woke it.
+/// Waker for a pending write that records whether the socket woke it.
 #[derive(Default)]
 struct SocketWake {
     task: AtomicWaker,
@@ -481,13 +482,15 @@ impl Wake for SocketWake {
 mod tests {
     use super::*;
     use alloy_json_rpc::{Id, Request};
+    use alloy_pubsub::ConnectionHandle;
     use std::{net::SocketAddr, pin::Pin};
     use tokio::{
-        io::{copy, sink, AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
-        net::TcpListener,
+        io::{copy, sink, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+        net::{TcpListener, TcpSocket},
         sync::{mpsc, oneshot},
         time::{Instant, Sleep},
     };
+    use tokio_tungstenite::MaybeTlsStream;
 
     #[test]
     fn auth_from_url() {
@@ -508,7 +511,7 @@ mod tests {
     /// must still notice the missing pong and reconnect.
     #[tokio::test]
     async fn missed_pong_detected_under_steady_outbound_traffic() {
-        let (addr, mut accepted) = silent_server().await;
+        let (addr, mut accepted) = silent_server(false).await;
         let frontend = WsConnect::new(format!("ws://{addr}"))
             .with_keepalive_interval(Duration::from_millis(100))
             .into_service()
@@ -535,50 +538,41 @@ mod tests {
         );
     }
 
-    /// A burst of dispatches can use up the budget that tokio gives a task, and the send that
-    /// yields then wakes the read as well. That must not count as data from the server, or regular
-    /// bursts keep a dead connection alive.
+    /// A send waits if the socket is full, or if a burst used up the budget that tokio gives a
+    /// task. The read is woken as well once the send can go on. That must not count as data from
+    /// the server, or regular traffic keeps a dead connection alive.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn missed_pong_detected_under_outbound_bursts() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (accepted_tx, mut accepted) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            loop {
-                let (stream, _) = listener.accept().await.unwrap();
-                let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-                let _ = accepted_tx.send(());
-                // Keep reading so that no write blocks, but never answer.
-                let mut stream = ws.into_inner();
-                tokio::spawn(async move { copy(&mut stream, &mut sink()).await });
-            }
-        });
+    async fn missed_pong_detected_while_sends_wait() {
+        // Single requests that exceed the send buffer, and bursts of small ones. The keepalive only
+        // runs if they don't queue up. Larger requests take far longer on Linux, where the small
+        // send buffer makes them wait for delayed ACKs.
+        for (burst, len, every) in [(1, 64 * 1024, 100), (100, 1, 20)] {
+            let (addr, mut accepted) = silent_server(true).await;
+            let frontend = SmallSendBuffer { addr, keepalive_interval: Duration::from_millis(200) }
+                .into_service()
+                .await
+                .unwrap();
+            accepted.recv().await.unwrap();
 
-        let frontend = WsConnect::new(format!("ws://{addr}"))
-            .with_keepalive_interval(Duration::from_millis(200))
-            .into_service()
-            .await
-            .unwrap();
-        accepted.recv().await.unwrap();
-
-        let sender = tokio::spawn(async move {
-            let mut ids = 0..;
-            loop {
-                for id in ids.by_ref().take(100) {
-                    let req =
-                        Request::new("eth_blockNumber", Id::Number(id), ()).serialize().unwrap();
-                    tokio::spawn(frontend.send(req));
+            let sender = tokio::spawn(async move {
+                let payload = "0".repeat(len);
+                let mut ids = 0..;
+                loop {
+                    for id in ids.by_ref().take(burst) {
+                        let req = Request::new("eth_call", Id::Number(id), [&payload]);
+                        tokio::spawn(frontend.send(req.serialize().unwrap()));
+                    }
+                    sleep(Duration::from_millis(every)).await;
                 }
-                sleep(Duration::from_millis(20)).await;
-            }
-        });
+            });
 
-        let reconnected = timeout(Duration::from_secs(3), accepted.recv()).await;
-        sender.abort();
-        assert!(
-            matches!(reconnected, Ok(Some(()))),
-            "a server that never answers pings must be detected as dead"
-        );
+            let reconnected = timeout(Duration::from_secs(3), accepted.recv()).await;
+            sender.abort();
+            assert!(
+                matches!(reconnected, Ok(Some(()))),
+                "a server that never answers pings must be detected as dead"
+            );
+        }
     }
 
     /// A burst of dispatches that outlasts the keepalive interval delays reading the pong to the
@@ -664,7 +658,7 @@ mod tests {
     /// and the keepalive can't run while it is pending. The write must time out instead.
     #[tokio::test]
     async fn blocked_write_to_silent_server_times_out() {
-        let (addr, _accepted) = silent_server().await;
+        let (addr, _accepted) = silent_server(false).await;
         let mut backend = connect_backend(addr, Duration::from_millis(100)).await;
 
         // The paused clock skips ahead to the next timer once a write blocks.
@@ -749,6 +743,40 @@ mod tests {
         );
     }
 
+    /// Data that arrives while a request is being sent shows that the server is alive as well. It
+    /// must still count when the request is through and the keepalive checks for a missed pong.
+    #[tokio::test]
+    async fn data_received_during_send_keeps_connection() {
+        // More than the socket buffers hold.
+        const LEN: usize = 2 * 1024 * 1024;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let keepalive = Duration::from_millis(200);
+        let connect = SmallSendBuffer { addr, keepalive_interval: keepalive };
+        let accept = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(stream).await.unwrap().into_inner()
+        };
+        let (frontend, mut server) = tokio::join!(connect.into_service(), accept);
+        let frontend = frontend.unwrap();
+        let req = Request::new("eth_call", Id::Number(1), ["0".repeat(LEN)]).serialize().unwrap();
+
+        // After the first ping, send a request that the server only reads once the pong is overdue.
+        sleep(keepalive * 5 / 4).await;
+        tokio::spawn(frontend.send(req));
+        sleep(keepalive / 4).await;
+        // The first byte of a text message.
+        server.write_all(&[0x81]).await.unwrap();
+        sleep(keepalive).await;
+        server.read_exact(&mut vec![0; LEN]).await.unwrap();
+
+        assert!(
+            timeout(keepalive / 2, listener.accept()).await.is_err(),
+            "a connection that received data during a send must not be dropped"
+        );
+    }
+
     /// Writes at most 32 KiB every 5ms, a slow server that is still alive.
     struct SlowStream {
         inner: TcpStream,
@@ -797,15 +825,39 @@ mod tests {
         WsBackend::from_socket(socket, interface, keepalive_interval)
     }
 
+    /// Connects with a small send buffer, so that large requests wait for the server to read.
+    struct SmallSendBuffer {
+        addr: SocketAddr,
+        keepalive_interval: Duration,
+    }
+
+    impl PubSubConnect for SmallSendBuffer {
+        fn is_local(&self) -> bool {
+            true
+        }
+
+        async fn connect(&self) -> TransportResult<ConnectionHandle> {
+            let tcp = TcpSocket::new_v4().unwrap();
+            tcp.set_send_buffer_size(16 * 1024).unwrap();
+            let stream = MaybeTlsStream::Plain(tcp.connect(self.addr).await.unwrap());
+            let url = format!("ws://{}", self.addr);
+            let (socket, _) = tokio_tungstenite::client_async(url, stream).await.unwrap();
+            let (handle, interface) = ConnectionHandle::new();
+            WsBackend::from_socket(socket, interface, self.keepalive_interval).spawn();
+            Ok(handle)
+        }
+    }
+
     /// Returns a message of at least `len` bytes.
     fn payload(len: usize) -> Box<RawValue> {
         serde_json::value::to_raw_value(&"0".repeat(len)).unwrap()
     }
 
-    /// Spawns a server that completes the handshake and then never reads from the socket.
+    /// Spawns a server that completes the handshake and then never answers. It keeps reading from
+    /// the socket only if `reads` is set.
     ///
     /// Returns its address and a receiver notified on every accepted connection.
-    async fn silent_server() -> (SocketAddr, mpsc::UnboundedReceiver<()>) {
+    async fn silent_server(reads: bool) -> (SocketAddr, mpsc::UnboundedReceiver<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (accepted_tx, accepted) = mpsc::unbounded_channel();
@@ -814,8 +866,13 @@ mod tests {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
                 let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-                // Hold the socket open without ever reading from it.
-                silent.push(ws);
+                let mut stream = ws.into_inner();
+                if reads {
+                    tokio::spawn(async move { copy(&mut stream, &mut sink()).await });
+                } else {
+                    // Hold the socket open without ever reading from it.
+                    silent.push(stream);
+                }
                 let _ = accepted_tx.send(());
             }
         });
