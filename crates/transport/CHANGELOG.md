@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.10.0](https://github.com/alloy-rs/alloy/releases/tag/v2.10.0) - 2026-12-29
+
+### Bug Fixes
+
+- [transport] Pass polled services to dual handler ([#4687](https://github.com/alloy-rs/alloy/issues/4687))
+- [transport] Poll inner ready before each retry ([#4684](https://github.com/alloy-rs/alloy/issues/4684))
+- [transport] Call the polled service in throttle ([#4685](https://github.com/alloy-rs/alloy/issues/4685))
+
+### Features
+
+- [transport] Add TimeoutLayer ([#4710](https://github.com/alloy-rs/alloy/issues/4710))
+
 ## [2.9.1](https://github.com/alloy-rs/alloy/releases/tag/v2.9.1) - 2026-12-22
 
 ### Refactor
