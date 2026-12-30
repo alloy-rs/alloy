@@ -203,7 +203,6 @@ fn parse_signature(r: &str, s: &str, v: &str) -> Result<Signature, TurnkeySigner
 #[cfg(test)]
 mod tests {
     use super::*;
-    use k256::ecdsa::VerifyingKey;
 
     #[test]
     fn parse_fixed_width_signature() {
@@ -271,7 +270,6 @@ mod tests {
         let hash = B256::from([1u8; 32]);
         let sig = signer.sign_hash(&hash).await.unwrap();
 
-        let recovered: VerifyingKey = sig.recover_from_prehash(&hash).unwrap();
-        assert_eq!(alloy_signer::utils::public_key_to_address(&recovered), signer.address());
+        assert_eq!(sig.recover_address_from_prehash(&hash).unwrap(), signer.address());
     }
 }

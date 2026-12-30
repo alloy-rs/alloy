@@ -57,7 +57,7 @@ impl fmt::Debug for AwsSigner {
         f.debug_struct("AwsSigner")
             .field("key_id", &self.key_id)
             .field("chain_id", &self.chain_id)
-            .field("pubkey", &hex::encode(self.pubkey.to_sec1_bytes()))
+            .field("pubkey", &hex::encode(self.pubkey.to_sec1_point(true).as_bytes()))
             .field("address", &self.address)
             .finish()
     }
@@ -241,7 +241,7 @@ fn decode_pubkey(resp: GetPublicKeyOutput) -> Result<VerifyingKey, AwsSignerErro
 fn decode_signature(resp: SignOutput) -> Result<ecdsa::Signature, AwsSignerError> {
     let raw = resp.signature.as_ref().ok_or(AwsSignerError::SignatureNotFound)?;
     let sig = ecdsa::Signature::from_der(raw.as_ref())?;
-    Ok(sig.normalize_s().unwrap_or(sig))
+    Ok(sig.normalize_s())
 }
 
 /// Recover an rsig from a signature under a known key by trial/error.
@@ -255,7 +255,7 @@ fn sig_from_digest_bytes_trial_recovery(
         .ok()
         .filter(|recid| !recid.is_x_reduced())
         .ok_or(AwsSignerError::SignatureRecoveryFailed)?;
-    Ok(Signature::from_signature_and_parity(sig, recid.is_y_odd()))
+    Ok(alloy_signer::utils::signature_from_k256(sig, recid))
 }
 
 #[cfg(test)]
@@ -269,11 +269,14 @@ mod tests {
         let mut parities = [false; 2];
         for byte in 0..32 {
             let hash = B256::repeat_byte(byte);
-            let (signature, recid) = key.sign_prehash_recoverable(hash.as_slice()).unwrap();
+            let (signature, recid) = key.sign_prehash_recoverable(hash.as_slice());
             let recovered =
                 sig_from_digest_bytes_trial_recovery(signature, &hash, key.verifying_key())
                     .unwrap();
-            assert_eq!(recovered.recover_from_prehash(&hash).unwrap(), *key.verifying_key());
+            assert_eq!(
+                recovered.recover_from_prehash(&hash).unwrap().to_sec1_bytes().as_ref(),
+                key.verifying_key().to_sec1_point(true).as_bytes(),
+            );
             assert_eq!(recovered.v(), recid.is_y_odd());
             parities[usize::from(recid.is_y_odd())] = true;
         }
@@ -285,7 +288,7 @@ mod tests {
         let key = ecdsa::SigningKey::from_bytes((&[1u8; 32]).into()).unwrap();
         let other = ecdsa::SigningKey::from_bytes((&[2u8; 32]).into()).unwrap();
         let hash = B256::repeat_byte(3);
-        let (signature, _) = key.sign_prehash_recoverable(hash.as_slice()).unwrap();
+        let (signature, _) = key.sign_prehash_recoverable(hash.as_slice());
         assert!(matches!(
             sig_from_digest_bytes_trial_recovery(signature, &hash, other.verifying_key()),
             Err(AwsSignerError::SignatureRecoveryFailed)

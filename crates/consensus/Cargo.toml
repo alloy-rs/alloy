@@ -37,7 +37,7 @@ c-kzg = { workspace = true, features = ["serde"], optional = true }
 
 # arbitrary
 arbitrary = { workspace = true, features = ["derive"], optional = true }
-rand = { workspace = true, optional = true }
+rand_10 = { workspace = true, optional = true }
 
 # borsh
 borsh = { workspace = true, optional = true, features = ["derive"] }
@@ -70,6 +70,7 @@ bincode = { workspace = true, features = ["serde"] }
 criterion.workspace = true
 k256.workspace = true
 rand.workspace = true
+rand_10.workspace = true
 serde_json.workspace = true
 assert_matches.workspace = true
 
@@ -107,7 +108,7 @@ crypto-backend = []
 kzg = ["dep:c-kzg", "alloy-eips/kzg", "std"]
 arbitrary = [
 	"std",
-	"dep:rand",
+	"dep:rand_10",
 	"dep:arbitrary",
 	"alloy-eips/arbitrary",
 	"alloy-primitives/arbitrary",
@@ -126,7 +127,6 @@ serde = [
 	"c-kzg?/serde",
 	"either/serde",
 	"k256?/serde",
-	"rand?/serde",
 	"secp256k1?/serde",
 	"alloy-tx-macros/serde"
 ]

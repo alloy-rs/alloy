@@ -281,21 +281,18 @@ impl<'a, T: SignableTransaction<Signature> + arbitrary::Arbitrary<'a>> arbitrary
     for Signed<T, Signature>
 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-        use k256::{
-            ecdsa::{signature::hazmat::PrehashSigner, SigningKey},
-            NonZeroScalar,
-        };
-        use rand::{rngs::StdRng, SeedableRng};
+        use k256::{ecdsa::SigningKey, elliptic_curve::Generate};
+        use rand_10::{rngs::StdRng, SeedableRng};
 
         let rng_seed = u.arbitrary::<[u8; 32]>()?;
         let mut rand_gen = StdRng::from_seed(rng_seed);
-        let signing_key: SigningKey = NonZeroScalar::random(&mut rand_gen).into();
+        let signing_key = SigningKey::generate_from_rng(&mut rand_gen);
 
         let tx = T::arbitrary(u)?;
 
-        let (recoverable_sig, recovery_id) =
-            signing_key.sign_prehash(tx.signature_hash().as_ref()).unwrap();
-        let signature: Signature = (recoverable_sig, recovery_id).into();
+        let signature = crate::crypto::signature_from_k256(
+            signing_key.sign_prehash_recoverable(tx.signature_hash().as_ref()),
+        );
 
         Ok(tx.into_signed(signature))
     }

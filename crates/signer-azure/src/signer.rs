@@ -69,7 +69,7 @@ impl fmt::Debug for AzureSigner {
             .field("key_name", &self.key_name)
             .field("key_version", &self.key_version)
             .field("chain_id", &self.chain_id)
-            .field("pubkey", &hex::encode(self.pubkey.to_sec1_bytes()))
+            .field("pubkey", &hex::encode(self.pubkey.to_sec1_point(true).as_bytes()))
             .field("address", &self.address)
             .finish()
     }
@@ -277,7 +277,7 @@ impl AzureSigner {
             .ok()
             .filter(|recid| !recid.is_x_reduced())
             .ok_or(AzureSignerError::SignatureRecoveryFailed)?;
-        Ok(Signature::from_signature_and_parity(sig, recid.is_y_odd()))
+        Ok(alloy_signer::utils::signature_from_k256(sig, recid))
     }
 }
 
@@ -399,7 +399,7 @@ fn write_coordinate(out: &mut [u8], coordinate: &[u8]) -> Result<(), AzureSigner
 fn decode_signature(resp: KeyOperationResult) -> Result<ecdsa::Signature, AzureSignerError> {
     let raw = resp.result.as_ref().ok_or(AzureSignerError::SignatureNotFound)?;
     let sig = ecdsa::Signature::from_slice(raw)?;
-    Ok(sig.normalize_s().unwrap_or(sig))
+    Ok(sig.normalize_s())
 }
 
 #[cfg(test)]
@@ -451,7 +451,7 @@ mod tests {
 
     /// Returns the JSON Web Key representation of `key` as returned by Key Vault.
     fn jwk(key: &VerifyingKey, version: &str) -> JsonWebKey {
-        let point = key.to_encoded_point(false);
+        let point = key.to_sec1_point(false);
         JsonWebKey {
             kid: Some(kid(version)),
             kty: Some(KeyType::Ec),
@@ -547,7 +547,7 @@ mod tests {
             let Body::Bytes(body) = request.body() else { panic!("unexpected streaming body") };
             let parameters = serde_json::from_slice::<SignParameters>(body).unwrap();
             assert_eq!(parameters.algorithm, Some(SignatureAlgorithm::Es256K));
-            let (sig, _) = key.sign_prehash_recoverable(&parameters.value.unwrap()).unwrap();
+            let (sig, _) = key.sign_prehash_recoverable(&parameters.value.unwrap());
             let sig = if self.high_s { to_high_s(sig) } else { sig };
             let version = self.sign_version.unwrap_or(version);
             json!({ "kid": kid(version), "value": base64::encode_url_safe(sig.to_bytes()) })
@@ -609,7 +609,7 @@ mod tests {
         // JWK coordinates may omit leading zero bytes; find a key whose x coordinate has one.
         let signing_key = (1..)
             .map(signing_key)
-            .find(|key| key.verifying_key().to_encoded_point(false).x().unwrap()[0] == 0)
+            .find(|key| key.verifying_key().to_sec1_point(false).x().unwrap()[0] == 0)
             .unwrap();
         let mut jwk = jwk(signing_key.verifying_key(), KEY_VERSION);
         jwk.x = Some(jwk.x.unwrap()[1..].to_vec());
@@ -641,9 +641,9 @@ mod tests {
     #[test]
     fn decode_signature_normalizes_high_s() {
         let digest = b256!("0x0101010101010101010101010101010101010101010101010101010101010101");
-        let (sig, _) = signing_key(1).sign_prehash_recoverable(digest.as_slice()).unwrap();
+        let (sig, _) = signing_key(1).sign_prehash_recoverable(digest.as_slice());
         let high_s = to_high_s(sig);
-        assert!(high_s.normalize_s().is_some());
+        assert_ne!(high_s.normalize_s(), high_s);
 
         assert_eq!(decode_signature(sign_result(&high_s.to_bytes(), KEY_VERSION)).unwrap(), sig);
         assert_eq!(decode_signature(sign_result(&sig.to_bytes(), KEY_VERSION)).unwrap(), sig);

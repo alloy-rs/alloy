@@ -495,7 +495,9 @@ impl Anvil {
                 let key_hex = hex::decode(key_str).map_err(NodeError::FromHexError)?;
                 let key = K256SecretKey::from_slice(&key_hex)
                     .map_err(|_| NodeError::DeserializePrivateKeyError)?;
-                addresses.push(Address::from_public_key(SigningKey::from(&key).verifying_key()));
+                addresses.push(alloy_signer::utils::public_key_to_address(
+                    SigningKey::from(&key).verifying_key(),
+                ));
                 private_keys.push(key);
             }
 

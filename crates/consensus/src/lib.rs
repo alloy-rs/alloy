@@ -10,7 +10,7 @@
 extern crate alloc;
 
 #[cfg(feature = "arbitrary")]
-use rand as _;
+use rand_10 as _;
 
 use once_cell as _;
 
