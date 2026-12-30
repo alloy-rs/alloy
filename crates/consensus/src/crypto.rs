@@ -357,13 +357,23 @@ mod impl_secp256k1 {
     }
 }
 
+// Core can resolve a different k256 version until the coordinated release.
+#[cfg(feature = "k256")]
+pub(crate) fn signature_from_k256(
+    (sig, id): (k256::ecdsa::Signature, k256::ecdsa::RecoveryId),
+) -> Signature {
+    use alloy_primitives::B256;
+    let (r, s) = sig.split_bytes();
+    Signature::from_scalars_and_parity(B256::from_slice(&r), B256::from_slice(&s), id.is_y_odd())
+}
+
 #[cfg(feature = "k256")]
 #[cfg_attr(feature = "secp256k1", allow(unused, unreachable_pub))]
 mod impl_k256 {
     pub(crate) use k256::ecdsa::Error;
 
     use super::*;
-    use alloy_primitives::{keccak256, Address, B256};
+    use alloy_primitives::{Address, B256};
     use k256::ecdsa::{signature::hazmat::PrehashVerifier, RecoveryId, SigningKey, VerifyingKey};
 
     /// Recovers the address of the sender using secp256k1 pubkey recovery.
@@ -376,14 +386,10 @@ mod impl_k256 {
         sig: &[u8; 65],
         msg: &[u8; 32],
     ) -> Result<Address, Error> {
-        let mut signature = k256::ecdsa::Signature::from_slice(&sig[0..64])?;
-        let mut recid = sig[64];
-
-        // normalize signature and flip recovery id if needed.
-        if let Some(sig_normalized) = signature.normalize_s() {
-            signature = sig_normalized;
-            recid ^= 1;
-        }
+        let original = k256::ecdsa::Signature::from_slice(&sig[0..64])?;
+        let signature = original.normalize_s();
+        // Normalizing a high-s signature flips the recovery parity.
+        let recid = sig[64] ^ u8::from(signature != original);
         let recid = RecoveryId::from_byte(recid).expect("recovery ID is valid");
 
         // recover key
@@ -399,12 +405,7 @@ mod impl_k256 {
     ) -> Result<Address, Error> {
         let vk = VerifyingKey::from_sec1_bytes(pubkey)?;
 
-        let mut signature = k256::ecdsa::Signature::from_slice(&sig[0..64])?;
-
-        // normalize signature if needed
-        if let Some(sig_normalized) = signature.normalize_s() {
-            signature = sig_normalized;
-        }
+        let signature = k256::ecdsa::Signature::from_slice(sig)?.normalize_s();
 
         vk.verify_prehash(&msg[..], &signature)?;
 
@@ -415,14 +416,14 @@ mod impl_k256 {
     /// Returns the corresponding signature.
     pub fn sign_message(secret: B256, message: B256) -> Result<Signature, Error> {
         let sec = SigningKey::from_slice(secret.as_ref())?;
-        sec.sign_prehash_recoverable(&message.0).map(Into::into)
+        Ok(super::signature_from_k256(sec.sign_prehash_recoverable(&message.0)))
     }
 
     /// Converts a public key into an ethereum address by hashing the encoded public key with
     /// keccak256.
     pub fn public_key_to_address(public: VerifyingKey) -> Address {
-        let hash = keccak256(&public.to_encoded_point(/* compress = */ false).as_bytes()[1..]);
-        Address::from_slice(&hash[12..])
+        let bytes = public.to_sec1_point(false);
+        Address::from_slice(&alloy_primitives::keccak256(&bytes.as_bytes()[1..])[12..])
     }
 }
 
@@ -453,11 +454,27 @@ mod tests {
 
     #[cfg(feature = "k256")]
     #[test]
+    fn k256_recovers_high_s_with_adjusted_parity() {
+        use alloy_primitives::{address, b256, Signature};
+
+        // Same non-normalized transaction vector as alloy-primitives.
+        let sig: Signature = "48b55bfa915ac795c431978d8a6a992b628d557da5ff759b307d495a36649353efffd310ac743f371de3b9f7f9cb56c0b28ad43601b4ab949f53faa07bd2c8041b".parse().unwrap();
+        let hash = b256!("5eb4f5a33c621f32a8622d5f943b6b102994dfe4e5aebbefe69bb1b2aa0fc93e");
+        let expected = address!("0f65fe9276bc9a24ae7083ae28e2660ef72df99e");
+        for signature in [sig, sig.normalized_s()] {
+            let recovered = super::impl_k256::recover_signer_unchecked(&signature.as_rsy(), &hash);
+            assert_eq!(recovered.unwrap(), expected);
+        }
+    }
+
+    #[cfg(feature = "k256")]
+    #[test]
     fn sanity_ecrecover_call_k256() {
         use super::impl_k256::*;
         use alloy_primitives::B256;
 
-        let secret = k256::ecdsa::SigningKey::random(&mut rand::thread_rng());
+        use k256::elliptic_curve::Generate;
+        let secret = k256::ecdsa::SigningKey::generate_from_rng(&mut rand_10::rng());
         let public = *secret.verifying_key();
         let signer = public_key_to_address(public);
 
@@ -688,8 +705,10 @@ mod recovery_error_tests {
     #[test]
     #[cfg(feature = "k256")]
     fn backend_signature_errors_do_not_expose_sources() {
-        let err =
-            RecoveryError::from(alloy_primitives::SignatureError::K256(k256::ecdsa::Error::new()));
+        let invalid = Signature::new(U256::ZERO, U256::ZERO, false);
+        let err = RecoveryError::from(alloy_primitives::SignatureError::K256(
+            invalid.to_k256().unwrap_err(),
+        ));
         assert!(err.source().is_none());
     }
 

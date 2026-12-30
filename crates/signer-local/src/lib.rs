@@ -31,6 +31,8 @@ mod secp256k1;
 mod yubi;
 
 #[cfg(feature = "yubihsm")]
+pub use yubi::YubiCredential;
+#[cfg(feature = "yubihsm")]
 pub use yubihsm;
 
 #[cfg(feature = "mnemonic")]
@@ -47,7 +49,7 @@ pub type PrivateKeySigner = LocalSigner<k256::ecdsa::SigningKey>;
 pub type Secp256k1Signer = LocalSigner<Secp256k1Credential>;
 /// A signer instantiated with a YubiHSM.
 #[cfg(feature = "yubihsm")]
-pub type YubiSigner = LocalSigner<yubihsm::ecdsa::Signer<k256::Secp256k1>>;
+pub type YubiSigner = LocalSigner<YubiCredential>;
 
 /// An Ethereum signer backed by a synchronous [`PrehashSigner`] credential.
 ///
@@ -119,7 +121,8 @@ impl<C: PrehashSigner<(ecdsa::Signature, RecoveryId)> + Send + Sync> Signer for 
 impl<C: PrehashSigner<(ecdsa::Signature, RecoveryId)>> SignerSync for LocalSigner<C> {
     #[inline]
     fn sign_hash_sync(&self, hash: &B256) -> Result<Signature> {
-        Ok(self.credential.sign_prehash(hash.as_ref())?.into())
+        let (sig, id) = self.credential.sign_prehash(hash.as_ref())?;
+        Ok(alloy_signer::utils::signature_from_k256(sig, id))
     }
 
     #[inline]

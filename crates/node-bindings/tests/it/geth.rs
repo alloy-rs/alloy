@@ -65,7 +65,8 @@ fn clique_correctly_configured() {
     }
 
     run_with_tempdir_sync("geth-test-", |temp_dir_path| {
-        let private_key = SigningKey::random(&mut rand::thread_rng());
+        use k256::elliptic_curve::Generate;
+        let private_key = SigningKey::generate_from_rng(&mut rand_10::rng());
         let geth = Geth::new()
             .set_clique_private_key(private_key)
             .chain_id(1337u64)

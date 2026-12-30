@@ -283,7 +283,9 @@ impl Geth {
 
     /// Calculates the address of the Clique consensus address.
     pub fn clique_address(&self) -> Option<Address> {
-        self.clique_private_key.as_ref().map(|pk| Address::from_public_key(pk.verifying_key()))
+        self.clique_private_key
+            .as_ref()
+            .map(|pk| alloy_signer::utils::public_key_to_address(pk.verifying_key()))
     }
 
     /// Sets the Clique Private Key to the `geth` executable, which will be later

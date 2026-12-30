@@ -41,5 +41,6 @@ libc = "0.2"
 
 
 [dev-dependencies]
+rand_10.workspace = true
 ci_info.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

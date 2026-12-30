@@ -116,8 +116,9 @@ dependencies = [
  "criterion",
  "derive_more",
  "either",
- "k256 0.13.4",
+ "k256 0.14.0",
  "once_cell",
+ "rand 0.10.3",
  "rand 0.8.8",
  "secp256k1 0.30.0",
  "serde",
@@ -438,8 +439,9 @@ dependencies = [
  "alloy-signer",
  "alloy-signer-local",
  "ci_info",
- "k256 0.13.4",
+ "k256 0.14.0",
  "libc",
+ "rand 0.10.3",
  "rand 0.8.8",
  "serde_json",
  "tempfile",
@@ -831,8 +833,7 @@ dependencies = [
  "async-trait",
  "auto_impl",
  "either",
- "elliptic-curve 0.13.8",
- "k256 0.13.4",
+ "k256 0.14.0",
  "serde",
  "thiserror 2.0.21",
  "tokio",
@@ -849,8 +850,8 @@ dependencies = [
  "async-trait",
  "aws-config",
  "aws-sdk-kms",
- "k256 0.13.4",
- "spki 0.7.3",
+ "k256 0.14.0",
+ "spki 0.8.1",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -868,7 +869,7 @@ dependencies = [
  "azure_core",
  "azure_identity",
  "azure_security_keyvault_keys",
- "k256 0.13.4",
+ "k256 0.14.0",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -885,8 +886,8 @@ dependencies = [
  "alloy-signer",
  "async-trait",
  "gcloud-sdk",
- "k256 0.13.4",
- "spki 0.7.3",
+ "k256 0.14.0",
+ "spki 0.8.1",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -928,7 +929,8 @@ dependencies = [
  "coins-bip32",
  "coins-bip39",
  "eth-keystore",
- "k256 0.13.4",
+ "k256 0.14.0",
+ "rand 0.10.3",
  "rand 0.8.8",
  "secp256k1 0.30.0",
  "serde",
@@ -984,7 +986,6 @@ dependencies = [
  "alloy-primitives",
  "alloy-signer",
  "async-trait",
- "k256 0.13.4",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -2825,6 +2826,7 @@ checksum = "9c035cb64cba03dad2fb921f3e218785e8cf9a41790da5eb3a1400f62fa2be11"
 dependencies = [
  "cpubits",
  "ctutils",
+ "getrandom 0.4.3",
  "hybrid-array",
  "num-traits",
  "rand_core 0.10.1",
@@ -2849,6 +2851,7 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
+ "getrandom 0.4.3",
  "hybrid-array",
  "rand_core 0.10.1",
 ]
@@ -3045,7 +3048,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
 dependencies = [
  "const-oid 0.9.6",
- "pem-rfc7468",
  "zeroize",
 ]
 
@@ -3056,6 +3058,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a878c850e9e421b20262e9b41f9c860e4785fa07541c266b62ff9d1ef998a80a"
 dependencies = [
  "const-oid 0.10.2",
+ "pem-rfc7468",
  "zeroize",
 ]
 
@@ -3219,7 +3222,6 @@ dependencies = [
  "digest 0.10.7",
  "elliptic-curve 0.13.8",
  "rfc6979 0.4.0",
- "serdect 0.2.0",
  "signature 2.2.0",
  "spki 0.7.3",
 ]
@@ -3234,6 +3236,7 @@ dependencies = [
  "digest 0.11.3",
  "elliptic-curve 0.14.3",
  "rfc6979 0.6.0",
+ "serdect",
  "signature 3.0.0",
  "spki 0.8.1",
  "zeroize",
@@ -3317,11 +3320,9 @@ dependencies = [
  "ff 0.13.1",
  "generic-array",
  "group 0.13.0",
- "pem-rfc7468",
  "pkcs8 0.10.2",
  "rand_core 0.6.4",
  "sec1 0.7.3",
- "serdect 0.2.0",
  "subtle",
  "zeroize",
 ]
@@ -3339,9 +3340,11 @@ dependencies = [
  "ff 0.14.0",
  "group 0.14.0",
  "hybrid-array",
+ "pem-rfc7468",
  "pkcs8 0.11.0",
  "rand_core 0.10.1",
  "sec1 0.8.1",
+ "serdect",
  "subtle",
  "zeroize",
 ]
@@ -4775,7 +4778,6 @@ dependencies = [
  "ecdsa 0.16.9",
  "elliptic-curve 0.13.8",
  "once_cell",
- "serdect 0.2.0",
  "sha2 0.10.9",
  "signature 2.2.0",
 ]
@@ -4790,6 +4792,7 @@ dependencies = [
  "ecdsa 0.17.1",
  "elliptic-curve 0.14.3",
  "primeorder 0.14.0",
+ "serdect",
  "sha2 0.11.0",
  "wnaf",
 ]
@@ -5345,9 +5348,9 @@ dependencies = [
 
 [[package]]
 name = "pem-rfc7468"
-version = "0.7.0"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88b39c9bfcfc231068454382784bb460aae594343fb030d46e9f50a645418412"
+checksum = "a6305423e0e7738146434843d1694d621cce767262b2a86910beab705e4493d9"
 dependencies = [
  "base64ct",
 ]
@@ -5564,7 +5567,7 @@ dependencies = [
  "elliptic-curve 0.14.3",
  "once_cell",
  "primefield",
- "serdect 0.4.3",
+ "serdect",
  "wnaf",
 ]
 
@@ -6515,7 +6518,6 @@ dependencies = [
  "der 0.7.10",
  "generic-array",
  "pkcs8 0.10.2",
- "serdect 0.2.0",
  "subtle",
  "zeroize",
 ]
@@ -6530,6 +6532,7 @@ dependencies = [
  "ctutils",
  "der 0.8.2",
  "hybrid-array",
+ "serdect",
  "subtle",
  "zeroize",
 ]
@@ -6734,16 +6737,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "serdect"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a84f14a19e9a014bb9f4512488d9829a68e04ecabffb0f9904cd1ace94598177"
-dependencies = [
- "base16ct 0.2.0",
- "serde",
 ]
 
 [[package]]

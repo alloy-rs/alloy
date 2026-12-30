@@ -27,8 +27,9 @@ alloy-network.workspace = true
 alloy-primitives.workspace = true
 alloy-signer.workspace = true
 
-k256.workspace = true
-rand.workspace = true
+k256 = { workspace = true, features = ["alloc"] }
+rand = { workspace = true, optional = true }
+rand_10.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
 zeroize = { workspace = true, optional = true, features = [
@@ -75,12 +76,13 @@ yubihsm = { version = "0.42", features = ["mockhsm"] }
 
 [features]
 zeroize = ["dep:zeroize"]
-keystore = ["dep:eth-keystore"]
+keystore = ["dep:eth-keystore", "dep:rand"]
 keystore-geth-compat = ["keystore", "eth-keystore?/geth-compat"]
-mnemonic = ["dep:coins-bip32", "dep:coins-bip39", "zeroize"]
+mnemonic = ["dep:rand", "dep:coins-bip32", "dep:coins-bip39", "zeroize"]
 mnemonic-all-languages = ["mnemonic", "coins-bip39?/all-langs"]
 yubihsm = ["dep:yubihsm"]
 secp256k1 = [
+	"dep:rand",
 	"dep:secp256k1",
 	"alloy-consensus/secp256k1",
 	"yubihsm?/secp256k1",

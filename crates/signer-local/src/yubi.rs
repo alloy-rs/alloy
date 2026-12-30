@@ -2,13 +2,35 @@
 
 use super::{LocalSigner, LocalSignerError};
 use alloy_signer::utils::raw_public_key_to_address;
-use k256::Secp256k1;
+use k256::ecdsa::{signature::hazmat::PrehashSigner, Error, RecoveryId, Signature};
+use yubihsm::ecdsa::Secp256k1;
 use yubihsm::{
     asymmetric::Algorithm::EcK256, ecdsa::Signer as YubiSigner, object, object::Label, Capability,
     Client, Connector, Credentials, Domain,
 };
 
-impl LocalSigner<YubiSigner<Secp256k1>> {
+/// Adapts the YubiHSM 0.42 signer to the current signature traits.
+pub struct YubiCredential(pub YubiSigner<Secp256k1>);
+
+impl std::fmt::Debug for YubiCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("YubiCredential").finish_non_exhaustive()
+    }
+}
+
+impl PrehashSigner<(Signature, RecoveryId)> for YubiCredential {
+    fn sign_prehash(&self, prehash: &[u8]) -> Result<(Signature, RecoveryId), Error> {
+        // The HSM still performs the signing. Only public signature bytes cross versions.
+        use yubihsm::ecdsa::signature::hazmat::PrehashSigner as _;
+        let (sig, id): (yubihsm::ecdsa::Signature<Secp256k1>, _) =
+            self.0.sign_prehash(prehash).map_err(Error::from_source)?;
+        let sig = Signature::from_slice(&sig.to_bytes())?;
+        let id = RecoveryId::from_byte(id.to_byte()).ok_or_else(Error::new)?;
+        Ok((sig, id))
+    }
+}
+
+impl LocalSigner<YubiCredential> {
     /// Connects to a YubiHSM ECDSA key at the provided ID.
     ///
     /// # Panics
@@ -97,13 +119,13 @@ impl LocalSigner<YubiSigner<Secp256k1>> {
     }
 }
 
-impl From<YubiSigner<Secp256k1>> for LocalSigner<YubiSigner<Secp256k1>> {
+impl From<YubiSigner<Secp256k1>> for LocalSigner<YubiCredential> {
     fn from(credential: YubiSigner<Secp256k1>) -> Self {
         let pubkey = credential.as_ref().to_encoded_point(false);
         let bytes = pubkey.as_bytes();
         debug_assert_eq!(bytes[0], 0x04);
         let address = raw_public_key_to_address(&bytes[1..]);
-        Self::new_with_credential(credential, address, None)
+        Self::new_with_credential(YubiCredential(credential), address, None)
     }
 }
 
@@ -138,7 +160,7 @@ mod tests {
     #[test]
     fn new_key() {
         let connector = yubihsm::Connector::mockhsm();
-        let signer = LocalSigner::<YubiSigner<Secp256k1>>::try_new(
+        let signer = LocalSigner::<YubiCredential>::try_new(
             connector,
             Credentials::default(),
             0,
@@ -153,8 +175,28 @@ mod tests {
     }
 
     #[test]
+    fn signing_error_preserves_the_hsm_source() {
+        use std::error::Error as _;
+
+        let client = Client::open(Connector::mockhsm(), Credentials::default(), true).unwrap();
+        let id = client
+            .generate_asymmetric_key(
+                0,
+                Label::from_bytes(&[]).unwrap(),
+                Domain::at(1).unwrap(),
+                Capability::SIGN_ECDSA,
+                EcK256,
+            )
+            .unwrap();
+        let credential = YubiCredential(YubiSigner::create(client.clone(), id).unwrap());
+        client.delete_object(id, object::Type::AsymmetricKey).unwrap();
+        let err = credential.sign_prehash(&[0; 32]).unwrap_err();
+        assert!(err.source().is_some());
+    }
+
+    #[test]
     fn missing_key_returns_error() {
-        let result = LocalSigner::<YubiSigner<Secp256k1>>::try_connect(
+        let result = LocalSigner::<YubiCredential>::try_connect(
             yubihsm::Connector::mockhsm(),
             Credentials::default(),
             0x1234,
@@ -165,7 +207,7 @@ mod tests {
 
     #[test]
     fn invalid_key_returns_error() {
-        let result = LocalSigner::<YubiSigner<Secp256k1>>::try_from_key(
+        let result = LocalSigner::<YubiCredential>::try_from_key(
             yubihsm::Connector::mockhsm(),
             Credentials::default(),
             1,

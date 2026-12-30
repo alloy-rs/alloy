@@ -15,6 +15,11 @@ pub enum LocalSignerError {
     #[error(transparent)]
     IoError(#[from] std::io::Error),
 
+    /// [`yubihsm`] signature error.
+    #[cfg(feature = "yubihsm")]
+    #[error(transparent)]
+    YubiSignatureError(#[from] yubihsm::ecdsa::signature::Error),
+
     /// [`yubihsm`] client error.
     #[cfg(feature = "yubihsm")]
     #[error(transparent)]

@@ -33,7 +33,6 @@ tracing.workspace = true
 turnkey_client = "0.7"
 
 [dev-dependencies]
-k256 = { workspace = true, features = ["ecdsa"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [features]
