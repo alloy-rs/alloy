@@ -9,6 +9,9 @@ use alloy_dyn_abi::eip712::TypedData;
 #[cfg(feature = "eip712")]
 use alloy_sol_types::{Eip712Domain, SolStruct};
 
+#[cfg(feature = "eip7702")]
+use alloy_eip7702::Authorization;
+
 /// Asynchronous Ethereum signer.
 ///
 /// All provided implementations rely on [`sign_hash`](Signer::sign_hash). A signer may not always
@@ -70,6 +73,22 @@ pub trait Signer<Sig = Signature> {
     #[inline]
     async fn sign_dynamic_typed_data(&self, payload: &TypedData) -> Result<Sig> {
         self.sign_hash(&payload.eip712_signing_hash()?).await
+    }
+
+    /// Signs an [EIP-7702] authorization.
+    ///
+    /// The default implementation signs [`Authorization::signature_hash`] with
+    /// [`sign_hash`](Self::sign_hash). Signers that refuse raw hash signing, such as hardware
+    /// wallets, should override this method with their dedicated authorization flow.
+    ///
+    /// The authorization's own chain ID is signed; the signer's configured chain ID is not applied
+    /// or checked. Use [`Authorization::into_signed`] to attach the returned signature.
+    ///
+    /// [EIP-7702]: https://eips.ethereum.org/EIPS/eip-7702
+    #[cfg(feature = "eip7702")]
+    #[inline]
+    async fn sign_authorization(&self, auth: &Authorization) -> Result<Sig> {
+        self.sign_hash(&auth.signature_hash()).await
     }
 
     /// Returns the signer's Ethereum address.
@@ -160,6 +179,18 @@ pub trait SignerSync<Sig = Signature> {
         self.sign_hash_sync(&hash)
     }
 
+    /// Signs an [EIP-7702] authorization.
+    ///
+    /// The default implementation signs [`Authorization::signature_hash`] with
+    /// [`sign_hash_sync`](Self::sign_hash_sync). See [`Signer::sign_authorization`] for details.
+    ///
+    /// [EIP-7702]: https://eips.ethereum.org/EIPS/eip-7702
+    #[cfg(feature = "eip7702")]
+    #[inline]
+    fn sign_authorization_sync(&self, auth: &Authorization) -> Result<Sig> {
+        self.sign_hash_sync(&auth.signature_hash())
+    }
+
     /// Returns the chain ID used to fill or validate transactions before signing.
     ///
     /// This value does not affect hash, message, or typed-data signing.
@@ -208,6 +239,14 @@ where
         match self {
             Self::Left(signer) => signer.sign_dynamic_typed_data(payload).await,
             Self::Right(signer) => signer.sign_dynamic_typed_data(payload).await,
+        }
+    }
+
+    #[cfg(feature = "eip7702")]
+    async fn sign_authorization(&self, auth: &Authorization) -> Result<Sig> {
+        match self {
+            Self::Left(signer) => signer.sign_authorization(auth).await,
+            Self::Right(signer) => signer.sign_authorization(auth).await,
         }
     }
 
@@ -271,6 +310,14 @@ where
         }
     }
 
+    #[cfg(feature = "eip7702")]
+    fn sign_authorization_sync(&self, auth: &Authorization) -> Result<Sig> {
+        match self {
+            Self::Left(signer) => signer.sign_authorization_sync(auth),
+            Self::Right(signer) => signer.sign_authorization_sync(auth),
+        }
+    }
+
     fn chain_id_sync(&self) -> Option<ChainId> {
         match self {
             Self::Left(signer) => signer.chain_id_sync(),
@@ -287,6 +334,15 @@ mod tests {
     use std::sync::Arc;
 
     struct _ObjectSafe(Box<dyn Signer>, Box<dyn SignerSync>);
+
+    #[cfg(feature = "eip7702")]
+    fn test_authorization() -> Authorization {
+        Authorization {
+            chain_id: alloy_primitives::U256::from(1),
+            address: Address::repeat_byte(0x11),
+            nonce: 0,
+        }
+    }
 
     #[tokio::test]
     async fn unimplemented() {
@@ -331,6 +387,12 @@ mod tests {
                 Err(Error::UnsupportedOperation(UnsupportedSignerOperation::SignHash))
             );
 
+            #[cfg(feature = "eip7702")]
+            assert_matches!(
+                s.sign_authorization(&test_authorization()).await,
+                Err(Error::UnsupportedOperation(UnsupportedSignerOperation::SignHash))
+            );
+
             assert_eq!(s.chain_id(), None);
         }
 
@@ -351,6 +413,12 @@ mod tests {
                     &Eip712Data::default(),
                     None
                 )),
+                Err(Error::UnsupportedOperation(UnsupportedSignerOperation::SignHash))
+            );
+
+            #[cfg(feature = "eip7702")]
+            assert_matches!(
+                s.sign_authorization_sync(&test_authorization()),
                 Err(Error::UnsupportedOperation(UnsupportedSignerOperation::SignHash))
             );
 
@@ -446,6 +514,11 @@ mod tests {
                 Ok(3)
             }
 
+            #[cfg(feature = "eip7702")]
+            async fn sign_authorization(&self, _auth: &Authorization) -> Result<u8> {
+                Ok(4)
+            }
+
             fn address(&self) -> Address {
                 Address::ZERO
             }
@@ -480,6 +553,11 @@ mod tests {
                 Ok(3)
             }
 
+            #[cfg(feature = "eip7702")]
+            fn sign_authorization_sync(&self, _auth: &Authorization) -> Result<u8> {
+                Ok(4)
+            }
+
             fn chain_id_sync(&self) -> Option<ChainId> {
                 None
             }
@@ -497,6 +575,12 @@ mod tests {
                 let dynamic = TypedData::from_struct(&data, None);
                 assert_eq!(signer.sign_dynamic_typed_data(&dynamic).await.unwrap(), 3);
                 assert_eq!(signer.sign_dynamic_typed_data_sync(&dynamic).unwrap(), 3);
+            }
+            #[cfg(feature = "eip7702")]
+            {
+                let auth = test_authorization();
+                assert_eq!(signer.sign_authorization(&auth).await.unwrap(), 4);
+                assert_eq!(signer.sign_authorization_sync(&auth).unwrap(), 4);
             }
         }
     }

@@ -129,6 +129,14 @@ impl Signer for LedgerSigner {
             .map_err(alloy_signer::Error::other)
     }
 
+    /// Signs the authorization with the device's dedicated EIP-7702 command instead of a raw hash,
+    /// which Ledger refuses. See [`LedgerSigner::sign_auth`].
+    #[cfg(feature = "eip7702")]
+    #[inline]
+    async fn sign_authorization(&self, auth: &alloy_eip7702::Authorization) -> Result<Signature> {
+        self.sign_auth(auth).await.map_err(alloy_signer::Error::other)
+    }
+
     #[inline]
     fn address(&self) -> Address {
         self.address
@@ -686,5 +694,9 @@ mod tests {
 
         let addr = ledger.get_address().await.unwrap();
         assert_eq!(sig.recover_address_from_prehash(&hash).unwrap(), addr);
+
+        // The `Signer` trait method must reach the device command, not the rejected `sign_hash`.
+        let trait_sig = Signer::sign_authorization(&ledger, &auth).await.unwrap();
+        assert_eq!(trait_sig.recover_address_from_prehash(&hash).unwrap(), addr);
     }
 }

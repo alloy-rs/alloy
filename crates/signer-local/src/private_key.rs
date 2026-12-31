@@ -403,6 +403,35 @@ mod tests {
         assert_eq!(signer.sign_hash_sync(&dynamic_hash).unwrap(), sig_dynamic);
     }
 
+    #[tokio::test]
+    #[cfg(feature = "eip7702")]
+    async fn sign_authorization() {
+        use alloy_eip7702::Authorization;
+        use alloy_primitives::U256;
+        use alloy_signer::Signer;
+
+        let signer = LocalSigner::<SigningKey>::random();
+        let auth = Authorization {
+            chain_id: U256::from(1u64),
+            address: address!("0x4Cd241E8d1510e30b2076397afc7508Ae59C66c9"),
+            nonce: 7,
+        };
+        let hash = auth.signature_hash();
+
+        let sig_sync = signer.sign_authorization_sync(&auth).unwrap();
+        // The default implementation must match signing the authorization hash by hand.
+        assert_eq!(sig_sync, signer.sign_hash_sync(&hash).unwrap());
+        assert_eq!(sig_sync.recover_address_from_prehash(&hash).unwrap(), signer.address());
+
+        // Callers holding only a `dyn Signer` reach the same method.
+        let dyn_signer: &(dyn Signer + Send + Sync) = &signer;
+        let sig_async = dyn_signer.sign_authorization(&auth).await.unwrap();
+        assert_eq!(sig_async, sig_sync);
+
+        let signed = auth.into_signed(sig_async);
+        assert_eq!(signed.recover_authority().unwrap(), signer.address());
+    }
+
     #[test]
     fn key_to_address() {
         let signer: LocalSigner<SigningKey> =
