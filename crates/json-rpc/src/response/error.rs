@@ -30,6 +30,7 @@ pub struct ErrorPayload<ErrData = Box<RawValue>> {
     /// The error message (if any).
     pub message: Cow<'static, str>,
     /// The error data (if any).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<ErrData>,
 }
 
@@ -432,6 +433,33 @@ mod test {
         assert_eq!(payload.code, -32007);
         assert_eq!(payload.message, "20/second request limit reached - reduce calls per second or upgrade your account at quicknode.com");
         assert!(payload.data.is_none());
+    }
+
+    #[test]
+    fn roundtrip_typed_data() {
+        for payload in [ErrorPayload::invalid_params(), ErrorPayload::internal_error_with_obj(42)] {
+            let json = serde_json::to_string(&payload).unwrap();
+            let decoded: ErrorPayload<u64> = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, payload);
+        }
+    }
+
+    #[test]
+    fn roundtrip_missing_data() {
+        let payload: ErrorPayload = ErrorPayload::invalid_params();
+        let json = serde_json::to_value(&payload).unwrap();
+        assert!(json.get("data").is_none());
+
+        let decoded: ErrorPayload = serde_json::from_value(json).unwrap();
+        assert!(decoded.data.is_none());
+    }
+
+    #[test]
+    fn roundtrip_null_data() {
+        let payload = ErrorPayload::internal_error_with_obj(RawValue::NULL.to_owned());
+        let json = serde_json::to_string(&payload).unwrap();
+        let decoded: ErrorPayload = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.data.unwrap().get(), "null");
     }
 
     #[test]
