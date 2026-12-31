@@ -211,6 +211,42 @@ pub mod secp256k1 {
     #[cfg(feature = "secp256k1")]
     use super::impl_secp256k1 as imp;
 
+
+/// The address of the secp256k1 private key zero, `keccak256(0x00 * 64)[12:]`.
+///
+/// With `d = 0` the public key is the point at infinity, which the backends refuse to serialise.
+/// The address is nevertheless well defined and reachable by any signature satisfying
+/// `s * R == e * G`, so it is returned explicitly instead of failing recovery.
+pub const POINT_AT_INFINITY_ADDRESS: Address = Address::new([
+    0x3f, 0x17, 0xf1, 0x96, 0x2b, 0x36, 0xe4, 0x91, 0xb3, 0x0a, 0x40, 0xb2, 0x40, 0x58, 0x49, 0xe5,
+    0x97, 0xba, 0x5f, 0xb5,
+]);
+
+/// The order of the secp256k1 group.
+pub const SECP256K1N: U256 =
+    U256::from_be_bytes([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36, 0x41, 0x41]);
+
+/// The x-coordinate of the secp256k1 generator.
+pub const SECP256K1_GX: U256 =
+    U256::from_be_bytes([0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87, 0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b, 0x16, 0xf8, 0x17, 0x98]);
+
+/// Returns whether the signature recovers to the point at infinity.
+///
+/// With `r = x(G)` the recovered point is `G` for an even `y` and `-G` otherwise, so the condition
+/// `s * R == e * G` reduces to `s == e` for `v = false` and `s == -e` for `v = true`, modulo the
+/// group order.
+fn recovers_to_infinity(signature: &Signature, hash: B256) -> bool {
+    if signature.r() != SECP256K1_GX {
+        return false;
+    }
+    let e = U256::from_be_bytes(hash.0) % SECP256K1N;
+    if signature.v() {
+        signature.s() == ((SECP256K1N - e) % SECP256K1N)
+    } else {
+        signature.s() == e
+    }
+}
+
     /// Recover signer from message hash, _without ensuring that the signature has a low `s`
     /// value_.
     ///
@@ -226,6 +262,12 @@ pub mod secp256k1 {
         sig[0..32].copy_from_slice(&signature.r().to_be_bytes::<32>());
         sig[32..64].copy_from_slice(&signature.s().to_be_bytes::<32>());
         sig[64] = signature.v() as u8;
+
+        // The zero private key has the point at infinity as public key. Backends reject it when
+        // serialising the recovered key, but the address is well defined, so short-circuit here.
+        if recovers_to_infinity(signature, hash) {
+            return Ok(POINT_AT_INFINITY_ADDRESS);
+        }
 
         // Try dynamic backend first when crypto-backend feature is enabled
         #[cfg(feature = "crypto-backend")]
@@ -428,6 +470,32 @@ mod impl_k256 {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::crypto::secp256k1::{
+        recover_signer, recover_signer_unchecked, POINT_AT_INFINITY_ADDRESS, SECP256K1_GX,
+    };
+    use alloy_primitives::B256;
+    #[test]
+    fn recovers_point_at_infinity_address() {
+        // s * R == e * G holds trivially for e = 0 and s = 0, for both parities.
+        let expected = POINT_AT_INFINITY_ADDRESS;
+        for v in [false, true] {
+            let signature = Signature::new(SECP256K1_GX, U256::ZERO, v);
+            assert_eq!(recover_signer_unchecked(&signature, B256::ZERO).unwrap(), expected);
+            assert_eq!(recover_signer(&signature, B256::ZERO).unwrap(), expected);
+        }
+        // A signature that is not the infinity one still recovers normally.
+        let other = Signature::new(SECP256K1_GX, U256::from(1), false);
+        assert_ne!(recover_signer_unchecked(&other, B256::ZERO).unwrap(), expected);
+    }
+
+    #[test]
+    fn point_at_infinity_address_is_keccak_of_zero_key() {
+        let encoded = [0u8; 64];
+        let digest = alloy_primitives::keccak256(encoded);
+        assert_eq!(&digest[12..], POINT_AT_INFINITY_ADDRESS.as_slice());
+    }
+
 
     #[cfg(feature = "secp256k1")]
     #[test]
@@ -435,7 +503,7 @@ mod tests {
         use super::impl_secp256k1::*;
         use alloy_primitives::B256;
 
-        let (secret, public) = secp256k1::generate_keypair(&mut rand::thread_rng());
+        let (secret, public) = ::secp256k1::generate_keypair(&mut rand::thread_rng());
         let signer = public_key_to_address(public);
 
         let message = b"hello world";
@@ -481,7 +549,7 @@ mod tests {
         use alloy_primitives::B256;
 
         let (secp256k1_secret, secp256k1_public) =
-            secp256k1::generate_keypair(&mut rand::thread_rng());
+            ::secp256k1::generate_keypair(&mut rand::thread_rng());
         let k256_secret = k256::ecdsa::SigningKey::from_slice(&secp256k1_secret.secret_bytes())
             .expect("k256 secret");
         let k256_public = *k256_secret.verifying_key();
