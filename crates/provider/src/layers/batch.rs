@@ -8,7 +8,7 @@ use alloy_json_rpc::RpcRecv;
 use alloy_network::{Ethereum, Network, TransactionBuilder};
 use alloy_primitives::{Address, Bytes, U256, U64};
 use alloy_rpc_client::WeakClient;
-use alloy_rpc_types_eth::{erc4337::TransactionConditional, FillTransaction};
+use alloy_rpc_types_eth::{erc4337::TransactionConditional, FillTransaction, SignTransaction};
 use alloy_sol_types::{SolCall, SolType, SolValue};
 use alloy_transport::{
     utils::Spawnable, SharedTransportError, TransportErrorKind, TransportResult,
@@ -546,16 +546,22 @@ impl<P: Provider<N> + 'static, N: Network> Provider<N> for CallBatchProvider<P, 
         self.provider.send_transaction_sync_internal(tx).await
     }
 
-    async fn sign_transaction(&self, tx: N::TransactionRequest) -> TransportResult<Bytes> {
+    async fn sign_transaction(
+        &self,
+        tx: N::TransactionRequest,
+    ) -> TransportResult<SignTransaction<N::TxEnvelope>>
+    where
+        N::TxEnvelope: RpcRecv,
+    {
         self.provider.sign_transaction(tx).await
     }
 
     async fn fill_transaction(
         &self,
         tx: N::TransactionRequest,
-    ) -> TransportResult<FillTransaction<N::TxEnvelope>>
+    ) -> TransportResult<FillTransaction<N::UnsignedTx>>
     where
-        N::TxEnvelope: RpcRecv,
+        N::UnsignedTx: RpcRecv,
     {
         self.provider.fill_transaction(tx).await
     }
@@ -859,7 +865,10 @@ mod tests {
                 self.root.send_transaction_sync_internal(tx).await
             }
 
-            async fn sign_transaction(&self, tx: TransactionRequest) -> TransportResult<Bytes> {
+            async fn sign_transaction(
+                &self,
+                tx: TransactionRequest,
+            ) -> TransportResult<SignTransaction<TxEnvelope>> {
                 self.calls.lock().unwrap().push("sign_transaction");
                 self.root.sign_transaction(tx).await
             }
