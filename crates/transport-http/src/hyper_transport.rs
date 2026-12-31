@@ -1,4 +1,7 @@
-use crate::{body::BodyError, Http, HttpConnect};
+use crate::{
+    body::{request_body, BodyError},
+    Http, HttpConnect,
+};
 use alloy_json_rpc::{RequestPacket, ResponsePacket};
 use alloy_transport::{
     utils::guess_local_url, Authorization, BoxTransport, TransportConnect, TransportError,
@@ -126,11 +129,8 @@ where
             }
         }
 
-        let ser = req.serialize().map_err(TransportError::ser_err)?;
-        // convert the Box<RawValue> into a hyper request<B>
-        let body = ser.get().as_bytes().to_owned().into();
-
-        let req = builder.body(body).map_err(TransportErrorKind::custom)?;
+        let body = request_body(req)?;
+        let req = builder.body(body.into()).map_err(TransportErrorKind::custom)?;
 
         let mut service = self.client.service;
         let resp = service.call(req).await.map_err(TransportErrorKind::custom)?;
