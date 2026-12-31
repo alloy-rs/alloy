@@ -4,7 +4,11 @@
 //! [BIP-39]: https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki
 
 use crate::{LocalSigner, LocalSignerError, PrivateKeySigner};
+use alloy_consensus::SignableTransaction;
+use alloy_network::{DerivableTxSigner, TxSigner};
+use alloy_primitives::{Address, Signature};
 use alloy_signer::utils::secret_key_to_address;
+use async_trait::async_trait;
 use coins_bip32::{path::DerivationPath, prelude::Parent, xkeys::XPriv};
 use coins_bip39::{English, Entropy, Mnemonic, MnemonicError, WordCount, Wordlist};
 use k256::ecdsa::SigningKey;
@@ -320,6 +324,26 @@ impl MnemonicKey {
         xpriv_to_signer(&self.key)
     }
 
+    /// Derives a [`PrivateKeySigner`] at `path`, relative to this key's current prefix.
+    ///
+    /// For example, if this key is at `m/44'/60'/0'/0`, passing `"1"` derives the signer at
+    /// `m/44'/60'/0'/0/1`. Multi-level relative paths such as `"0/1"` are also accepted.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use alloy_signer_local::{coins_bip39::English, MnemonicBuilder};
+    ///
+    /// const PHRASE: &str = "test test test test test test test test test test test junk";
+    /// let parent = MnemonicBuilder::<English>::from_phrase(PHRASE).build_parent_key()?;
+    /// let signer = parent.signer_for_path("1")?;
+    /// assert_eq!(signer.address(), MnemonicBuilder::<English>::from_phrase(PHRASE).index(1)?.build()?.address());
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn signer_for_path(&self, path: &str) -> Result<PrivateKeySigner, LocalSignerError> {
+        Ok(xpriv_to_signer(&self.key.derive_path(path)?))
+    }
+
     /// Creates an iterator that generates signers by incrementing the derivation index starting
     /// from 0.
     pub fn children(&self) -> MnemonicSignerIter {
@@ -343,6 +367,22 @@ impl IntoIterator for MnemonicKey {
         MnemonicSignerIter {
             state: MnemonicSignerIterState::Signers { key: self, current_index: 0 },
         }
+    }
+}
+
+#[cfg_attr(target_family = "wasm", async_trait(?Send))]
+#[cfg_attr(not(target_family = "wasm"), async_trait)]
+impl DerivableTxSigner for MnemonicKey {
+    async fn address_for(&self, path: &str) -> alloy_signer::Result<Address> {
+        Ok(self.signer_for_path(path).map_err(alloy_signer::Error::other)?.address())
+    }
+
+    async fn sign_transaction_for(
+        &self,
+        path: &str,
+        tx: &mut dyn SignableTransaction<Signature>,
+    ) -> alloy_signer::Result<Signature> {
+        self.signer_for_path(path).map_err(alloy_signer::Error::other)?.sign_transaction(tx).await
     }
 }
 
@@ -653,5 +693,75 @@ mod tests {
         // gives a key distinct from account 0 rather than collapsing onto it.
         let max_hardened = build("m/44'/60'/0'/0/2147483647'").unwrap();
         assert_ne!(max_hardened.address(), account_0.address());
+    }
+
+    #[tokio::test]
+    async fn mnemonic_key_enrolls_derivation_paths_in_wallet() {
+        use alloy_consensus::{SignableTransaction, TxLegacy};
+        use alloy_network::{Ethereum, EthereumWallet, NetworkWallet};
+
+        const PHRASE: &str = "test test test test test test test test test test test junk";
+        let builder = MnemonicBuilder::<English>::default().phrase(PHRASE);
+        let paths = ["0", "1", "2"];
+        let expected: Vec<_> = paths
+            .iter()
+            .map(|path| {
+                builder
+                    .clone()
+                    .derivation_path(format!("m/44'/60'/0'/0/{path}"))
+                    .unwrap()
+                    .build()
+                    .unwrap()
+                    .address()
+            })
+            .collect();
+
+        let mut wallet = EthereumWallet::default();
+        wallet.register_derivable_signer(builder.build_parent_key().unwrap(), paths).await.unwrap();
+
+        assert_eq!(NetworkWallet::<Ethereum>::signer_addresses(&wallet).count(), paths.len());
+        for expected_addr in &expected {
+            assert!(NetworkWallet::<Ethereum>::has_signer_for(&wallet, expected_addr));
+            let tx = TxLegacy { chain_id: Some(1), ..Default::default() };
+            let hash = tx.signature_hash();
+            let signed = NetworkWallet::<Ethereum>::sign_transaction_from(
+                &wallet,
+                *expected_addr,
+                tx.into(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                signed.signature().recover_address_from_prehash(&hash).unwrap(),
+                *expected_addr
+            );
+        }
+
+        assert!(wallet
+            .register_derivable_signer(builder.build_parent_key().unwrap(), ["not-a-path"])
+            .await
+            .is_err());
+        assert_eq!(NetworkWallet::<Ethereum>::signer_addresses(&wallet).count(), paths.len());
+    }
+
+    #[tokio::test]
+    async fn bulk_register_mnemonic_signers() {
+        use alloy_network::{Ethereum, EthereumWallet, NetworkWallet};
+
+        const PHRASE: &str = "test test test test test test test test test test test junk";
+        let mut wallet = EthereumWallet::default();
+        wallet
+            .try_register_signers(
+                MnemonicBuilder::<English>::from_phrase(PHRASE).into_iter().take(2),
+            )
+            .unwrap();
+
+        assert_eq!(NetworkWallet::<Ethereum>::signer_addresses(&wallet).count(), 2);
+        let first =
+            MnemonicBuilder::<English>::from_phrase(PHRASE).index(0).unwrap().build().unwrap();
+        let second =
+            MnemonicBuilder::<English>::from_phrase(PHRASE).index(1).unwrap().build().unwrap();
+        assert!(NetworkWallet::<Ethereum>::has_signer_for(&wallet, &first.address()));
+        assert!(NetworkWallet::<Ethereum>::has_signer_for(&wallet, &second.address()));
     }
 }

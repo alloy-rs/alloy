@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::types::{DerivationType, LedgerError, INS, P1, P1_FIRST_0, P1_FIRST_1, P2};
 use alloy_consensus::SignableTransaction;
+use alloy_network::TxSigner;
 use alloy_primitives::{hex, normalize_v, Address, ChainId, Signature, SignatureError, B256};
 use alloy_signer::{Result, Signer};
 use async_trait::async_trait;
@@ -142,6 +143,31 @@ impl Signer for LedgerSigner {
     #[inline]
     fn set_chain_id(&mut self, chain_id: Option<ChainId>) {
         self.chain_id = chain_id;
+    }
+}
+
+#[cfg_attr(target_family = "wasm", async_trait(?Send))]
+#[cfg_attr(not(target_family = "wasm"), async_trait)]
+impl alloy_network::DerivableTxSigner for LedgerSigner {
+    async fn address_for(&self, path: &str) -> Result<Address> {
+        let derivation = DerivationType::Other(path.to_owned());
+        self.get_address_with_path(&derivation).await.map_err(alloy_signer::Error::other)
+    }
+
+    async fn sign_transaction_for(
+        &self,
+        path: &str,
+        tx: &mut dyn SignableTransaction<Signature>,
+    ) -> Result<Signature> {
+        let derivation = DerivationType::Other(path.to_owned());
+        let address = self.address_for(path).await?;
+        let signer = Self {
+            transport: self.transport.clone(),
+            derivation,
+            chain_id: self.chain_id,
+            address,
+        };
+        signer.sign_transaction(tx).await
     }
 }
 
