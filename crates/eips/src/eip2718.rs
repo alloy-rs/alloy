@@ -146,11 +146,13 @@ pub trait Decodable2718: Sized {
     /// [EIP-2718]: https://eips.ethereum.org/EIPS/eip-2718
     fn decode_2718_exact(bytes: &[u8]) -> Eip2718Result<Self> {
         let mut buf = bytes;
-        let tx = Self::decode_2718(&mut buf)?;
-        if !buf.is_empty() {
+        // Return the decoder's result as is: unwrapping it and wrapping it again costs an
+        // extra copy of `Self` that the compiler does not remove for large types.
+        let decoded = Self::decode_2718(&mut buf);
+        if decoded.is_ok() && !buf.is_empty() {
             return Err(Eip2718Error::RlpError(alloy_rlp::Error::UnexpectedLength));
         }
-        Ok(tx)
+        decoded
     }
 
     /// Decode an [EIP-2718] transaction in the network format. The network
