@@ -40,8 +40,25 @@ mod body;
 
 use alloy_transport::utils::{guess_local_url, redact_url};
 use core::str::FromStr;
-use std::marker::PhantomData;
+use std::{marker::PhantomData, time::Duration};
 use url::Url;
+
+/// The default timeout for establishing a connection, used by the default HTTP clients.
+///
+/// This is set on the clients created by [`Http::new`] and `HyperClient::new`. It is not applied
+/// on WASM, where the browser controls connection timeouts.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The default read timeout, used by the default HTTP clients.
+///
+/// The request fails if the server sends no response headers within this time, or if it then
+/// stops sending the body for this long. It is not a deadline for the whole request, so a large
+/// response that keeps arriving is never cut off; see
+/// [`HttpTransportSettings::with_request_timeout`] for that.
+///
+/// This is set on the clients created by [`Http::new`] and `HyperClient::new`. It is not applied
+/// on WASM, where the browser controls read timeouts.
+pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[cfg(any(feature = "reqwest", all(not(target_family = "wasm"), feature = "hyper")))]
 fn json_rpc_error_response(body: &[u8]) -> Option<alloy_json_rpc::ResponsePacket> {
@@ -282,15 +299,19 @@ impl<T> Http<T> {
 }
 
 /// Settings for an [`Http`] transport.
+///
+/// Timeouts for connecting and reading are properties of the client instead, see
+/// [`DEFAULT_CONNECT_TIMEOUT`] and [`DEFAULT_READ_TIMEOUT`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HttpTransportSettings {
     max_response_size: Option<usize>,
+    request_timeout: Option<Duration>,
 }
 
 impl HttpTransportSettings {
     /// Create settings without any limits.
     pub const fn new() -> Self {
-        Self { max_response_size: None }
+        Self { max_response_size: None, request_timeout: None }
     }
 
     /// Set the maximum size of a response body in bytes.
@@ -304,9 +325,24 @@ impl HttpTransportSettings {
         self
     }
 
+    /// Set a deadline for each request, from sending it until the whole response body is read.
+    ///
+    /// There is no deadline by default, as some responses, like `debug_trace*`, can take a long
+    /// time to produce and transfer. With reqwest, it replaces the total timeout of the client, if
+    /// it has one.
+    pub const fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
+        self.request_timeout = Some(request_timeout);
+        self
+    }
+
     /// Get the maximum size of a response body in bytes, if any.
     pub const fn max_response_size(&self) -> Option<usize> {
         self.max_response_size
+    }
+
+    /// Get the request deadline, if any.
+    pub const fn request_timeout(&self) -> Option<Duration> {
+        self.request_timeout
     }
 }
 
@@ -361,10 +397,11 @@ mod tests {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    mod max_response_size {
+    mod limits {
         use crate::{Http, HttpTransportSettings};
         use alloy_json_rpc::{Id, Request, RequestPacket, ResponsePacket};
         use alloy_transport::TransportError;
+        use std::time::Duration;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tower::Service;
         use url::Url;
@@ -430,16 +467,65 @@ mod tests {
             }
         }
 
+        /// The request deadline also covers reading the body.
+        async fn assert_request_timeout<C>(new: fn(Url) -> Http<C>)
+        where
+            Http<C>: Service<RequestPacket, Response = ResponsePacket, Error = TransportError>,
+        {
+            let settings =
+                HttpTransportSettings::new().with_request_timeout(Duration::from_millis(100));
+            let url = serve_once("HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{".into()).await;
+            let err = call(new(url).with_settings(settings.clone())).await.unwrap_err();
+
+            let mut source: Option<&dyn std::error::Error> = Some(&err);
+            while let Some(err) = source.filter(|err| !err.to_string().contains("timed out")) {
+                source = err.source();
+            }
+            assert!(source.is_some(), "{err}");
+
+            // An error response that times out can still be retried.
+            let url = serve_once(
+                "HTTP/1.1 429 Too Many Requests\r\nretry-after: 1\r\ncontent-length: 100\r\n\r\n{"
+                    .into(),
+            )
+            .await;
+            let err = call(new(url).with_settings(settings)).await.unwrap_err();
+            let TransportError::Transport(kind) = &err else { panic!("{err}") };
+            assert_eq!(kind.retry_after(), Some(Duration::from_secs(1)), "{err}");
+        }
+
         #[cfg(feature = "reqwest")]
         #[tokio::test]
         async fn reqwest_transport() {
             assert_max_response_size(Http::new).await;
+            assert_request_timeout(Http::new).await;
         }
 
         #[cfg(feature = "hyper")]
         #[tokio::test]
         async fn hyper_transport() {
             assert_max_response_size(Http::new_hyper).await;
+            assert_request_timeout(Http::new_hyper).await;
+        }
+
+        #[cfg(feature = "hyper")]
+        #[tokio::test]
+        async fn hyper_read_timeout() {
+            let new = |url| {
+                let client =
+                    crate::HyperClient::new().with_read_timeout(Some(Duration::from_millis(100)));
+                Http::with_client(client, url)
+            };
+
+            let err = call(new(serve_once("".into()).await)).await.unwrap_err();
+            assert!(err.to_string().contains("no HTTP response received within 100ms"), "{err}");
+
+            let url = serve_once(
+                "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n1\r\n{\r\n".into(),
+            )
+            .await;
+            let err = call(new(url)).await.unwrap_err();
+            assert!(err.to_string().contains("response body read timed out after 100ms"), "{err}");
         }
     }
 }
