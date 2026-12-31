@@ -14,8 +14,6 @@ mod cancun;
 pub use cancun::*;
 mod prague;
 pub use prague::*;
-mod bogota;
-pub use bogota::*;
 mod sidecar;
 pub use sidecar::*;
 
@@ -61,7 +59,6 @@ pub const CAPABILITIES: &[&str] = &[
     "engine_forkchoiceUpdatedV2",
     "engine_forkchoiceUpdatedV3",
     "engine_forkchoiceUpdatedV4",
-    "engine_forkchoiceUpdatedV5",
     "engine_exchangeTransitionConfigurationV1",
     "engine_getClientVersionV1",
     "engine_getPayloadV1",
@@ -75,7 +72,6 @@ pub const CAPABILITIES: &[&str] = &[
     "engine_newPayloadV3",
     "engine_newPayloadV4",
     "engine_newPayloadV5",
-    "engine_newPayloadV6",
     "engine_getPayloadBodiesByHashV1",
     "engine_getPayloadBodiesByRangeV1",
     "engine_getPayloadBodiesByHashV2",
