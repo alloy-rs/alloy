@@ -890,6 +890,7 @@ impl SharedCache {
     }
 
     /// Loads entries from a file and merges them into the existing cache.
+    /// The loaded entries retain their relative order from most to least recently used.
     ///
     /// Existing keys may be replaced, and entries beyond the configured capacity are evicted
     /// according to the LRU policy. If the file does not exist, this returns without error.
@@ -905,7 +906,8 @@ impl SharedCache {
         let entries: Vec<FsCacheEntry> =
             serde_json::from_reader(file).map_err(TransportErrorKind::custom)?;
         let mut cache = self.inner.write();
-        for entry in entries {
+        // `save_cache` writes the most recently used entries first, and `put` promotes each entry.
+        for entry in entries.into_iter().rev() {
             cache.put(entry.key, entry.value);
         }
 
@@ -918,10 +920,37 @@ mod tests {
     use super::*;
     use crate::ProviderBuilder;
     use alloy_network::TransactionBuilder;
-    use alloy_node_bindings::{utils::run_with_tempdir, Anvil};
+    use alloy_node_bindings::{
+        utils::{run_with_tempdir, run_with_tempdir_sync},
+        Anvil,
+    };
     use alloy_primitives::{b256, bytes, hex, utils::Unit, Bytes, FixedBytes};
     use alloy_rpc_types_eth::{BlockId, Transaction, TransactionReceipt, TransactionRequest};
     use alloy_transport::mock::Asserter;
+
+    #[test]
+    fn load_cache_preserves_recency() {
+        run_with_tempdir_sync("cache-recency", |dir| {
+            let path = dir.join("cache.json");
+            let [a, b, c] = [1, 2, 3].map(B256::repeat_byte);
+            let cache = SharedCache::new(2);
+            cache.put(a, "a".into()).unwrap();
+            cache.put(b, "b".into()).unwrap();
+            assert_eq!(cache.get(&a).as_deref(), Some("a"));
+            cache.save_cache(path.clone()).unwrap();
+
+            let restored = SharedCache::new(2);
+            restored.load_cache(path.clone()).unwrap();
+            restored.put(c, "c".into()).unwrap();
+            assert_eq!(restored.get(&a).as_deref(), Some("a"));
+            assert_eq!(restored.get(&b), None);
+
+            let smaller = SharedCache::new(1);
+            smaller.load_cache(path).unwrap();
+            assert_eq!(smaller.get(&a).as_deref(), Some("a"));
+            assert_eq!(smaller.get(&b), None);
+        });
+    }
 
     #[tokio::test]
     async fn preserves_inner_balance_override() {
