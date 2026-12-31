@@ -2668,8 +2668,9 @@ mod tests {
                 hex!("0000000000000000000000000000000000000000000000000000000000000001").into(),
             ),
             error: None,
+            revert_data: None,
         };
-        let tx2_res = EthCallResponse { value: Some(Bytes::new()), error: None };
+        let tx2_res = EthCallResponse { value: Some(Bytes::new()), error: None, revert_data: None };
         let expected = vec![vec![tx1_res.clone(), tx2_res.clone()]];
 
         assert_eq!(results, expected);
