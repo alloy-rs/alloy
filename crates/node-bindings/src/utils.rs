@@ -12,6 +12,9 @@ use std::{
 };
 use tempfile::TempDir;
 
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+
 /// Reads a node's output line by line.
 ///
 /// A [`BufReader`] reads ahead past the line it returns, so its spare bytes are lost once the
@@ -76,6 +79,55 @@ pub(crate) fn read_line_unbuffered(reader: &mut impl Read, buf: &mut String) -> 
     })?;
     buf.push_str(&line);
     Ok(read)
+}
+
+/// Node output that is read during startup, with the startup deadline.
+///
+/// A read blocks until the node writes, so a live node that writes nothing would never let the
+/// caller see the deadline. On Unix, a read waits for output only until the deadline and then
+/// fails with [`io::ErrorKind::TimedOut`]. Other platforms read `inner` directly.
+#[derive(Debug)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) struct DeadlineReader<R> {
+    pub(crate) inner: R,
+    pub(crate) start: Instant,
+    pub(crate) timeout: Duration,
+}
+
+#[cfg(unix)]
+impl<R: Read + AsRawFd> Read for DeadlineReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut fd = libc::pollfd { fd: self.inner.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        loop {
+            let remaining = self.timeout.saturating_sub(self.start.elapsed());
+            if remaining.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            // Round up, so that the last partial millisecond does not become a busy loop.
+            let ms =
+                remaining.as_nanos().div_ceil(1_000_000).try_into().unwrap_or(libc::c_int::MAX);
+            // SAFETY: `fd` is one valid `pollfd`, and `inner` keeps its descriptor open.
+            match unsafe { libc::poll(&mut fd, 1, ms) } {
+                // No output yet, check the deadline again.
+                0 => {}
+                -1 => {
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::Interrupted {
+                        return Err(err);
+                    }
+                }
+                // Output, EOF, or a descriptor error: none of them blocks the read.
+                _ => return self.inner.read(buf),
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl<R: Read> Read for DeadlineReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
 }
 
 /// Helper for graceful process shutdown.

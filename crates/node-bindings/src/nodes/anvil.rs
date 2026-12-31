@@ -1,7 +1,7 @@
 //! Utilities for launching an Anvil instance.
 
 use crate::{
-    utils::{GracefulShutdown, LineReader, StartupGuard},
+    utils::{DeadlineReader, GracefulShutdown, LineReader, StartupGuard},
     NodeError, NODE_STARTUP_TIMEOUT,
 };
 use alloy_hardforks::EthereumHardfork;
@@ -12,6 +12,7 @@ use alloy_signer_local::LocalSigner;
 use k256::{ecdsa::SigningKey, SecretKey as K256SecretKey};
 use std::{
     ffi::OsString,
+    io,
     net::SocketAddr,
     path::PathBuf,
     process::{Child, Command},
@@ -402,8 +403,9 @@ impl Anvil {
     /// Consumes the builder, spawns `anvil`, and waits for it to report its listening address.
     ///
     /// Returns an error if the process cannot be started or does not become ready before the
-    /// configured [`Self::timeout`] is observed. The deadline is checked between complete stdout
-    /// lines; a live process that emits no newline can block this call past the deadline.
+    /// configured [`Self::timeout`] is observed. On Unix, the deadline also ends a wait for output.
+    /// On other platforms the deadline is checked between complete stdout lines; a live process
+    /// that emits no newline can block this call past the deadline.
     pub fn try_spawn(self) -> Result<AnvilInstance, NodeError> {
         let mut cmd = self.program.as_ref().map_or_else(|| Command::new("anvil"), Command::new);
         cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit());
@@ -454,8 +456,9 @@ impl Anvil {
         let stdout = child.stdout.take().ok_or(NodeError::NoStdout)?;
 
         let start = Instant::now();
-        let mut reader = LineReader::new(stdout, self.keep_stdout);
         let timeout = self.timeout.map(Duration::from_millis).unwrap_or(NODE_STARTUP_TIMEOUT);
+        let stdout = DeadlineReader { inner: stdout, start, timeout };
+        let mut reader = LineReader::new(stdout, self.keep_stdout);
 
         let mut private_keys = Vec::new();
         let mut addresses = Vec::new();
@@ -468,7 +471,11 @@ impl Anvil {
             }
 
             let mut line = String::new();
-            if reader.read_line(&mut line).map_err(NodeError::ReadLineError)? == 0 {
+            let read = reader.read_line(&mut line).map_err(|err| match err.kind() {
+                io::ErrorKind::TimedOut => NodeError::Timeout,
+                _ => NodeError::ReadLineError(err),
+            })?;
+            if read == 0 {
                 let _ = child.kill();
                 let status = child.wait().map_err(NodeError::WaitError)?;
                 return Err(NodeError::Fatal(format!(
@@ -522,7 +529,7 @@ impl Anvil {
 
         if self.keep_stdout {
             // re-attach the stdout handle if requested
-            child.stdout = Some(reader.into_inner());
+            child.stdout = Some(reader.into_inner().inner);
         }
 
         Ok(AnvilInstance {
@@ -585,6 +592,26 @@ mod early_exit_tests {
 
         let err = Anvil::at(&program).try_spawn().unwrap_err();
         assert!(matches!(err, NodeError::Fatal(_)), "{err:?}");
+    }
+
+    #[test]
+    fn startup_timeout_ends_wait_for_output() {
+        // Neither a silent process nor an unfinished line may block startup past the deadline.
+        for (output, keep_stdout) in [("", false), ("Listening on", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let program = dir.path().join("anvil");
+            std::fs::write(&program, format!("#!/bin/sh\nprintf '{output}'\nexec sleep 5\n"))
+                .unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let mut anvil = Anvil::at(&program).timeout(300);
+            anvil.keep_stdout = keep_stdout;
+            let start = Instant::now();
+            let err = anvil.try_spawn().unwrap_err();
+            let elapsed = start.elapsed();
+            assert!(matches!(err, NodeError::Timeout), "{err:?}");
+            assert!(elapsed < Duration::from_secs(2), "blocked past the deadline: {elapsed:?}");
+        }
     }
 
     #[test]
