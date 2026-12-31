@@ -1,6 +1,6 @@
 use crate::{Transport, TransportError, TransportFut};
 use alloy_json_rpc::{RequestPacket, ResponsePacket};
-use std::{any::TypeId, fmt};
+use std::{any::Any, fmt};
 use tower::Service;
 
 #[expect(unnameable_types)]
@@ -21,14 +21,12 @@ pub trait IntoBoxTransport: Transport + Clone + private::Sealed {
 impl<T: Transport + Clone> IntoBoxTransport for T {
     fn into_box_transport(self) -> BoxTransport {
         // "specialization" to re-use `BoxTransport`.
-        if TypeId::of::<T>() == TypeId::of::<BoxTransport>() {
-            // This is not `transmute` because it doesn't allow size mismatch at compile time.
-            // `transmute_copy` is a work-around for `transmute_unchecked` not being stable.
-            // SAFETY: `self` is `BoxTransport`. This is a no-op.
-            let this = std::mem::ManuallyDrop::new(self);
-            return unsafe { std::mem::transmute_copy(&this) };
+        let mut this = Some(self);
+        let boxed = (&mut this as &mut dyn Any).downcast_mut::<Option<BoxTransport>>();
+        if let Some(boxed) = boxed.and_then(Option::take) {
+            return boxed;
         }
-        BoxTransport { inner: Box::new(self) }
+        BoxTransport { inner: Box::new(this.expect("only taken if `T` is `BoxTransport`")) }
     }
 }
 
@@ -108,6 +106,7 @@ impl Service<RequestPacket> for BoxTransport {
 #[cfg(test)]
 mod test {
     use super::*;
+    use std::any::TypeId;
 
     #[derive(Clone)]
     struct DummyTransport<T>(T);
