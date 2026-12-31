@@ -1,19 +1,34 @@
+#[cfg(feature = "pubsub")]
+use crate::GetSubscription;
 use crate::{
     bindings::{ArbSys, IMulticall3},
-    Caller, PendingTransactionBuilder, Provider, ProviderCall, ProviderLayer, RootProvider,
-    SendableTx, ARB_SYS_ADDRESS, MULTICALL3_ADDRESS,
+    Caller, EthCall, EthCallMany, EthGetBlock, FilterPollerBuilder, PendingTransaction,
+    PendingTransactionBuilder, PendingTransactionConfig, PendingTransactionError, Provider,
+    ProviderCall, ProviderLayer, RootProvider, RpcWithBlock, SendableTx, ARB_SYS_ADDRESS,
+    MULTICALL3_ADDRESS,
 };
-use alloy_eips::BlockId;
+use alloy_eips::{eip7928::BlockAccessList, BlockId, BlockNumberOrTag};
 use alloy_json_rpc::RpcRecv;
 use alloy_network::{Ethereum, Network, TransactionBuilder};
-use alloy_primitives::{Address, Bytes, U256, U64};
-use alloy_rpc_client::WeakClient;
-use alloy_rpc_types_eth::{erc4337::TransactionConditional, FillTransaction};
+use alloy_primitives::{
+    Address, BlockHash, BlockNumber, Bytes, StorageKey, StorageValue, TxHash, B256, U128, U256, U64,
+};
+use alloy_rpc_client::{NoParams, WeakClient};
+#[cfg(feature = "pubsub")]
+use alloy_rpc_types_eth::pubsub::{Params, SubscriptionKind};
+use alloy_rpc_types_eth::{
+    erc4337::TransactionConditional,
+    simulate::{SimulatePayload, SimulatedBlock},
+    AccessListResult, Bundle, EIP1186AccountProofResponse, EthCallResponse, FeeHistory,
+    FillTransaction, Filter, FilterChanges, Index, Log, StorageValuesRequest,
+    StorageValuesResponse, SyncStatus,
+};
 use alloy_sol_types::{SolCall, SolType, SolValue};
 use alloy_transport::{
     utils::Spawnable, SharedTransportError, TransportErrorKind, TransportResult,
 };
-use std::{fmt, future::IntoFuture, marker::PhantomData, sync::Arc, time::Duration};
+use serde_json::value::RawValue;
+use std::{borrow::Cow, fmt, future::IntoFuture, marker::PhantomData, sync::Arc, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -467,37 +482,82 @@ impl<P: Provider<N> + 'static, N: Network> Provider<N> for CallBatchProvider<P, 
         self.provider.root()
     }
 
-    fn call(&self, tx: <N as Network>::TransactionRequest) -> crate::EthCall<N, Bytes> {
-        crate::EthCall::call(CallBatchCaller::new(self), tx)
+    fn get_accounts(&self) -> ProviderCall<NoParams, Vec<Address>> {
+        self.provider.get_accounts()
     }
 
-    fn get_block_number(
+    fn get_blob_base_fee(&self) -> ProviderCall<NoParams, U128, u128> {
+        self.provider.get_blob_base_fee()
+    }
+
+    fn call(&self, tx: <N as Network>::TransactionRequest) -> EthCall<N, Bytes> {
+        EthCall::call(CallBatchCaller::new(self), tx)
+    }
+
+    fn call_many<'req>(
         &self,
-    ) -> crate::ProviderCall<
-        alloy_rpc_client::NoParams,
-        alloy_primitives::U64,
-        alloy_primitives::BlockNumber,
-    > {
-        crate::ProviderCall::BoxedFuture(Box::pin(
+        bundles: &'req [Bundle],
+    ) -> EthCallMany<'req, N, Vec<Vec<EthCallResponse>>> {
+        self.provider.call_many(bundles)
+    }
+
+    fn simulate<'req>(
+        &self,
+        payload: &'req SimulatePayload,
+    ) -> RpcWithBlock<&'req SimulatePayload, Vec<SimulatedBlock<N::BlockResponse>>> {
+        self.provider.simulate(payload)
+    }
+
+    fn get_block_number(&self) -> ProviderCall<NoParams, U64, BlockNumber> {
+        ProviderCall::BoxedFuture(Box::pin(
             self.inner.clone().schedule_and_decode::<u64>(CallBatchMsgKind::BlockNumber),
         ))
     }
 
-    fn get_chain_id(
-        &self,
-    ) -> crate::ProviderCall<
-        alloy_rpc_client::NoParams,
-        alloy_primitives::U64,
-        alloy_primitives::ChainId,
-    > {
-        crate::ProviderCall::BoxedFuture(Box::pin(
+    fn get_chain_id(&self) -> ProviderCall<NoParams, U64, u64> {
+        ProviderCall::BoxedFuture(Box::pin(
             self.inner.clone().schedule_and_decode::<u64>(CallBatchMsgKind::ChainId),
         ))
     }
 
-    fn get_balance(&self, address: Address) -> crate::RpcWithBlock<Address, U256, U256> {
+    fn create_access_list<'a>(
+        &self,
+        request: &'a N::TransactionRequest,
+    ) -> RpcWithBlock<&'a N::TransactionRequest, AccessListResult> {
+        self.provider.create_access_list(request)
+    }
+
+    fn estimate_gas(&self, tx: N::TransactionRequest) -> EthCall<N, U64, u64> {
+        self.provider.estimate_gas(tx)
+    }
+
+    async fn get_fee_history(
+        &self,
+        block_count: u64,
+        last_block: BlockNumberOrTag,
+        reward_percentiles: &[f64],
+    ) -> TransportResult<FeeHistory> {
+        self.provider.get_fee_history(block_count, last_block, reward_percentiles).await
+    }
+
+    fn get_gas_price(&self) -> ProviderCall<NoParams, U128, u128> {
+        self.provider.get_gas_price()
+    }
+
+    fn get_account_info(
+        &self,
+        address: Address,
+    ) -> RpcWithBlock<Address, alloy_rpc_types_eth::AccountInfo> {
+        self.provider.get_account_info(address)
+    }
+
+    fn get_account(&self, address: Address) -> RpcWithBlock<Address, alloy_consensus::TrieAccount> {
+        self.provider.get_account(address)
+    }
+
+    fn get_balance(&self, address: Address) -> RpcWithBlock<Address, U256, U256> {
         let this = self.clone();
-        crate::RpcWithBlock::new_provider(move |block| {
+        RpcWithBlock::new_provider(move |block| {
             if block != BlockId::latest() {
                 this.provider.get_balance(address).block_id(block).into_future()
             } else {
@@ -508,6 +568,239 @@ impl<P: Provider<N> + 'static, N: Network> Provider<N> for CallBatchProvider<P, 
                 ))
             }
         })
+    }
+
+    fn get_block(&self, block: BlockId) -> EthGetBlock<N::BlockResponse> {
+        self.provider.get_block(block)
+    }
+
+    fn get_block_by_hash(&self, hash: BlockHash) -> EthGetBlock<N::BlockResponse> {
+        self.provider.get_block_by_hash(hash)
+    }
+
+    fn get_block_by_number(&self, number: BlockNumberOrTag) -> EthGetBlock<N::BlockResponse> {
+        self.provider.get_block_by_number(number)
+    }
+
+    async fn get_block_transaction_count_by_hash(
+        &self,
+        hash: BlockHash,
+    ) -> TransportResult<Option<u64>> {
+        self.provider.get_block_transaction_count_by_hash(hash).await
+    }
+
+    async fn get_block_transaction_count_by_number(
+        &self,
+        block_number: BlockNumberOrTag,
+    ) -> TransportResult<Option<u64>> {
+        self.provider.get_block_transaction_count_by_number(block_number).await
+    }
+
+    fn get_block_receipts(
+        &self,
+        block: BlockId,
+    ) -> ProviderCall<(BlockId,), Option<Vec<N::ReceiptResponse>>> {
+        self.provider.get_block_receipts(block)
+    }
+
+    async fn get_block_access_list(
+        &self,
+        block: BlockId,
+    ) -> TransportResult<Option<BlockAccessList>> {
+        self.provider.get_block_access_list(block).await
+    }
+
+    async fn get_block_access_list_by_hash(
+        &self,
+        hash: BlockHash,
+    ) -> TransportResult<Option<BlockAccessList>> {
+        self.provider.get_block_access_list_by_hash(hash).await
+    }
+
+    async fn get_block_access_list_by_number(
+        &self,
+        number: BlockNumberOrTag,
+    ) -> TransportResult<Option<BlockAccessList>> {
+        self.provider.get_block_access_list_by_number(number).await
+    }
+
+    async fn get_block_access_list_raw(&self, block: BlockId) -> TransportResult<Option<Bytes>> {
+        self.provider.get_block_access_list_raw(block).await
+    }
+
+    async fn get_header(&self, block: BlockId) -> TransportResult<Option<N::HeaderResponse>> {
+        self.provider.get_header(block).await
+    }
+
+    async fn get_header_by_hash(
+        &self,
+        hash: BlockHash,
+    ) -> TransportResult<Option<N::HeaderResponse>> {
+        self.provider.get_header_by_hash(hash).await
+    }
+
+    async fn get_header_by_number(
+        &self,
+        number: BlockNumberOrTag,
+    ) -> TransportResult<Option<N::HeaderResponse>> {
+        self.provider.get_header_by_number(number).await
+    }
+
+    fn get_code_at(&self, address: Address) -> RpcWithBlock<Address, Bytes> {
+        self.provider.get_code_at(address)
+    }
+
+    async fn watch_blocks(&self) -> TransportResult<FilterPollerBuilder<B256>> {
+        self.provider.watch_blocks().await
+    }
+
+    async fn watch_pending_transactions(&self) -> TransportResult<FilterPollerBuilder<B256>> {
+        self.provider.watch_pending_transactions().await
+    }
+
+    async fn watch_logs(&self, filter: &Filter) -> TransportResult<FilterPollerBuilder<Log>> {
+        self.provider.watch_logs(filter).await
+    }
+
+    async fn watch_full_pending_transactions(
+        &self,
+    ) -> TransportResult<FilterPollerBuilder<N::TransactionResponse>> {
+        self.provider.watch_full_pending_transactions().await
+    }
+
+    async fn get_filter_changes_dyn(&self, id: U256) -> TransportResult<FilterChanges> {
+        self.provider.get_filter_changes_dyn(id).await
+    }
+
+    async fn get_filter_logs(&self, id: U256) -> TransportResult<Vec<Log>> {
+        self.provider.get_filter_logs(id).await
+    }
+
+    async fn uninstall_filter(&self, id: U256) -> TransportResult<bool> {
+        self.provider.uninstall_filter(id).await
+    }
+
+    async fn watch_pending_transaction(
+        &self,
+        config: PendingTransactionConfig,
+    ) -> Result<PendingTransaction, PendingTransactionError> {
+        self.provider.watch_pending_transaction(config).await
+    }
+
+    async fn get_logs(&self, filter: &Filter) -> TransportResult<Vec<Log>> {
+        self.provider.get_logs(filter).await
+    }
+
+    fn get_proof(
+        &self,
+        address: Address,
+        keys: Vec<StorageKey>,
+    ) -> RpcWithBlock<(Address, Vec<StorageKey>), EIP1186AccountProofResponse> {
+        self.provider.get_proof(address, keys)
+    }
+
+    fn get_storage_at(
+        &self,
+        address: Address,
+        key: U256,
+    ) -> RpcWithBlock<(Address, U256), StorageValue> {
+        self.provider.get_storage_at(address, key)
+    }
+
+    fn get_storage_values(
+        &self,
+        requests: StorageValuesRequest,
+    ) -> RpcWithBlock<(StorageValuesRequest,), StorageValuesResponse> {
+        self.provider.get_storage_values(requests)
+    }
+
+    fn get_transaction_by_hash(
+        &self,
+        hash: TxHash,
+    ) -> ProviderCall<(TxHash,), Option<N::TransactionResponse>> {
+        self.provider.get_transaction_by_hash(hash)
+    }
+
+    fn get_transaction_by_sender_nonce(
+        &self,
+        sender: Address,
+        nonce: u64,
+    ) -> ProviderCall<(Address, U64), Option<N::TransactionResponse>> {
+        self.provider.get_transaction_by_sender_nonce(sender, nonce)
+    }
+
+    fn get_transaction_by_block_hash_and_index(
+        &self,
+        block_hash: B256,
+        index: usize,
+    ) -> ProviderCall<(B256, Index), Option<N::TransactionResponse>> {
+        self.provider.get_transaction_by_block_hash_and_index(block_hash, index)
+    }
+
+    fn get_raw_transaction_by_block_hash_and_index(
+        &self,
+        block_hash: B256,
+        index: usize,
+    ) -> ProviderCall<(B256, Index), Option<Bytes>> {
+        self.provider.get_raw_transaction_by_block_hash_and_index(block_hash, index)
+    }
+
+    fn get_transaction_by_block_number_and_index(
+        &self,
+        block_number: BlockNumberOrTag,
+        index: usize,
+    ) -> ProviderCall<(BlockNumberOrTag, Index), Option<N::TransactionResponse>> {
+        self.provider.get_transaction_by_block_number_and_index(block_number, index)
+    }
+
+    fn get_raw_transaction_by_block_number_and_index(
+        &self,
+        block_number: BlockNumberOrTag,
+        index: usize,
+    ) -> ProviderCall<(BlockNumberOrTag, Index), Option<Bytes>> {
+        self.provider.get_raw_transaction_by_block_number_and_index(block_number, index)
+    }
+
+    fn get_raw_transaction_by_hash(&self, hash: TxHash) -> ProviderCall<(TxHash,), Option<Bytes>> {
+        self.provider.get_raw_transaction_by_hash(hash)
+    }
+
+    fn get_transaction_count(
+        &self,
+        address: Address,
+    ) -> RpcWithBlock<Address, U64, u64, fn(U64) -> u64> {
+        self.provider.get_transaction_count(address)
+    }
+
+    fn get_transaction_receipt(
+        &self,
+        hash: TxHash,
+    ) -> ProviderCall<(TxHash,), Option<N::ReceiptResponse>> {
+        self.provider.get_transaction_receipt(hash)
+    }
+
+    async fn get_uncle(&self, tag: BlockId, idx: u64) -> TransportResult<Option<N::BlockResponse>> {
+        self.provider.get_uncle(tag, idx).await
+    }
+
+    async fn get_uncle_count(&self, tag: BlockId) -> TransportResult<u64> {
+        self.provider.get_uncle_count(tag).await
+    }
+
+    fn get_max_priority_fee_per_gas(&self) -> ProviderCall<NoParams, U128, u128> {
+        self.provider.get_max_priority_fee_per_gas()
+    }
+
+    async fn new_block_filter(&self) -> TransportResult<U256> {
+        self.provider.new_block_filter().await
+    }
+
+    async fn new_filter(&self, filter: &Filter) -> TransportResult<U256> {
+        self.provider.new_filter(filter).await
+    }
+
+    async fn new_pending_transactions_filter(&self, full: bool) -> TransportResult<U256> {
+        self.provider.new_pending_transactions_filter(full).await
     }
 
     async fn send_raw_transaction(
@@ -567,12 +860,59 @@ impl<P: Provider<N> + 'static, N: Network> Provider<N> for CallBatchProvider<P, 
         self.provider.fill_and_sign_transaction(tx).await
     }
 
-    fn transaction_request(&self) -> N::TransactionRequest {
-        self.provider.transaction_request()
+    #[cfg(feature = "pubsub")]
+    fn subscribe_blocks(&self) -> GetSubscription<(SubscriptionKind,), N::HeaderResponse> {
+        self.provider.subscribe_blocks()
     }
 
-    fn estimate_gas(&self, tx: N::TransactionRequest) -> crate::EthCall<N, U64, u64> {
-        self.provider.estimate_gas(tx)
+    #[cfg(feature = "pubsub")]
+    fn subscribe_pending_transactions(&self) -> GetSubscription<(SubscriptionKind,), B256> {
+        self.provider.subscribe_pending_transactions()
+    }
+
+    #[cfg(feature = "pubsub")]
+    fn subscribe_full_pending_transactions(
+        &self,
+    ) -> GetSubscription<(SubscriptionKind, Params), N::TransactionResponse> {
+        self.provider.subscribe_full_pending_transactions()
+    }
+
+    #[cfg(feature = "pubsub")]
+    fn subscribe_logs(&self, filter: &Filter) -> GetSubscription<(SubscriptionKind, Params), Log> {
+        self.provider.subscribe_logs(filter)
+    }
+
+    #[cfg(feature = "pubsub")]
+    async fn unsubscribe(&self, id: B256) -> TransportResult<()> {
+        self.provider.unsubscribe(id).await
+    }
+
+    fn syncing(&self) -> ProviderCall<NoParams, SyncStatus> {
+        self.provider.syncing()
+    }
+
+    fn get_client_version(&self) -> ProviderCall<NoParams, String> {
+        self.provider.get_client_version()
+    }
+
+    fn get_sha3(&self, data: &[u8]) -> ProviderCall<(String,), B256> {
+        self.provider.get_sha3(data)
+    }
+
+    fn get_net_version(&self) -> ProviderCall<NoParams, U64, u64> {
+        self.provider.get_net_version()
+    }
+
+    async fn raw_request_dyn(
+        &self,
+        method: Cow<'static, str>,
+        params: &RawValue,
+    ) -> TransportResult<Box<RawValue>> {
+        self.provider.raw_request_dyn(method, params).await
+    }
+
+    fn transaction_request(&self) -> N::TransactionRequest {
+        self.provider.transaction_request()
     }
 }
 
@@ -619,10 +959,10 @@ impl<N: Network> Caller<N, Bytes> for CallBatchCaller<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ProviderBuilder;
+    use crate::{layers::BlockIdLayer, ProviderBuilder, ProviderLayer};
     use alloy_consensus::TxEnvelope;
     use alloy_network::{Ethereum, TransactionBuilder};
-    use alloy_primitives::{address, hex};
+    use alloy_primitives::{address, hex, Address, B256, U256};
     use alloy_rpc_types_eth::{BlockOverrides, TransactionReceipt, TransactionRequest};
     use alloy_transport::mock::Asserter;
 
@@ -902,5 +1242,50 @@ mod tests {
                 "estimate_gas",
             ]
         );
+    }
+
+    /// Reproduces <https://github.com/alloy-rs/alloy/issues/4485>.
+    ///
+    /// Non-batched methods must go through the inner provider so layers such as
+    /// [`BlockIdLayer`] keep their overrides. Before the fix, `CallBatchProvider`
+    /// left these methods on the default `Provider` impl, which called `root()`
+    /// and sent `"latest"` instead of the configured block.
+    #[tokio::test]
+    async fn call_batch_preserves_inner_default_block() {
+        let asserter = Asserter::new();
+        asserter.push_success(&Bytes::from_static(&[0x01]));
+        asserter.push_success(&Bytes::from_static(&[0x02]));
+        asserter.push_success(&B256::ZERO);
+        asserter.push_success(&B256::ZERO);
+        asserter.push_success(&U64::from(5));
+        asserter.push_success(&U64::from(6));
+
+        let root: RootProvider = ProviderBuilder::default().connect_mocked_client(asserter.clone());
+        let historical = BlockIdLayer::new(123u64.into()).layer(root);
+
+        historical.get_code_at(Address::ZERO).await.unwrap();
+        historical.get_storage_at(Address::ZERO, U256::ZERO).await.unwrap();
+        historical.get_transaction_count(Address::ZERO).await.unwrap();
+
+        let batched = CallBatchLayer::new().layer(historical);
+        batched.get_code_at(Address::ZERO).await.unwrap();
+        batched.get_storage_at(Address::ZERO, U256::ZERO).await.unwrap();
+        batched.get_transaction_count(Address::ZERO).await.unwrap();
+
+        let requests = asserter.take_requests();
+        assert_eq!(requests.len(), 6);
+
+        let block_param = |index: usize, param: usize| {
+            let params: serde_json::Value =
+                serde_json::from_str(requests[index].params().unwrap().get()).unwrap();
+            params[param].clone()
+        };
+
+        assert_eq!(block_param(0, 1), "0x7b");
+        assert_eq!(block_param(3, 1), block_param(0, 1));
+        assert_eq!(block_param(1, 2), "0x7b");
+        assert_eq!(block_param(4, 2), block_param(1, 2));
+        assert_eq!(block_param(2, 1), "0x7b");
+        assert_eq!(block_param(5, 1), block_param(2, 1));
     }
 }
