@@ -1,7 +1,7 @@
-use alloc::collections::btree_map::BTreeMap;
-use alloy_primitives::{Address, Bytes, StorageKey, StorageValue, B256, U256};
-use serde::{Deserialize, Serialize};
-use serde_with::{base64::Base64, serde_as};
+use alloc::{collections::btree_map::BTreeMap, string::String};
+use alloy_primitives::{hex, Address, Bytes, StorageKey, StorageValue, B256, U256};
+use serde::{de, de::IntoDeserializer, Deserialize, Deserializer, Serialize};
+use serde_with::{base64::Base64, serde_as, DeserializeAs};
 
 /// Represents the state of an account in the Ethereum state trie.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,7 +19,11 @@ pub struct AccountState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<Bytes>,
     /// A map of storage slots, indexed by storage key
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_storage"
+    )]
     pub storage: Option<BTreeMap<StorageKey, StorageValue>>,
     /// Address only present in iterative (line-by-line) mode
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -47,15 +51,53 @@ pub struct StateDump {
     /// Next can be set to represent that this dump is only partial, and Next
     /// is where an iterator should be positioned in order to continue the dump.
     ///
-    /// Note: this uses base64 because this is based on the default go-ethereum behaviour that by default serializes in base64 <https://github.com/ethereum/go-ethereum/blob/85077be58edea572f29c3b1a6a055077f1a56a8b/core/state/dump.go#L66-L68>
+    /// Note: this serializes as base64, like older go-ethereum releases <https://github.com/ethereum/go-ethereum/blob/85077be58edea572f29c3b1a6a055077f1a56a8b/core/state/dump.go#L66-L68>.
+    /// Deserialization also accepts the `0x` hex string of newer releases.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde_as(as = "Option<Base64>")]
+    #[serde_as(serialize_as = "Option<Base64>", deserialize_as = "Option<NextKey>")]
     pub next: Option<Bytes>,
+}
+
+/// Geth encodes storage values as hex without the `0x` prefix, which `U256` would read as decimal.
+fn deserialize_storage<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<StorageKey, StorageValue>>, D::Error> {
+    if !deserializer.is_human_readable() {
+        return Option::deserialize(deserializer);
+    }
+    Option::<BTreeMap<StorageKey, String>>::deserialize(deserializer)?
+        .map(|storage| {
+            storage
+                .into_iter()
+                .map(|(key, value)| {
+                    let digits = value.strip_prefix("0x").unwrap_or(&value);
+                    let value =
+                        StorageValue::from_str_radix(digits, 16).map_err(de::Error::custom)?;
+                    Ok((key, value))
+                })
+                .collect()
+        })
+        .transpose()
+}
+
+/// Reads [`StateDump::next`] from base64 or `0x` hex.
+struct NextKey;
+
+impl<'de> DeserializeAs<'de, Bytes> for NextKey {
+    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<Bytes, D::Error> {
+        let next = String::deserialize(deserializer)?;
+        // A base64 trie key can start with `0x` too, but it ends in `=`, which is not hex.
+        if let Some(Ok(bytes)) = next.strip_prefix("0x").map(hex::decode) {
+            return Ok(bytes.into());
+        }
+        <Base64 as DeserializeAs<'de, Bytes>>::deserialize_as(next.into_deserializer())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_primitives::{address, b256};
     use serde_json::json;
 
     #[test]
@@ -97,5 +139,37 @@ mod tests {
         let parsed: StateDump = serde_json::from_value(json_input.clone()).unwrap();
         let output = serde_json::to_value(&parsed).unwrap();
         assert_eq!(json_input, output);
+    }
+
+    // geth omits `0x` on the dump root and storage values, and newer releases send `next` as hex
+    #[test]
+    fn test_state_dump_deserialize_geth() {
+        let address = address!("0x201d43c399f2495e19a591eab93fa3384ec6c72e");
+        let next = b256!("0x000131ecc25d4964b0b2cc2425c4bf5bdef851eedb6e18122b711417533450ad");
+        let json_input = json!({
+            "root": "5a1f70040e967bef6a32ee65e7fa2c3ea580e277e42cf3e3daf60a677ef18127",
+            "accounts": {
+                "0x201d43c399f2495e19a591eab93fa3384ec6c72e": {
+                    "balance": "1000000000000000000",
+                    "nonce": 1,
+                    "root": "0x297c068574a50ffef03843dda4075c3b6b5790be78b30e3c9df4e02e4ba9125c",
+                    "codeHash": "0xbe6e2f7cdf118a0b2092927e0a0cf4a54316165ac5172bcda327939e04c9818f",
+                    "storage": {
+                        "0x0000000000000000000000000000000000000000000000000000000000000000": "10",
+                        "0x0000000000000000000000000000000000000000000000000000000000000002": "686f559c"
+                    },
+                    "address": "0x201d43c399f2495e19a591eab93fa3384ec6c72e"
+                }
+            },
+            "next": next
+        });
+
+        let parsed: StateDump = serde_json::from_value(json_input).unwrap();
+        let account = &parsed.accounts[&address];
+        assert_eq!(account.balance, U256::from(1_000_000_000_000_000_000u64));
+        let storage = account.storage.as_ref().unwrap();
+        assert_eq!(storage[&B256::ZERO], U256::from(0x10));
+        assert_eq!(storage[&B256::with_last_byte(2)], U256::from(0x686f559c_u64));
+        assert_eq!(parsed.next.unwrap().as_ref(), next.as_slice());
     }
 }
