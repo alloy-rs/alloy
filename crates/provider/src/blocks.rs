@@ -110,9 +110,9 @@ impl<N: Network> NewBlocks<N> {
         #[cfg(feature = "pubsub")]
         if let Some(client) = self.client.upgrade() {
             if let Some(pubsub) = client.pubsub_frontend() {
-                // If the subscription fails, poll instead, so the stream does not end. Polling
-                // retries failed requests, so it ends once the pubsub service stops, as a
-                // subscription does.
+                // If the subscription fails or ends while the service runs, poll instead, so the
+                // stream does not end. Polling retries failed requests, so it ends once the
+                // pubsub service stops, as a subscription does.
                 let closed = pubsub.closed();
                 let subscriber = self.into_subscription_stream().map(|stream| match stream {
                     Ok(stream) => Either::Left(stream),
@@ -158,19 +158,30 @@ impl<N: Network> NewBlocks<N> {
                 return Err(self);
             }
         };
-        let stream =
-            sub.into_typed::<N::HeaderResponse>().into_stream().map(|header| header.number());
+        // The pubsub service closes a subscription that it cannot keep, e.g. when the server
+        // rejects its resubscription after a reconnect. Poll from there on: a stream that ends
+        // while the service runs stops the heartbeat for good. If the service stopped, the
+        // polling stream ends right away.
+        let stream = sub
+            .into_typed::<N::HeaderResponse>()
+            .into_stream()
+            .map(|header| header.number())
+            .chain(Box::pin(Self::poll_numbers(self.client.clone()).take_until(pubsub.closed())));
         Ok(self.into_block_stream(stream))
     }
 
     fn into_poll_stream(self) -> impl Stream<Item = N::BlockResponse> + 'static {
-        // Spawned lazily on the first `poll`.
-        let stream =
-            PollerBuilder::<NoParams, U64>::new(self.client.clone(), "eth_blockNumber", [])
-                .into_stream()
-                .map(|n| n.to());
+        let stream = Self::poll_numbers(self.client.clone());
 
         self.into_block_stream(stream)
+    }
+
+    /// Returns a stream of the latest block number, polled with `eth_blockNumber`.
+    fn poll_numbers(client: WeakClient) -> impl Stream<Item = u64> + Unpin + 'static {
+        // Spawned lazily on the first `poll`.
+        PollerBuilder::<NoParams, U64>::new(client, "eth_blockNumber", [])
+            .into_stream()
+            .map(|n| n.to())
     }
 
     fn into_block_stream(
@@ -303,6 +314,8 @@ mod regression_tests {
     use futures::{poll, FutureExt};
     use std::{pin::pin, task::Poll, time::Duration};
 
+    #[cfg(feature = "pubsub")]
+    use alloy_json_rpc::{Id, Request};
     #[cfg(feature = "pubsub")]
     use alloy_pubsub::{ConnectionHandle, PubSubConnect};
     #[cfg(feature = "pubsub")]
@@ -498,6 +511,87 @@ mod regression_tests {
         // A failed subscription used to end the stream, and with it the heartbeat.
         tokio::select! {
             _ = blocks.next() => panic!("the block stream ended after a failed subscription"),
+            method = tokio::time::timeout(Duration::from_secs(5), respond) => {
+                assert_eq!(method.unwrap(), "eth_blockNumber");
+            }
+        }
+
+        // The service cannot reconnect, so it stops, and polling must end with it.
+        drop(backend);
+        let end = tokio::time::timeout(Duration::from_secs(5), blocks.next()).await;
+        assert!(end.unwrap().is_none(), "the block stream polled on after the service stopped");
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[tokio::test]
+    async fn new_blocks_polls_when_subscription_ends() {
+        let (handle, mut backend) = ConnectionHandle::new();
+        let connection = OneConnection(Arc::new(Mutex::new(Some(handle))));
+        let client = RpcClient::connect_pubsub(connection).await.unwrap();
+        let pubsub = client.pubsub_frontend().unwrap().clone();
+        let mut blocks = pin!(NewBlocks::<Ethereum>::new(client.get_weak()).into_stream());
+
+        // The stream yields the first block that the subscription announces, so that it holds
+        // the subscription before the subscription ends.
+        let respond = async {
+            let request = backend.recv_from_frontend().await.unwrap();
+            let request: serde_json::Value = serde_json::from_str(request.get()).unwrap();
+            assert_eq!(request["method"], "eth_subscribe");
+            let response = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": "0x1",
+            });
+            backend.send_to_frontend(serde_json::from_value(response).unwrap()).unwrap();
+            let block: Block = Block::default();
+            let block = serde_json::to_value(block).unwrap();
+            let notification = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "eth_subscription",
+                "params": { "subscription": "0x1", "result": block },
+            });
+            backend.send_to_frontend(serde_json::from_value(notification).unwrap()).unwrap();
+
+            let request = backend.recv_from_frontend().await.unwrap();
+            let request: serde_json::Value = serde_json::from_str(request.get()).unwrap();
+            assert_eq!(request["method"], "eth_getBlockByNumber");
+            let response = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": block,
+            });
+            backend.send_to_frontend(serde_json::from_value(response).unwrap()).unwrap();
+        };
+        let timeout = Duration::from_secs(5);
+        let (block, responded) = tokio::join!(
+            tokio::time::timeout(timeout, blocks.next()),
+            tokio::time::timeout(timeout, respond)
+        );
+        responded.unwrap();
+        assert_eq!(block.unwrap().unwrap().header.number, 0);
+
+        // The service closes the subscription of its only holder. Its local ID is the hash of the
+        // params of the subscribe request.
+        let local_id = Request::new("eth_subscribe", Id::Number(1), ("newHeads",))
+            .serialize()
+            .unwrap()
+            .params_hash();
+        pubsub.unsubscribe(local_id).unwrap();
+
+        // The backend receives `eth_unsubscribe`, then the first poll.
+        let respond = async {
+            loop {
+                let request = backend.recv_from_frontend().await.unwrap();
+                let request: serde_json::Value = serde_json::from_str(request.get()).unwrap();
+                if request["method"] != "eth_unsubscribe" {
+                    break request["method"].clone();
+                }
+            }
+        };
+
+        // An ended subscription used to end the stream, and with it the heartbeat.
+        tokio::select! {
+            _ = blocks.next() => panic!("the block stream ended after the subscription ended"),
             method = tokio::time::timeout(Duration::from_secs(5), respond) => {
                 assert_eq!(method.unwrap(), "eth_blockNumber");
             }
