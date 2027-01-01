@@ -32,13 +32,19 @@ impl TransactionBuilder for TransactionRequest {
     }
 
     fn set_input<T: Into<Bytes>>(&mut self, input: T) {
-        self.input.input = Some(input.into());
+        self.set_input_kind(input, TransactionInputKind::Input);
     }
 
     fn set_input_kind<T: Into<Bytes>>(&mut self, input: T, kind: TransactionInputKind) {
         match kind {
-            TransactionInputKind::Input => self.input.input = Some(input.into()),
-            TransactionInputKind::Data => self.input.data = Some(input.into()),
+            TransactionInputKind::Input => {
+                self.input.input = Some(input.into());
+                self.input.data = None;
+            }
+            TransactionInputKind::Data => {
+                self.input.data = Some(input.into());
+                self.input.input = None;
+            }
             TransactionInputKind::Both => {
                 let bytes = input.into();
                 self.input.input = Some(bytes.clone());
@@ -187,12 +193,12 @@ mod tests {
         TransactionBuilder7702, TransactionBuilderError,
     };
     use alloy_consensus::{
-        transaction::Recovered, BlobTransactionSidecar, SignableTransaction, TxEip1559, TxEnvelope,
-        TxType, TypedTransaction,
+        transaction::Recovered, BlobTransactionSidecar, SignableTransaction, Transaction,
+        TxEip1559, TxEnvelope, TxType, TypedTransaction,
     };
     use alloy_eips::eip7702::Authorization;
     use alloy_primitives::{Address, Bytes, Signature, TxKind, B256, U160, U256};
-    use alloy_rpc_types_eth::{AccessList, TransactionRequest};
+    use alloy_rpc_types_eth::{AccessList, TransactionInputKind, TransactionRequest};
     use std::str::FromStr;
 
     #[test]
@@ -372,5 +378,75 @@ mod tests {
             AccessList::from(vec![access_list_item])
         );
         assert_eq!(*TransactionBuilder::input(&req).unwrap(), Bytes::new());
+    }
+
+    #[test]
+    fn set_input_clears_conflicting_data() {
+        let mut req: TransactionRequest = serde_json::from_str(r#"{"data":"0x1111"}"#).unwrap();
+        let replacement = Bytes::from_static(&[0x22, 0x22]);
+
+        req.set_input(replacement.clone());
+
+        assert_eq!(req.input.input.as_ref(), Some(&replacement));
+        assert_eq!(req.input.data, None);
+        assert_eq!(req.input.unique_input().unwrap(), Some(&replacement));
+        assert_eq!(TransactionBuilder::input(&req), Some(&replacement));
+        let serialized = serde_json::to_value(&req).unwrap();
+        assert!(serialized.get("data").is_none());
+        assert_eq!(serialized.get("input"), Some(&serde_json::json!("0x2222")));
+    }
+
+    #[test]
+    fn set_input_kind_data_clears_conflicting_input() {
+        let mut req = TransactionRequest::default()
+            .with_nonce(1)
+            .with_gas_limit(21_000)
+            .with_max_fee_per_gas(10)
+            .with_max_priority_fee_per_gas(1)
+            .with_to(Address::ZERO)
+            .with_input(Bytes::from_static(&[0x11, 0x11]));
+        let replacement = Bytes::from_static(&[0x33, 0x33]);
+
+        req.set_input_kind(replacement.clone(), TransactionInputKind::Data);
+
+        assert_eq!(req.input.input, None);
+        assert_eq!(req.input.data.as_ref(), Some(&replacement));
+        assert_eq!(req.input.unique_input().unwrap(), Some(&replacement));
+        assert_eq!(TransactionBuilder::input(&req), Some(&replacement));
+
+        let serialized = serde_json::to_value(&req).unwrap();
+        assert!(serialized.get("input").is_none());
+        assert_eq!(serialized.get("data"), Some(&serde_json::json!("0x3333")));
+
+        let typed = req.build_unsigned().unwrap();
+        assert_eq!(typed.input(), &replacement);
+    }
+
+    #[test]
+    fn set_input_kind_transitions_cleanly() {
+        let first = Bytes::from_static(&[0x01]);
+        let second = Bytes::from_static(&[0x02]);
+        let third = Bytes::from_static(&[0x03]);
+        let fourth = Bytes::from_static(&[0x04]);
+
+        let req = TransactionRequest::default()
+            .with_input_kind(first.clone(), TransactionInputKind::Data);
+        assert_eq!(req.input.input, None);
+        assert_eq!(req.input.data.as_ref(), Some(&first));
+
+        let req = req.with_input_kind(second.clone(), TransactionInputKind::Input);
+        assert_eq!(req.input.input.as_ref(), Some(&second));
+        assert_eq!(req.input.data, None);
+        assert_eq!(req.input.unique_input().unwrap(), Some(&second));
+
+        let req = req.with_input_kind(third.clone(), TransactionInputKind::Both);
+        assert_eq!(req.input.input.as_ref(), Some(&third));
+        assert_eq!(req.input.data.as_ref(), Some(&third));
+        assert_eq!(req.input.unique_input().unwrap(), Some(&third));
+
+        let req = req.with_input_kind(fourth.clone(), TransactionInputKind::Data);
+        assert_eq!(req.input.input, None);
+        assert_eq!(req.input.data.as_ref(), Some(&fourth));
+        assert_eq!(req.input.unique_input().unwrap(), Some(&fourth));
     }
 }
