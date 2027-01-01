@@ -472,6 +472,16 @@ where
         aggregate3ValueCall { calls: self.calls.to_vec() }
     }
 
+    fn total_value(&self) -> Result<U256> {
+        self.calls.iter().try_fold(U256::ZERO, |acc, call| {
+            acc.checked_add(call.value).ok_or_else(|| {
+                MulticallError::TransportError(TransportErrorKind::custom_str(
+                    "total value of aggregate3Value calls overflows U256",
+                ))
+            })
+        })
+    }
+
     /// Creates the [`blockAndAggregateCall`]
     fn to_block_and_aggregate_call(&self) -> blockAndAggregateCall {
         let calls = self
@@ -692,9 +702,11 @@ where
         self.build_request(self.to_aggregate3_call(), None)
     }
 
-    /// Sends the `aggregate3Value` function as a transaction
+    /// Sends the `aggregate3Value` function as a transaction.
+    ///
+    /// Returns [`MulticallError::TransportError`] if the sum of call values overflows [`U256`].
     pub async fn send_aggregate3_value(&self) -> Result<PendingTransactionBuilder<N>> {
-        let total_value = self.calls.iter().map(|c| c.value).fold(U256::ZERO, |acc, x| acc + x);
+        let total_value = self.total_value()?;
         let call = self.to_aggregate3_value_call();
         self.build_and_send(call, Some(total_value)).await
     }
@@ -725,6 +737,8 @@ where
     /// equal to the sum of the values of all calls. Summing up the values of all calls and setting
     /// it in the transaction request is handled internally by the builder.
     ///
+    /// Returns [`MulticallError::TransportError`] if the sum of call values overflows [`U256`].
+    ///
     /// ## Solidity Function Signature
     ///
     /// ```ignore
@@ -741,8 +755,8 @@ where
     /// - The [`Result::Err`] variant contains the [`Failure`] struct which holds the
     ///   index(-position) of the call and the returned data as [`Bytes`].
     pub async fn aggregate3_value(&self) -> Result<T::Returns> {
-        let total_value = self.calls.iter().map(|c| c.value).fold(U256::ZERO, |acc, x| acc + x);
-        let call = aggregate3ValueCall { calls: self.calls.to_vec() };
+        let total_value = self.total_value()?;
+        let call = self.to_aggregate3_value_call();
         let output = self.build_and_call(call, Some(total_value)).await?;
         T::decode_return_results(&output)
     }
@@ -1073,5 +1087,85 @@ mod tests {
         asserter.push_success(&Bytes::new());
         let err = provider.multicall().get_chain_id().aggregate3().await.unwrap_err();
         assert!(err.to_string().contains("Multicall3 not deployed at"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn aggregate3_value_rejects_total_value_overflow() {
+        let asserter = Asserter::new();
+        let provider = ProviderBuilder::new()
+            .disable_recommended_fillers()
+            .connect_mocked_client(asserter.clone());
+
+        let multicall = provider
+            .multicall()
+            .add_call(
+                CallItem::<getChainIdCall>::new(MULTICALL3_ADDRESS, Bytes::new()).value(U256::MAX),
+            )
+            .add_call(
+                CallItem::<getChainIdCall>::new(MULTICALL3_ADDRESS, Bytes::new())
+                    .value(U256::from(1)),
+            );
+
+        let err = multicall.aggregate3_value().await.unwrap_err();
+        assert!(matches!(err, MulticallError::TransportError(_)), "{err:?}");
+        assert!(err.to_string().contains("overflows U256"), "{err}");
+
+        let err = multicall.send_aggregate3_value().await.unwrap_err();
+        assert!(matches!(err, MulticallError::TransportError(_)), "{err:?}");
+        assert!(err.to_string().contains("overflows U256"), "{err}");
+
+        assert!(asserter.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn aggregate3_value_accepts_exact_u256_max() {
+        let asserter = Asserter::new();
+        let provider = ProviderBuilder::new()
+            .disable_recommended_fillers()
+            .connect_mocked_client(asserter.clone());
+
+        let multicall = provider
+            .multicall()
+            .add_call(
+                CallItem::<getChainIdCall>::new(MULTICALL3_ADDRESS, Bytes::new())
+                    .value(U256::MAX - U256::from(1)),
+            )
+            .add_call(
+                CallItem::<getChainIdCall>::new(MULTICALL3_ADDRESS, Bytes::new())
+                    .value(U256::from(1)),
+            );
+
+        let expected_value = format!("{:#x}", U256::MAX);
+        let encoded = Bytes::from(aggregate3ValueCall::abi_encode_returns(&vec![
+            bindings::IMulticall3::Result {
+                success: true,
+                returnData: getChainIdCall::abi_encode_returns(&U256::from(1)).into(),
+            },
+            bindings::IMulticall3::Result {
+                success: true,
+                returnData: getChainIdCall::abi_encode_returns(&U256::from(1)).into(),
+            },
+        ]));
+
+        asserter.push_success(&encoded);
+        let res = multicall.aggregate3_value().await.unwrap();
+        assert_eq!(res, (Ok(U256::from(1)), Ok(U256::from(1))));
+
+        let tx_hash = B256::repeat_byte(0x22);
+        asserter.push_success(&tx_hash);
+        let pending = multicall.send_aggregate3_value().await.unwrap();
+        assert_eq!(*pending.tx_hash(), tx_hash);
+
+        let requests = asserter.take_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method(), "eth_call");
+        let call_params: serde_json::Value =
+            serde_json::from_str(requests[0].params().unwrap().get()).unwrap();
+        assert_eq!(call_params[0]["value"], expected_value);
+
+        assert_eq!(requests[1].method(), "eth_sendTransaction");
+        let send_params: serde_json::Value =
+            serde_json::from_str(requests[1].params().unwrap().get()).unwrap();
+        assert_eq!(send_params[0]["value"], expected_value);
     }
 }
