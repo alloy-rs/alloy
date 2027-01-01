@@ -423,6 +423,12 @@ impl<T: SidecarCoder> SidecarBuilder<T> {
         self.build_with_settings(EnvKzgSettings::Default.get())
     }
 
+    /// Finish the coder and return the resulting blobs.
+    fn into_blobs(mut self) -> Vec<Blob> {
+        self.coder.finish(&mut self.inner);
+        self.inner.blobs
+    }
+
     /// Build the sidecar from the data with the provided settings.
     ///
     /// # Note
@@ -434,7 +440,7 @@ impl<T: SidecarCoder> SidecarBuilder<T> {
         self,
         settings: &c_kzg::KzgSettings,
     ) -> Result<U, c_kzg::Error> {
-        U::build_with_settings(self.inner.blobs, settings)
+        U::build_with_settings(self.into_blobs(), settings)
     }
 
     /// Build the sidecar from the data with the provided settings.
@@ -443,7 +449,7 @@ impl<T: SidecarCoder> SidecarBuilder<T> {
         self,
         settings: &c_kzg::KzgSettings,
     ) -> Result<BlobTransactionSidecar, c_kzg::Error> {
-        BlobTransactionSidecar::build_with_settings(self.inner.blobs, settings)
+        self.build_with_settings(settings)
     }
 
     /// Build the sidecar from the data, with default (Ethereum Mainnet)
@@ -455,7 +461,7 @@ impl<T: SidecarCoder> SidecarBuilder<T> {
 
     /// Take the blobs from the builder, without committing them to a KZG proof.
     pub fn take(self) -> Vec<Blob> {
-        self.inner.blobs
+        self.into_blobs()
     }
 
     /// Build the sidecar for eip-7594 from the data, with default (Ethereum Mainnet)
@@ -471,7 +477,7 @@ impl<T: SidecarCoder> SidecarBuilder<T> {
         self,
         settings: &c_kzg::KzgSettings,
     ) -> Result<BlobTransactionSidecarEip7594, c_kzg::Error> {
-        BlobTransactionSidecarEip7594::build_with_settings(self.inner.blobs, settings)
+        self.build_with_settings(settings)
     }
 }
 
@@ -560,5 +566,72 @@ mod tests {
         // consume 2 more
         builder.ingest(b"hello");
         assert_eq!(builder.len(), expected_fe * 32 + 64);
+    }
+
+    #[derive(Default)]
+    struct BufferedCoder {
+        buf: Vec<u8>,
+    }
+
+    impl SidecarCoder for BufferedCoder {
+        fn required_fe(&self, _data: &[u8]) -> usize {
+            0
+        }
+
+        fn code(&mut self, _builder: &mut PartialSidecar, data: &[u8]) {
+            self.buf.extend_from_slice(data);
+        }
+
+        fn finish(self, builder: &mut PartialSidecar) {
+            if self.buf.is_empty() {
+                return;
+            }
+            builder.alloc_fes(SimpleCoder.required_fe(&self.buf));
+            SimpleCoder.code(builder, &self.buf);
+        }
+
+        fn decode_all(&mut self, blobs: &[Blob]) -> Option<Vec<Vec<u8>>> {
+            SimpleCoder.decode_all(blobs)
+        }
+    }
+
+    #[test]
+    fn take_calls_coder_finish() {
+        let mut builder = SidecarBuilder::<BufferedCoder>::new();
+        builder.ingest(b"hello ");
+        builder.ingest(b"world");
+
+        let blobs = builder.take();
+        let decoded = BufferedCoder::default().decode_all(&blobs).unwrap();
+        assert_eq!(decoded, vec![b"hello world".to_vec()]);
+    }
+
+    #[cfg(feature = "kzg")]
+    #[test]
+    fn build_calls_coder_finish() {
+        let make_builder = || {
+            let mut builder = SidecarBuilder::<BufferedCoder>::new();
+            builder.ingest(b"buffered ");
+            builder.ingest(b"sidecar payload");
+            builder
+        };
+
+        let sidecar: BlobTransactionSidecar = make_builder().build().unwrap();
+        assert_eq!(
+            BufferedCoder::default().decode_all(&sidecar.blobs).unwrap(),
+            vec![b"buffered sidecar payload".to_vec()]
+        );
+
+        let sidecar_4844 = make_builder().build_4844().unwrap();
+        assert_eq!(
+            BufferedCoder::default().decode_all(&sidecar_4844.blobs).unwrap(),
+            vec![b"buffered sidecar payload".to_vec()]
+        );
+
+        let sidecar_7594 = make_builder().build_7594().unwrap();
+        assert_eq!(
+            BufferedCoder::default().decode_all(&sidecar_7594.blobs).unwrap(),
+            vec![b"buffered sidecar payload".to_vec()]
+        );
     }
 }
