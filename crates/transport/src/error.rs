@@ -322,8 +322,18 @@ fn raw_backoff_hint(err: &RpcError<TransportErrorKind>) -> Option<Duration> {
             if let Some(seconds) = backoff_seconds.as_u64() {
                 return Some(Duration::from_secs(seconds));
             }
-            if let Some(seconds) = backoff_seconds.as_f64() {
-                return Some(Duration::from_secs((seconds as u64).saturating_add(1)));
+            if let Some(seconds) =
+                backoff_seconds.as_f64().filter(|s| s.is_finite() && *s >= 0.0)
+            {
+                // Round fractional seconds up while keeping whole-number floats consistent with
+                // integers. `(1u128 << 64) as f64` is exact 2^64, so strict `<` guarantees
+                // `seconds.ceil()` fits in `u64`.
+                let secs = if seconds < (1u128 << 64) as f64 {
+                    seconds.ceil() as u64
+                } else {
+                    u64::MAX
+                };
+                return Some(Duration::from_secs(secs));
             }
         }
 
@@ -507,5 +517,50 @@ mod tests {
         let error =
             TransportErrorKind::http_error(500, r#"{"code":9223372036854775808}"#.to_owned());
         assert_eq!(error.error_code(), None);
+    }
+
+    #[test]
+    fn backoff_hint_handles_negative_and_float_backoff_seconds() {
+        let error_resp = |message: &str, data: &str| -> TransportError {
+            let raw = format!(r#"{{"code":-32005,"message":"{message}","data":{data}}}"#);
+            TransportError::ErrorResp(serde_json::from_str(&raw).unwrap())
+        };
+
+        // Negative values must be ignored rather than saturating to 0 and becoming a 1s delay.
+        for negative in ["-1", "-5", "-0.5"] {
+            let err = error_resp(
+                "rate limited",
+                &format!(r#"{{"rate":{{"backoff_seconds":{negative}}}}}"#),
+            );
+            assert_eq!(err.backoff_hint(), None, "backoff_seconds={negative}");
+
+            // Ignoring negative values also allows falling back to the message hint.
+            let err_with_msg = error_resp(
+                "rate limited, try again in 4ms",
+                &format!(r#"{{"rate":{{"backoff_seconds":{negative}}}}}"#),
+            );
+            assert_eq!(
+                err_with_msg.backoff_hint(),
+                Some(Duration::from_millis(4)),
+                "backoff_seconds={negative} with message fallback"
+            );
+        }
+
+        // Zero and whole-number floats should match their integer counterparts.
+        for (raw, expected) in [
+            ("0", Duration::ZERO),
+            ("0.0", Duration::ZERO),
+            ("0.1", Duration::from_secs(1)),
+            ("0.5", Duration::from_secs(1)),
+            ("1", Duration::from_secs(1)),
+            ("1.0", Duration::from_secs(1)),
+            ("1.2", Duration::from_secs(2)),
+            ("1.5", Duration::from_secs(2)),
+            ("2.0", Duration::from_secs(2)),
+            ("1e30", MAX_BACKOFF_HINT),
+        ] {
+            let err = error_resp("rate limited", &format!(r#"{{"rate":{{"backoff_seconds":{raw}}}}}"#));
+            assert_eq!(err.backoff_hint(), Some(expected), "backoff_seconds={raw}");
+        }
     }
 }
