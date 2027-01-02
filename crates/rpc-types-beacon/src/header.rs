@@ -11,10 +11,12 @@ use serde_with::{serde_as, DisplayFromStr};
 pub struct HeadersResponse {
     /// True if the response references an unverified execution payload. Optimistic information may
     /// be invalidated at a later time. If the field is not present, assume the False value.
+    #[serde(default)]
     pub execution_optimistic: bool,
     /// True if the response references the finalized history of the chain, as determined by fork
     /// choice. If the field is not present, additional calls are necessary to compare the epoch of
     /// the requested information with the finalized checkpoint.
+    #[serde(default)]
     pub finalized: bool,
     /// Container for the header data.
     pub data: Vec<HeaderData>,
@@ -25,10 +27,12 @@ pub struct HeadersResponse {
 pub struct HeaderResponse {
     /// True if the response references an unverified execution payload. Optimistic information may
     /// be invalidated at a later time. If the field is not present, assume the False value.
+    #[serde(default)]
     pub execution_optimistic: bool,
     /// True if the response references the finalized history of the chain, as determined by fork
     /// choice. If the field is not present, additional calls are necessary to compare the epoch of
     /// the requested information with the finalized checkpoint.
+    #[serde(default)]
     pub finalized: bool,
     /// Container for the header data.
     pub data: HeaderData,
@@ -125,5 +129,51 @@ mod tests {
             }
         }"#;
         let _header_response: HeaderResponse = serde_json::from_str(s).unwrap();
+    }
+
+    #[test]
+    fn serde_header_responses_defaults() {
+        let headers_json = r#"{
+            "data": [
+                {
+                    "root": "0xcf8e0d4e9587369b2301d0790347320302cc0943d5a1884560367e8208d920f2",
+                    "canonical": true,
+                    "header": {
+                        "message": {
+                            "slot": "1",
+                            "proposer_index": "1",
+                            "parent_root": "0xcf8e0d4e9587369b2301d0790347320302cc0943d5a1884560367e8208d920f2",
+                            "state_root": "0xcf8e0d4e9587369b2301d0790347320302cc0943d5a1884560367e8208d920f2",
+                            "body_root": "0xcf8e0d4e9587369b2301d0790347320302cc0943d5a1884560367e8208d920f2"
+                        },
+                        "signature": "0x1b66ac1fb663c9bc59509846d6ec05345bd908eda73e670af888da41af171505cc411d61252fb6cb3fa0017b679f8bb2305b26a285fa2737f175668d0dff91cc1b66ac1fb663c9bc59509846d6ec05345bd908eda73e670af888da41af171505"
+                    }
+                }
+            ]
+        }"#;
+        let headers: HeadersResponse = serde_json::from_str(headers_json).unwrap();
+        assert!(!headers.execution_optimistic);
+        assert!(!headers.finalized);
+        assert_eq!(headers.data.len(), 1);
+
+        let header_json = r#"{
+            "data": {
+                "root": "0xcf8e0d4e9587369b2301d0790347320302cc0943d5a1884560367e8208d920f2",
+                "canonical": true,
+                "header": {
+                    "message": {
+                        "slot": "1",
+                        "proposer_index": "1",
+                        "parent_root": "0xcf8e0d4e9587369b2301d0790347320302cc0943d5a1884560367e8208d920f2",
+                        "state_root": "0xcf8e0d4e9587369b2301d0790347320302cc0943d5a1884560367e8208d920f2",
+                        "body_root": "0xcf8e0d4e9587369b2301d0790347320302cc0943d5a1884560367e8208d920f2"
+                    },
+                    "signature": "0x1b66ac1fb663c9bc59509846d6ec05345bd908eda73e670af888da41af171505cc411d61252fb6cb3fa0017b679f8bb2305b26a285fa2737f175668d0dff91cc1b66ac1fb663c9bc59509846d6ec05345bd908eda73e670af888da41af171505"
+                }
+            }
+        }"#;
+        let header: HeaderResponse = serde_json::from_str(header_json).unwrap();
+        assert!(!header.execution_optimistic);
+        assert!(!header.finalized);
     }
 }
