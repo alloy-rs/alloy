@@ -77,13 +77,18 @@ impl SidecarIterator {
         Self { iter: bundle.into_iter() }
     }
 
-    /// Returns a BlobTransactionSidecar of len num_hashes.
+    /// Returns a [`BlobTransactionSidecar`] of len `num_hashes`.
+    ///
+    /// Returns `None` without consuming remaining items if fewer than `num_hashes` blobs remain.
     pub fn next_sidecar(&mut self, num_hashes: usize) -> Option<BlobTransactionSidecar> {
+        if self.iter.len() < num_hashes {
+            return None;
+        }
+
         let mut blobs = Vec::with_capacity(num_hashes);
         let mut commitments = Vec::with_capacity(num_hashes);
         let mut proofs = Vec::with_capacity(num_hashes);
-        for _ in 0..num_hashes {
-            let next = self.next()?;
+        for next in self.iter.by_ref().take(num_hashes) {
             blobs.push(*next.blob);
             commitments.push(next.kzg_commitment);
             proofs.push(next.kzg_proof);
@@ -125,5 +130,49 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(s).unwrap();
         assert_eq!(json, serde_json::to_value(resp.clone()).unwrap());
         assert_eq!(6, resp.data.len());
+    }
+
+    #[test]
+    fn next_sidecar_insufficient_blobs_does_not_drain_or_overflow() {
+        let mut empty = SidecarIterator::new(BeaconBlobBundle::new(Vec::new()));
+        assert!(empty.next_sidecar(usize::MAX).is_none());
+        assert_eq!(empty.iter.len(), 0);
+        let zero = empty.next_sidecar(0).unwrap();
+        assert!(zero.blobs.is_empty());
+        assert!(zero.commitments.is_empty());
+        assert!(zero.proofs.is_empty());
+
+        let s = include_str!("examples/sidecar.json");
+        let bundle: BeaconBlobBundle = serde_json::from_str(s).unwrap();
+        let expected: Vec<BlobData> = bundle.data.clone();
+        assert_eq!(expected.len(), 6);
+
+        let mut iter = SidecarIterator::new(bundle);
+        assert!(iter.next_sidecar(7).is_none());
+        assert_eq!(iter.iter.len(), 6);
+
+        assert!(iter.next_sidecar(usize::MAX).is_none());
+        assert_eq!(iter.iter.len(), 6);
+
+        let first = iter.next_sidecar(4).unwrap();
+        assert_eq!(first.blobs, expected[..4].iter().map(|b| *b.blob).collect::<Vec<_>>());
+        assert_eq!(
+            first.commitments,
+            expected[..4].iter().map(|b| b.kzg_commitment).collect::<Vec<_>>()
+        );
+        assert_eq!(first.proofs, expected[..4].iter().map(|b| b.kzg_proof).collect::<Vec<_>>());
+        assert_eq!(iter.iter.len(), 2);
+
+        assert!(iter.next_sidecar(3).is_none());
+        assert_eq!(iter.iter.len(), 2);
+
+        let second = iter.next_sidecar(2).unwrap();
+        assert_eq!(second.blobs, expected[4..].iter().map(|b| *b.blob).collect::<Vec<_>>());
+        assert_eq!(
+            second.commitments,
+            expected[4..].iter().map(|b| b.kzg_commitment).collect::<Vec<_>>()
+        );
+        assert_eq!(second.proofs, expected[4..].iter().map(|b| b.kzg_proof).collect::<Vec<_>>());
+        assert_eq!(iter.iter.len(), 0);
     }
 }
