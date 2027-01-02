@@ -353,8 +353,10 @@ pub mod lenient_block_number_or_tag {
                     E: de::Error,
                 {
                     // Attempt to parse as a numeric string
-                    if let Ok(num) = v.parse::<u64>() {
-                        return Ok(LenientBlockNumberOrTag(BlockNumberOrTag::Number(num)));
+                    if !v.starts_with('+') {
+                        if let Ok(num) = v.parse::<u64>() {
+                            return Ok(LenientBlockNumberOrTag(BlockNumberOrTag::Number(num)));
+                        }
                     }
 
                     BlockNumberOrTag::deserialize(de::value::StrDeserializer::<E>::new(v))
@@ -761,19 +763,23 @@ impl From<FromHexError> for ParseBlockIdError {
 impl FromStr for BlockId {
     type Err = ParseBlockIdError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s.starts_with("0x") {
+        if s.starts_with("0x") || s.starts_with("0X") {
             return match s.len() {
                 66 => B256::from_str(s).map(Into::into).map_err(ParseBlockIdError::FromHexError),
                 _ => U64::from_str(s).map(Into::into).map_err(ParseBlockIdError::ParseError),
             };
         }
 
-        match s {
-            "latest" | "finalized" | "safe" | "earliest" | "pending" => {
-                Ok(BlockNumberOrTag::from_str(s).unwrap().into())
-            }
-            _ => s.parse::<u64>().map_err(ParseBlockIdError::ParseIntError).map(Into::into),
+        if let Ok(tag) = BlockNumberOrTag::from_str(s) {
+            return Ok(tag.into());
         }
+
+        // `u64::from_str` accepts a leading `+` sign, which is not a block number digit.
+        if s.starts_with('+') {
+            return Err(ParseBlockIdError::ParseIntError("+".parse::<u64>().unwrap_err()));
+        }
+
+        s.parse::<u64>().map_err(ParseBlockIdError::ParseIntError).map(Into::into)
     }
 }
 
@@ -962,16 +968,23 @@ impl FromStr for HashOrNumber {
     type Err = ParseBlockHashOrNumberError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match u64::from_str(s) {
+        let parse_int_error = if s.starts_with('+') {
+            // `u64::from_str` accepts a leading `+` sign, which is not a block number digit.
+            "+".parse::<u64>().unwrap_err()
+        } else {
+            match u64::from_str(s) {
+                Ok(val) => return Ok(val.into()),
+                Err(err) => err,
+            }
+        };
+
+        match B256::from_str(s) {
             Ok(val) => Ok(val.into()),
-            Err(parse_int_error) => match B256::from_str(s) {
-                Ok(val) => Ok(val.into()),
-                Err(hex_error) => Err(ParseBlockHashOrNumberError {
-                    input: s.to_string(),
-                    parse_int_error,
-                    hex_error,
-                }),
-            },
+            Err(hex_error) => Err(ParseBlockHashOrNumberError {
+                input: s.to_string(),
+                parse_int_error,
+                hex_error,
+            }),
         }
     }
 }
@@ -1006,6 +1019,46 @@ mod tests {
     #[test]
     fn block_number_or_tag_rejects_plus_sign() {
         assert!("0x+1".parse::<BlockNumberOrTag>().is_err());
+    }
+
+    #[test]
+    fn block_id_from_str_consistency() {
+        for (s, expected) in [
+            ("0X0", BlockId::number(0)),
+            ("0X10", BlockId::number(16)),
+            ("0X24A931", BlockId::number(2402609)),
+            ("0X1a15e3c30cf094a99826869517b16d185d45831d3a494f01030b0001a9d3ebb9", HASH.into()),
+            ("LATEST", BlockId::latest()),
+            ("Finalized", BlockId::finalized()),
+            ("SAFE", BlockId::safe()),
+            ("Earliest", BlockId::earliest()),
+            ("PeNdInG", BlockId::pending()),
+        ] {
+            assert_eq!(s.parse::<BlockId>().unwrap(), expected, "{s}");
+        }
+
+        for invalid in ["+0", "+123", "+", "-123", "0x+1", "0X+1"] {
+            assert!(invalid.parse::<BlockId>().is_err(), "expected error for {invalid}");
+        }
+
+        for invalid in ["+0", "+123", "+", "-123"] {
+            assert!(invalid.parse::<HashOrNumber>().is_err(), "expected error for {invalid}");
+        }
+        assert!("0x10".parse::<HashOrNumber>().is_err());
+        assert_eq!(format!("{HASH}").parse::<HashOrNumber>().unwrap(), HASH.into());
+        assert_eq!(format!("{HASH:#X}").parse::<HashOrNumber>().unwrap(), HASH.into());
+    }
+
+    #[test]
+    #[cfg(feature = "serde")]
+    fn lenient_block_number_or_tag_rejects_plus_sign() {
+        assert!(serde_json::from_str::<LenientBlockNumberOrTag>(r#""+0""#).is_err());
+        assert!(serde_json::from_str::<LenientBlockNumberOrTag>(r#""+123""#).is_err());
+        assert!(serde_json::from_str::<LenientBlockNumberOrTag>(r#""0x+1""#).is_err());
+        assert_eq!(
+            serde_json::from_str::<LenientBlockNumberOrTag>(r#""0X10""#).unwrap(),
+            LenientBlockNumberOrTag::new(BlockNumberOrTag::Number(16))
+        );
     }
 
     #[test]
